@@ -1,0 +1,22 @@
+body { font-family: system-ui, sans-serif; margin: 0; color: #222; line-height: 1.55; }
+.wrap { max-width: 1100px; margin: 0 auto; padding: 0 1rem; }
+header { background: #1d2230; color: #fff; padding: 0.8rem 0; }
+header .wrap { display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap; }
+.brand { color: #fff; font-weight: 700; text-decoration: none; font-size: 1.2rem; }
+.tagline { opacity: 0.7; font-size: 0.9rem; }
+nav { margin-left: auto; display: flex; gap: 1rem; }
+nav a { color: #9fd0ff; text-decoration: none; }
+main { padding-bottom: 3rem; }
+.summary { color: #555; border-left: 3px solid #9fd0ff; padding-left: 0.8rem; }
+pre { overflow-x: auto; background: #f6f6f2; padding: 0.8rem; border-radius: 6px; font-size: 0.85rem; }
+code { font-family: ui-monospace, monospace; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #ccc; padding: 0.3rem 0.7rem; text-align: left; }
+#reader select { font-size: 1rem; margin: 0.5rem 0 1rem; }
+.panes { display: grid; grid-template-columns: 1fr 1.4fr 1.4fr; gap: 1rem; align-items: start; }
+.pane h2 { font-size: 0.95rem; margin: 0 0 0.4rem; }
+.pane { min-width: 0; }
+.pane .highlight { max-height: 70vh; overflow: auto; }
+.helper h3 { font-size: 0.9rem; margin: 0.8rem 0 0.2rem; }
+footer { border-top: 1px solid #ddd; padding: 1rem 0; color: #777; font-size: 0.85rem; }
+@media (max-width: 900px) { .panes { grid-template-columns: 1fr; } }

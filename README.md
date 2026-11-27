@@ -83,3 +83,4 @@ No control flow of any kind, no functions, no strings/dicts/floats, no negative 
 - `runtime.s` — the hand-written runtime: objects, refcounting, allocator, builtins, `_start`.
 - `tests/mvp/` — differential corpus with `# mvp:` expectations.
 - `docs/core-design.md` — the MVP design: contract, object layout, phases, exit criteria.
+- `docsite/` — the learning site (GitHub Pages): user pages plus an interactive assembly reader generated from these very sources. `uv run docsite build --out build/site`, preview with `uv run docsite serve`.

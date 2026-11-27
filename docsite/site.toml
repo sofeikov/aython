@@ -1,0 +1,38 @@
+# The site's pages, in navigation order. `uv run docsite build` reads this.
+#
+# path     URL path under the site root, no slashes at the ends; "" is the home page
+# source   Markdown file under pages/
+# title    shown at the top of the page
+# label    shorter title for navigation (defaults to the title)
+# summary  the line under the title, also the page's description
+# layout   "home" or "doc"
+
+title = "aython"
+tagline = "A tiny Python subset, down to the syscalls."
+repo = "https://github.com/sofeikov/aython"
+# URL prefix the site is served under ("" = domain root, e.g. custom
+# domain; "/aython" = GitHub project pages). Templates prefix every
+# local URL with it, so the same build works in both places.
+base = ""
+
+[[page]]
+path = ""
+source = "index.md"
+title = "aython"
+summary = "A tiny straight-line Python subset compiled to hand-written x86-64 assembly, judged byte-identical against CPython."
+layout = "home"
+
+[[page]]
+path = "start"
+source = "start.md"
+title = "Get started"
+summary = "Write a straight-line program, run it as a native executable, and check it against CPython."
+layout = "doc"
+
+[[page]]
+path = "reader"
+source = "reader.md"
+title = "Reading the assembly"
+label = "Assembly reader"
+summary = "Three panes per program: your Python, the assembly the frontend emits, and the runtime helpers it calls — all generated from the repo at build time."
+layout = "doc"

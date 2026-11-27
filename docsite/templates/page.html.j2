@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ page.title }} — {{ site.title }}</title>
+<meta name="description" content="{{ page.summary }}">
+<link rel="stylesheet" href="{{ site.base }}/static/style.css">
+<link rel="stylesheet" href="{{ site.base }}/static/code.css">
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <a class="brand" href="{{ site.base }}/">{{ site.title }}</a>
+    <span class="tagline">{{ site.tagline }}</span>
+    <nav>
+    {% for item in nav %}
+      <a href="{{ item.url }}">{{ item.label }}</a>
+    {% endfor %}
+      <a href="{{ site.repo }}">repo</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1>{{ page.title }}</h1>
+  <p class="summary">{{ page.summary }}</p>
+  {{ body }}
+</main>
+<footer><div class="wrap">Built from the repo at site-build time. Plans live in <code>docs/</code>, history in git.</div></footer>
+<script>var DATA_URL = "{{ site.base }}/data/examples.json";</script>
+<script src="{{ site.base }}/static/reader.js"></script>
+</body>
+</html>

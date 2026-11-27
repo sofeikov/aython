@@ -3,17 +3,18 @@ name = "aython"
 version = "0.1.0"
 description = "Host frontend and differential judge for the aython straight-line MVP"
 requires-python = ">=3.14"
-dependencies = ["typer>=0.9"]
+dependencies = ["jinja2>=3.1.6", "markdown-it-py>=3.0", "pygments>=2.17", "typer>=0.9"]
 
 [project.scripts]
 aython = "aython.cli:app"
+docsite = "docsite.cli:app"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/aython"]
+packages = ["src/aython", "docsite"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
