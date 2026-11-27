@@ -6,8 +6,8 @@ the variable names in order of first appearance for frame layout.
 
 Supported statements: ``Assign`` (``Name`` or ``a[i]`` target, single
 target only), ``AugAssign`` (``+=``/``-=``/``*=`` on a ``Name``),
-``If``/``elif``/``else`` with any supported test expression, and
-``Expr`` holding a ``Call``. Supported expressions: int/bool/None
+``If``/``elif``/``else`` with any supported test expression,
+``while`` loops (no ``else`` clause), and ``Expr`` holding a ``Call``. Supported expressions: int/bool/None
 constants, ``List``, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
 ``not``), single-operator comparisons, ``Subscript`` loads (no slices),
 ``Name`` loads, and calls to ``print``/``len``/``*.append``.
@@ -121,7 +121,7 @@ def check_statement(node: ast.stmt, variables: list[str]) -> None:
     elif isinstance(node, ast.If):
         _check_if(node, variables)
     elif isinstance(node, ast.While):
-        raise _unsupported("while statement")
+        _check_while(node, variables)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
         raise _unsupported("for statement")
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -212,6 +212,29 @@ def _check_if(node: ast.If, variables: list[str]) -> None:
     for stmt in node.body:
         check_statement(stmt, variables)
     for stmt in node.orelse:
+        check_statement(stmt, variables)
+
+
+def _check_while(node: ast.While, variables: list[str]) -> None:
+    """Validate a ``while`` loop with any supported test expression.
+
+    Truthiness is decided by the generated code, exactly like ``if``.
+    The ``while``-``else`` clause is refused: it runs only when the loop
+    exits normally, which needs completion tracking the MVP does not
+    have yet.
+
+    Args:
+        node: The ``While`` node with test and body.
+        variables: Ordered accumulator of variable names.
+
+    Raises:
+        FrontendError: On a non-empty ``else`` clause; inner statements
+            and the test are validated recursively.
+    """
+    if node.orelse:
+        raise _unsupported("while-else clause")
+    check_expr(node.test)
+    for stmt in node.body:
         check_statement(stmt, variables)
 
 

@@ -309,6 +309,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         return _emit_call_stmt(node.value, node, frame, depth)
     elif isinstance(node, ast.If):
         return _emit_if(node, frame, depth)
+    elif isinstance(node, ast.While):
+        return _emit_while(node, frame, depth)
     raise CodegenError(f"unexpected statement {type(node).__name__}")
 
 
@@ -467,6 +469,55 @@ def _emit_if(node: ast.If, frame: Frame, depth: int) -> list[str]:
         for stmt in node.body:
             lines += _emit_stmt(stmt, frame, depth)
         lines.append(f".Lif_end_{n}:  # rejoin; nothing was assigned on the skipped path")
+    return lines
+
+
+def _emit_while(node: ast.While, frame: Frame, depth: int) -> list[str]:
+    """Emit a ``while`` loop with normalized truthiness per iteration.
+
+    Same test machinery as ``if``: one ``aython_not`` plus a
+    False-identity compare, with no call between the compare and its
+    jump. Loop-carried values need no special handling: assignments
+    inside the body release-then-store into the same slots the test
+    reads, so every iteration sees the previous one's results, exactly
+    like straight-line reassignment. Temps are dead at every label
+    boundary (each statement releases its own), so the test and the body
+    safely reuse the same slots on every pass.
+
+    Args:
+        node: Validated ``While`` with test and body (no ``else``).
+        frame: Frame layout for slots and temps.
+        depth: Temp base for the test (two slots: value, normalized).
+
+    Returns:
+        Assembly lines looping while the test is truthy.
+    """
+    n = _next_label()
+    t_val, t_norm = _temp(frame, depth), _temp(frame, depth + 1)
+    sub = depth + OWN_IF_TEST
+    lines = [f"# line {_line_no(node)}: while <test>: (normalize, run body, repeat)"]
+    lines.append(f".Lwhile_top_{n}:  # every iteration starts here, reading current slots")
+    lines += _emit_expr(node.test, frame, sub)
+    lines += [
+        f"mov {t_val}, rax  # park the owned test value",
+        f"mov rdi, {t_val}  # arg = test value (helper borrows it)",
+        f"call {RUNTIME_NOT}  # rax = owned immortal (!test)",
+        f"mov {t_norm}, rax  # park the normalized negation",
+        f"mov rdi, {t_val}  # release the original test value",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_norm}  # release the normalized bool too",
+        f"call {RUNTIME_DECREF}  # no-op for immortals, kept uniform",
+        f"mov rax, {t_norm}  # reload (!test): calls clobbered rax AND flags",
+        f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
+        f"cmp rax, rcx  # !test == False means truthy; the jump reads these flags",
+        f"jne .Lwhile_end_{n}  # falsy test exits the loop",
+    ]
+    for stmt in node.body:
+        lines += _emit_stmt(stmt, frame, depth)
+    lines += [
+        f"jmp .Lwhile_top_{n}  # body ran; re-test with the updated slots",
+        f".Lwhile_end_{n}:  # exited; slots hold whatever the last pass left",
+    ]
     return lines
 
 

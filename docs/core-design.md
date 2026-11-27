@@ -71,12 +71,14 @@ n = None      # None: shared singleton
 a = [1, 2]    # list: growable array of object pointers
 ```
 
-Statements are the ones that run straight through, plus one branch. You can assign to a name or to a list slot, use augmented forms like `+=`, branch with `if` and `elif` and `else`, and call the supported builtins. That is the whole statement list. There is no `while`, no `for`, no `def`, no `return`, no `import`, no `assert`. `if` came first because joining needs no merge logic here: variables live in memory slots and every statement releases-then-stores atomically, so both paths agree on ownership by construction; the only new machinery is labels and the rule that no call sits between the deciding compare and its jump. Loops, with their carried values, are the next project, not this one. Calls to runtime helpers like `int_add` still use the processor's `call` instruction internally, and an `if` test compiles to ordinary conditional jumps — user-visible branches, but each path is still a straight block.
+Statements are the ones that run straight through, plus two branches and one loop. You can assign to a name or to a list slot, use augmented forms like `+=`, branch with `if` and `elif` and `else`, repeat with `while`, and call the supported builtins. That is the whole statement list. There is no `for`, no `def`, no `return`, no `import`, no `assert`. `if` came first because joining needs no merge logic here; `while` second because loop-carried values ride the same slots the test reads, so each pass sees the last one's results with no extra machinery — only termination is new, and the judge's timeout catches programs that never earn it. Calls to runtime helpers like `int_add` still use the processor's `call` instruction internally; user tests compile to ordinary conditional jumps, and a loop is just a label the end jumps back to.
 
 ```python
 x = expr          # assign (also x[i] = expr for lists)
 x = x + 1         # += -= *= also allowed
 if x < 10:        # if / elif / else; any supported test (truthiness, not ==True)
+    ...
+while i < n:      # while (no else clause); same truthiness as if
     ...
 print(x, y)       # ints, bools, None, lists; space-separated plus newline
 len(a)            # builtin
@@ -144,7 +146,7 @@ Ownership follows one steady rule that the compiler applies everywhere. Helpers 
 
 Each test program declares whether it is expected to run or to be refused.
 
-A program that is supposed to run must produce output bytes identical to running the same file with `python3`, and exit with status zero. Standard error is deliberately not compared, because where CPython prints a traceback the MVP prints a single line. A program that steps outside the subset must be refused by the frontend with a message naming the unsupported feature and a non-zero exit, so `while`, `for`, `def`, `and`, `or`, `print("hi")`, or a dictionary literal can never slip through into broken assembly. A program that fails at runtime, like dividing by zero, indexing past the end, or adding an integer to `None`, must exit non-zero and print one line such as `aython: ZeroDivisionError` to stderr. The exact wording beyond the error kind is not compared.
+A program that is supposed to run must produce output bytes identical to running the same file with `python3`, and exit with status zero. Standard error is deliberately not compared, because where CPython prints a traceback the MVP prints a single line. A program that steps outside the subset must be refused by the frontend with a message naming the unsupported feature and a non-zero exit, so `for`, `def`, `and`, `or`, `print("hi")`, or a dictionary literal can never slip through into broken assembly. A program that fails at runtime, like dividing by zero, indexing past the end, or adding an integer to `None`, must exit non-zero and print one line such as `aython: ZeroDivisionError` to stderr. The exact wording beyond the error kind is not compared.
 
 The equivalent of hotkernels' `report()` is `aython check prog.py`, which runs both versions, diffs the output, and on success prints something like how many bytes matched and how allocation behaved, or otherwise shows the first difference.
 
@@ -172,21 +174,21 @@ This phase is done when hand-written assembly calling these helpers produces byt
 
 ### Phase 3: codegen, one slice at a time
 
-The compiler started as exactly one basic block: assignment, arithmetic, `print`, `len`, list displays, subscript load and store, and append. `if`/`elif`/`else` is the first branch: a normalized truthiness test, labels, and two straight paths that rejoin. There are still no loop headers, no function prologues beyond the single main frame.
+The compiler started as exactly one basic block: assignment, arithmetic, `print`, `len`, list displays, subscript load and store, and append. `if`/`elif`/`else` was the first branch: a normalized truthiness test, labels, and two straight paths that rejoin. `while` is the first loop: the same test, a top label the end jumps back to. There are still no function prologues beyond the single main frame.
 
-The compiler emits one straight block per path. Assignment, arithmetic, `print`, `len`, list displays, subscript load and store, append, and now `if` branches are enough to prove the whole journey from source file to running executable. Labels exist only where a branch needs them; there are no loop headers and no function prologues beyond the single main frame. Reassignment is just release plus store in the same slot, in order, on whichever path runs.
+The compiler emits one straight block per path. Assignment, arithmetic, `print`, `len`, list displays, subscript load and store, append, `if` branches, and `while` loops are enough to prove the whole journey from source file to running executable. Labels exist only where a branch or loop needs them; there are no function prologues beyond the single main frame. Reassignment is just release plus store in the same slot, in order, on whichever path or pass runs.
 
 The MVP as a whole is done when every runnable test program prints byte-identical output to CPython, every refusal case is refused with a clear message, and allocation stays flat when a straight-line program is rerun. No timing requirement: finishing promptly is enough.
 
 ## Non-goals (MVP explicitly does not do)
 
-No control flow beyond `if`/`elif`/`else`: no `while`, no `for`, no `and`/`or` short-circuiting, no `def` or `return`, no recursion, no closures, no `global` or `nonlocal`. No floats, dictionaries, strings or bytes, slicing, negative indices, comprehensions, `try` and `except` and `raise`, classes, generators, `with`, imports, string formatting, file input and output, or command-line arguments. Integers never grow beyond 64 bits and overflow aborts. Reference cycles leak rather than being collected. Performance beyond finishing promptly is not measured. Anything outside x86-64 Linux is out of scope.
+No `for`, no `and`/`or` short-circuiting, no `def` or `return`, no recursion, no closures, no `global` or `nonlocal`, no `while`-`else` clause. No floats, dictionaries, strings or bytes, slicing, negative indices, comprehensions, `try` and `except` and `raise`, classes, generators, `with`, imports, string formatting, file input and output, or command-line arguments. Integers never grow beyond 64 bits and overflow aborts. Reference cycles leak rather than being collected. Performance beyond finishing promptly is not measured. Anything outside x86-64 Linux is out of scope.
 
 The overflow behavior deserves one concrete example because it will surprise Python programmers: `2**62 + 1` runs fine, while `2**62 * 4` aborts with an overflow error where CPython would quietly produce a bigger integer.
 
 ## Later (not planned here)
 
-Control flow arrives one statement at a time, each with its judge corpus. `if`/`elif`/`else` is done: labels plus a normalized truthiness test, no merge logic needed since slots carry values. The natural next slice is `while`, with loop-carried ownership and termination to think about, in this order because each step reuses the last: then short-circuiting `and`/`or` as tiny branches, then `def` and `return` with real frames and recursion. The loop milestone gets its own short design note and its own counting-style tests, which need repetition to terminate.
+Control flow arrives one statement at a time, each with its judge corpus. `if`/`elif`/`else` is done: labels plus a normalized truthiness test, no merge logic needed since slots carry values. `while` is done too: the same test, a top label the end jumps back to, loop-carried values riding the slots. The natural next slice is short-circuiting `and`/`or` as tiny branches, then `def` and `return` with real frames and recursion. The function milestone gets its own short design note and its own Fibonacci-style tests, which need calls to terminate.
 
 After that come the items deferred from before. The self-hosted parser written in assembly stays explicitly on the wishlist: it would read source files with `open` and `read`, tokenize and parse the grammar with a recursive-descent parser, and build syntax trees directly in the arena. The reason it waits is that a parser needs strings for names and dictionaries for symbol tables, neither of which exists in the MVP, so building it now would mean building those types prematurely. It is expected to be two to three times the size of the MVP runtime and will need a design doc of its own.
 
@@ -206,7 +208,7 @@ A second runtime draft reviewed against the committed one; both agree on the bor
 |---|---|
 | Arch/OS | x86-64 Linux, raw syscalls, no libc |
 | Frontend location | Python host (`ast` + emitter); asm parser deferred to Later |
-| Subset | Straight lines plus `if`/`elif`/`else`: ints/bools/None/lists, assign, print/len/append; no `while`/`for`/`def`, no `and`/`or` |
+| Subset | Straight lines plus `if`/`while`: ints/bools/None/lists, assign, print/len/append; no `for`/`def`, no `and`/`or` |
 | Object model | Boxed `PyObject` + refcount (not fixnums), to learn the real Python model |
 | Int width | Boxed i64, abort `OverflowError` on overflow. No bigint in MVP |
 | `for`, `"hi"` strings, `a[-1]` | Out. First Later candidates because each needs a new type or protocol |

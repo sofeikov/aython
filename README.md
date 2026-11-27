@@ -16,7 +16,7 @@ uv sync
 
 ## Write a program
 
-Straight lines plus one branch: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, lists, `+ - * // %` (Python floor semantics), unary `-`, `not`, single comparisons, `a[i]`, `len(...)`. No `while`/`for`/`def`, no `and`/`or`, no strings, dicts, or imports.
+Straight lines plus branches and loops: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, lists, `+ - * // %` (Python floor semantics), unary `-`, `not`, single comparisons, `a[i]`, `len(...)`. No `for`/`def`, no `and`/`or`, no strings, dicts, or imports.
 
 ```python
 # demo.py
@@ -26,6 +26,12 @@ c = [a, b]
 c.append(a // 2)
 print(c)      # [42, 43, 21]
 print(len(c)) # 3
+if len(c) > 2:
+    print(c[0])   # 42
+i = 0
+while i < 3:
+    print(i)  # 0 1 2
+    i = i + 1
 ```
 
 Integers are boxed signed 64-bit. Overflow aborts instead of growing a bigint:
@@ -42,6 +48,10 @@ From the repo root (so `runtime.s` is found), or pass `--runtime path/to/runtime
 uv run aython run demo.py
 # [42, 43, 21]
 # 3
+# 42
+# 0
+# 1
+# 2
 ```
 
 This writes `demo.s.gen`, `demo.o`, `demo.elf` next to the source, then executes the ELF. Exit status is the program's: `0` on success, `1` on a runtime failure.
@@ -54,15 +64,15 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 14 runnable programs, 5 runtime-failure cases, 6 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
+`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 17 runnable programs, 5 runtime-failure cases, 5 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
 
 ## Outside the subset
 
 Using anything else is refused before anything is assembled:
 
 ```bash
-$ uv run aython check tests/mvp/rej_while.py
-# INFO aython: ok rej_while.py [reject] refused: aython: unsupported: while statement
+$ uv run aython check tests/mvp/rej_for.py
+# INFO aython: ok rej_for.py [reject] refused: aython: unsupported: for statement
 ```
 
 A program that fails at runtime prints one line to stderr and exits 1 (no tracebacks in the MVP):
@@ -74,7 +84,7 @@ $ uv run aython run oops.py   # where oops.py is: x = 1 // 0
 
 ## Limits (MVP)
 
-No loops yet and no functions, no strings/dicts/floats, no negative indexing, no `try/except`. Integers never exceed 64 bits. Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
+No `for`, no functions, no strings/dicts/floats, no negative indexing, no `try/except`. Integers never exceed 64 bits. Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
 
 ## Layout
 
