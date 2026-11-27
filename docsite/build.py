@@ -43,6 +43,7 @@ INDEX = "index.html"
 # loudly if one goes missing, so the page can never quote dead code.
 READER_EXAMPLES = [
     ("pass_arith.py", ["int_new", "int_add", "int_mul", "aython_print_obj"]),
+    ("pass_if_basic.py", ["obj_lt", "obj_eq", "aython_not", "aython_print_obj"]),
     ("pass_list_mut.py", ["list_new", "list_append", "list_load", "list_store", "obj_len"]),
     ("pass_alias.py", ["aython_incref", "aython_decref", "list_append"]),
 ]

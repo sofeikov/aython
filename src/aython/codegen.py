@@ -39,6 +39,24 @@ OWN_LEN = 1
 OWN_LIST = 2
 OWN_APPEND = 2
 OWN_ASSIGN = 1
+OWN_IF_TEST = 2
+
+# Suffixes for generated branch labels. Handed out by _next_label, which
+# counts up from 1 per generate() call. Module-global rather than threaded
+# through every emitter: generation is single-threaded, one program at a
+# time, and the reset in generate() keeps programs independent.
+_label_seq = 0
+
+
+def _next_label() -> int:
+    """Hand out a fresh numeric suffix for generated branch labels.
+
+    Returns:
+        A positive integer unique within the current program.
+    """
+    global _label_seq
+    _label_seq += 1
+    return _label_seq
 
 # Runtime helpers: arithmetic, all borrowed in, new owned reference out.
 RUNTIME_INT_NEW = "int_new"
@@ -125,6 +143,8 @@ def generate(tree: ast.Module, variables: list[str]) -> str:
         CodegenError: If an unexpected node reaches the emitter.
     """
     frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
+    global _label_seq
+    _label_seq = 0  # branch labels start over for each program
     total_nodes = sum(1 for _ in ast.walk(tree))
     temp_slots = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS
     frame_bytes = _align_up((frame.nvars + temp_slots) * WORD_SIZE, FRAME_ALIGN)
@@ -287,6 +307,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         return _emit_augassign(node, frame, depth)
     elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
         return _emit_call_stmt(node.value, node, frame, depth)
+    elif isinstance(node, ast.If):
+        return _emit_if(node, frame, depth)
     raise CodegenError(f"unexpected statement {type(node).__name__}")
 
 
@@ -383,6 +405,68 @@ def _emit_augassign(node: ast.AugAssign, frame: Frame, depth: int) -> list[str]:
         f"mov rax, {spill}  # rax = recomputed value again",
         f"mov {_slot(frame, name)}, rax  # {name} now owns it",
     ]
+    return lines
+
+
+def _emit_if(node: ast.If, frame: Frame, depth: int) -> list[str]:
+    """Emit ``if``/``elif``/``else`` with normalized truthiness.
+
+    The test can be any supported expression, not just a comparison, so
+    it is normalized first: one ``aython_not`` call turns any value into
+    an immortal bool, and comparing that against immortal ``False``
+    decides the branch. ``elif`` needs no special case: the parser nests
+    it as an ``If`` inside ``orelse``, and recursion emits it. Joining
+    needs no merge logic: variables live in memory slots, and every
+    statement releases-then-stores atomically, so both paths agree on
+    ownership by construction. Temps are dead by branch time (each
+    statement releases its own), so bodies reuse the same slots.
+
+    The one rule the layout obeys: no call sits between the final ``cmp``
+    and its conditional jump (calls clobber flags), so the test value is
+    parked, released, reloaded, compared, and jumped in that order.
+
+    Args:
+        node: Validated ``If`` with test, body, and orelse branches.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for the test (two slots: value, normalized).
+
+    Returns:
+        Assembly lines executing exactly one branch.
+    """
+    n = _next_label()
+    t_val, t_norm = _temp(frame, depth), _temp(frame, depth + 1)
+    sub = depth + OWN_IF_TEST
+    lines = [f"# line {_line_no(node)}: if <test>: (normalize truthiness, run one branch)"]
+    lines += _emit_expr(node.test, frame, sub)
+    lines += [
+        f"mov {t_val}, rax  # park the owned test value",
+        f"mov rdi, {t_val}  # arg = test value (helper borrows it)",
+        f"call {RUNTIME_NOT}  # rax = owned immortal (!test): False means truthy",
+        f"mov {t_norm}, rax  # park the normalized negation",
+        f"mov rdi, {t_val}  # release the original test value",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_norm}  # release the normalized bool too",
+        f"call {RUNTIME_DECREF}  # no-op for immortals, kept uniform",
+        f"mov rax, {t_norm}  # reload (!test): calls above clobbered rax AND flags",
+        f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
+        f"cmp rax, rcx  # !test == False means the test was truthy; the jump reads these flags",
+    ]
+    if node.orelse:
+        lines += [f"je .Lif_then_{n}  # truthy test runs first; else-branch falls through"]
+        for stmt in node.orelse:
+            lines += _emit_stmt(stmt, frame, depth)
+        lines += [
+            f"jmp .Lif_end_{n}  # else ran; skip the then-branch",
+            f".Lif_then_{n}:  # truthy tests land here",
+        ]
+        for stmt in node.body:
+            lines += _emit_stmt(stmt, frame, depth)
+        lines.append(f".Lif_end_{n}:  # both paths rejoin; slots agree by construction")
+    else:
+        lines += [f"jne .Lif_end_{n}  # falsy test skips the body"]
+        for stmt in node.body:
+            lines += _emit_stmt(stmt, frame, depth)
+        lines.append(f".Lif_end_{n}:  # rejoin; nothing was assigned on the skipped path")
     return lines
 
 

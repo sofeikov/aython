@@ -6,6 +6,7 @@ the variable names in order of first appearance for frame layout.
 
 Supported statements: ``Assign`` (``Name`` or ``a[i]`` target, single
 target only), ``AugAssign`` (``+=``/``-=``/``*=`` on a ``Name``),
+``If``/``elif``/``else`` with any supported test expression, and
 ``Expr`` holding a ``Call``. Supported expressions: int/bool/None
 constants, ``List``, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
 ``not``), single-operator comparisons, ``Subscript`` loads (no slices),
@@ -118,7 +119,7 @@ def check_statement(node: ast.stmt, variables: list[str]) -> None:
     elif isinstance(node, ast.Expr):
         _check_expr_statement(node)
     elif isinstance(node, ast.If):
-        raise _unsupported("if statement")
+        _check_if(node, variables)
     elif isinstance(node, ast.While):
         raise _unsupported("while statement")
     elif isinstance(node, (ast.For, ast.AsyncFor)):
@@ -191,10 +192,31 @@ def _check_subscript_store_target(node: ast.Subscript, variables: list[str]) -> 
     _remember(variables, base.id)
 
 
-def _check_augassign(node: ast.AugAssign, variables: list[str]) -> None:
-    """Validate an augmented assignment (``+=``/``-=``/``*=``).
+def _check_if(node: ast.If, variables: list[str]) -> None:
+    """Validate an ``if``/``elif``/``else`` statement.
+
+    The test is any supported expression; truthiness is decided by the
+    generated code (single ``not`` plus a False-identity compare), so no
+    branch needs the test to be a comparison. ``elif`` arrives as a
+    nested ``If`` in ``orelse`` and is handled by recursion.
 
     Args:
+        node: The ``If`` node with test, body, and orelse branches.
+        variables: Ordered accumulator of variable names.
+
+    Raises:
+        FrontendError: Never for the ``If`` shape itself; inner
+            statements and the test are validated recursively.
+    """
+    check_expr(node.test)
+    for stmt in node.body:
+        check_statement(stmt, variables)
+    for stmt in node.orelse:
+        check_statement(stmt, variables)
+
+
+def _check_augassign(node: ast.AugAssign, variables: list[str]) -> None:
+    """Validate an augmented assignment (``+=``/``-=``/``*=``).
         node: The ``AugAssign`` node; target must be a ``Name``.
         variables: Ordered accumulator of variable names.
 
