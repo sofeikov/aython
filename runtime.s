@@ -129,7 +129,22 @@ str_int64min:  # literal for most negative int64
 # ---- abort helpers: one shared stub per error kind --------------------
 # Each loads its message and falls into abort_msg (write + exit, never
 # returns). All runtime helpers jump here; sharing one copy keeps the
-# spelling of every message in exactly one place.
+# spelling of every message in exactly one place. Exported so generated
+# code (arity checks today) can abort the same way helpers do.
+.globl abort_msg
+.type abort_msg, @function
+.globl abort_type
+.type abort_type, @function
+.globl abort_index
+.type abort_index, @function
+.globl abort_zero
+.type abort_zero, @function
+.globl abort_overflow
+.type abort_overflow, @function
+.globl abort_memory
+.type abort_memory, @function
+.globl abort_recursion
+.type abort_recursion, @function
 abort_msg:  # shared abort entry point
     mov rdx, rsi  # rdx gets message length from rsi
     mov rsi, rdi  # rsi gets message pointer from rdi

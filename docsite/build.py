@@ -45,6 +45,7 @@ READER_EXAMPLES = [
     ("pass_arith.py", ["int_new", "int_add", "int_mul", "aython_print_obj"]),
     ("pass_if_basic.py", ["obj_lt", "obj_eq", "aython_not", "aython_print_obj"]),
     ("pass_while_sum.py", ["obj_le", "int_add", "aython_not", "aython_print_obj"]),
+    ("pass_fn_fib.py", ["obj_lt", "int_sub", "aython_not", "aython_print_obj"]),
     ("pass_list_mut.py", ["list_new", "list_append", "list_load", "list_store", "obj_len"]),
     ("pass_alias.py", ["aython_incref", "aython_decref", "list_append"]),
 ]
@@ -188,8 +189,8 @@ def reader_data() -> dict:
     for filename, syms in READER_EXAMPLES:
         path = root / "tests" / "mvp" / filename
         source = path.read_text(encoding="utf-8")
-        tree, variables = frontend.compile_source(source, filename)
-        asm = codegen.generate(tree, variables)
+        tree, variables, funcs = frontend.compile_source(source, filename)
+        asm = codegen.generate(tree, variables, funcs)
         examples.append(
             {
                 "name": filename,

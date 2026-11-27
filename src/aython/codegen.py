@@ -47,6 +47,13 @@ OWN_IF_TEST = 2
 # time, and the reset in generate() keeps programs independent.
 _label_seq = 0
 
+# Current function table (name -> full slot list, params first) and the
+# function being emitted (None for the top-level main). Same deal as the
+# label counter: set once per generate(), read by the emitters that need
+# arity and slot layout without threading another parameter everywhere.
+_func_params: dict[str, list[str]] = {}
+_current_fn: str | None = None
+
 
 def _next_label() -> int:
     """Hand out a fresh numeric suffix for generated branch labels.
@@ -118,44 +125,71 @@ class CodegenError(Exception):
 
 @dataclass(frozen=True)
 class Frame:
-    """Read-only frame layout for one program.
+    """Read-only frame layout for one program or function.
 
     Args:
         var_index: Mapping of variable name to 0-based slot number.
         nvars: Number of variable slots in the frame.
+        reserved: Extra hidden slots above the variables (the function
+            return-value slot); expression temps start above those.
     """
 
     var_index: dict[str, int]
     nvars: int
+    reserved: int = 0
 
 
-def generate(tree: ast.Module, variables: list[str]) -> str:
+def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]) -> str:
     """Emit complete assembly text for a validated program.
+
+    The top-level statements become ``main_main``; each user function
+    becomes its own ``fn_<name>`` with params in the lowest slots.
 
     Args:
         tree: Validated module; every node passed ``frontend`` checks.
-        variables: Variable names in first-appearance order.
+        variables: Top-level variable names in first-appearance order.
+        funcs: Function table: name to full slot list (params first).
 
     Returns:
-        Full Intel-syntax GAS source defining global ``main_main``.
+        Full Intel-syntax GAS source defining the entry points.
 
     Raises:
         CodegenError: If an unexpected node reaches the emitter.
     """
-    frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
-    global _label_seq
+    global _label_seq, _func_params, _current_fn
     _label_seq = 0  # branch labels start over for each program
-    total_nodes = sum(1 for _ in ast.walk(tree))
-    temp_slots = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS
-    frame_bytes = _align_up((frame.nvars + temp_slots) * WORD_SIZE, FRAME_ALIGN)
-    log.debug("codegen: nvars=%d nodes=%d frame=%d", frame.nvars, total_nodes, frame_bytes)
-    lines = _header_lines()
-    lines += _prologue_lines(frame, frame_bytes)
+    _func_params = funcs
+    frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
+    log.debug("codegen: nvars=%d funcs=%d", frame.nvars, len(funcs))
+    lines = _file_header_lines()
+    lines += _header_lines("main_main")
+    lines += _prologue_lines(frame, _frame_bytes(tree, frame))
+    _current_fn = None
     for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue  # declarations emit as fn_<name> below, not inline
         lines += _emit_stmt(node, frame, 0)
     lines += _epilogue_lines(frame)
+    for name in funcs:
+        lines += _emit_function(tree, name)
     lines += _footer_lines()
     return "\n".join(lines) + "\n"
+
+
+def _frame_bytes(tree: ast.Module, frame: Frame) -> int:
+    """Compute the fixed frame size for a body of statements.
+
+    Args:
+        tree: Module whose nodes size the temp area (a safe upper bound
+            shared by main and every function frame).
+        frame: Frame layout with variable and reserved slots.
+
+    Returns:
+        16-aligned byte count to subtract from ``rsp`` once.
+    """
+    total_nodes = sum(1 for _ in ast.walk(tree))
+    temp_slots = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS
+    return _align_up((frame.nvars + frame.reserved + temp_slots) * WORD_SIZE, FRAME_ALIGN)
 
 
 def _align_up(value: int, align: int) -> int:
@@ -189,27 +223,68 @@ def _temp(frame: Frame, depth: int) -> str:
 
     Args:
         frame: Frame layout giving the variable area size.
-        depth: 0-based temporary index above the variable slots.
+        depth: 0-based temporary index above the variable (and reserved) slots.
 
     Returns:
         A string like ``[rbp-40]`` addressing the 8-byte temp slot.
     """
-    return f"[rbp-{WORD_SIZE * (frame.nvars + depth + 1)}]"
+    return f"[rbp-{WORD_SIZE * (frame.nvars + frame.reserved + depth + 1)}]"
 
 
-def _header_lines() -> list[str]:
-    """Emit the file header and ``main_main`` declaration.
+def _ret_slot(frame: Frame) -> str:
+    """Render the memory operand for the function return-value slot.
+
+    Only meaningful for function frames (``reserved`` is 1 there); the
+    epilogue reads it after releasing every local.
+
+    Args:
+        frame: Function frame layout with one reserved slot.
 
     Returns:
-        Assembly lines up to and including the function label.
+        A string like ``[rbp-24]`` addressing the 8-byte return slot.
+    """
+    return f"[rbp-{WORD_SIZE * (frame.nvars + 1)}]"
+
+
+def _fn_sym(name: str) -> str:
+    """Map a Python function name to its assembly symbol.
+
+    Args:
+        name: Validated ``def`` name (identifier characters only).
+
+    Returns:
+        The ``fn_<name>`` symbol emitted and called.
+    """
+    return f"fn_{name}"
+
+
+def _file_header_lines() -> list[str]:
+    """Emit the once-per-file assembler directives.
+
+    Returns:
+        The syntax and section setup lines.
     """
     return [
         ".intel_syntax noprefix  # numbers/names need no % or $ prefixes below",
         ".text  # following symbols live in the executable code section",
-        ".globl main_main  # the runtime's _start calls into this symbol",
-        ".type main_main, @function  # marks it as code (not data) for the linker",
+    ]
+
+
+def _header_lines(sym: str) -> list[str]:
+    """Emit one function declaration (export, type, label).
+
+    Args:
+        sym: Symbol to export (``main_main`` or ``fn_<name>``).
+
+    Returns:
+        Assembly lines up to and including the function label.
+    """
+    caller = "the runtime's _start" if sym == "main_main" else "generated callers"
+    return [
+        f".globl {sym}  # {caller} link against this symbol",
+        f".type {sym}, @function  # marks it as code (not data) for the linker",
         ".p2align 4  # align the entry to 16 bytes for efficient fetching",
-        "main_main:  # runtime calls here with no args; we own the frame below",
+        f"{sym}:  # entry; user args (if any) wait on the stack above the return address",
     ]
 
 
@@ -311,6 +386,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         return _emit_if(node, frame, depth)
     elif isinstance(node, ast.While):
         return _emit_while(node, frame, depth)
+    elif isinstance(node, ast.Return):
+        return _emit_return(node, frame, depth)
     raise CodegenError(f"unexpected statement {type(node).__name__}")
 
 
@@ -518,6 +595,175 @@ def _emit_while(node: ast.While, frame: Frame, depth: int) -> list[str]:
         f"jmp .Lwhile_top_{n}  # body ran; re-test with the updated slots",
         f".Lwhile_end_{n}:  # exited; slots hold whatever the last pass left",
     ]
+    return lines
+
+
+def _emit_function(tree: ast.Module, name: str) -> list[str]:
+    """Emit one user function as ``fn_<name>`` with its own frame.
+
+    Params arrive on the caller-pushed stack: after the call's return
+    address, ``[rbp+16+8*i]`` holds param ``i``, and a count sits in
+    ``r10d``. The callee checks the count first (wrong arity aborts
+    ``TypeError``, like CPython), adopts each arg pointer into its slot
+    (ownership transfers; the caller must not decref), inits the rest to
+    ``None``, and runs the body. Falling off the end returns ``None``.
+    Native stack depth is the recursion limit; deep recursion faults
+    instead of aborting cleanly (documented, not guarded).
+
+    Args:
+        tree: Module sizing the shared temp-area upper bound.
+        name: Validated function name; slots come from the global table.
+
+    Returns:
+        Assembly lines for the whole function including its epilogue.
+    """
+    global _current_fn
+    _current_fn = name
+    slots = _func_params[name]
+    body_node = _find_def(tree, name)
+    assert body_node is not None
+    nparams = len(body_node.args.args)
+    frame = Frame(
+        var_index={s: i for i, s in enumerate(slots)},
+        nvars=len(slots),
+        reserved=1,
+    )
+    sym = _fn_sym(name)
+    lines = _header_lines(sym)
+    lines += _prologue_lines(frame, _frame_bytes(tree, frame))
+    lines += [
+        f"# adopt params: caller pushed arg0..arg{nparams - 1 if nparams else 0}, count in r10d",
+        f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
+        f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
+    ]
+    for i in range(nparams):
+        lines.append(f"mov rax, [rbp+{16 + 8 * i}]  # arg{i}: caller's owned ref, adopted not increfed")
+        lines.append(f"mov {_slot(frame, slots[i])}, rax  # param slot takes ownership; caller forgets it")
+    lines.append(f"# body of {name} (every return jumps forward to .Lret_{sym}):")
+    # Body statements are emitted into a buffer so the shared epilogue
+    # can be appended once, after them, under the return label.
+    body: list[str] = []
+    for stmt in body_node.body:
+        body += _emit_stmt(stmt, frame, 0)
+    # Falling off the end returns None, like CPython.
+    body += [
+        f"lea rax, {SINGLETON_NONE}[rip]  # fell off the end: the answer is None",
+        "mov rdi, rax  # arg = None singleton",
+        f"call {RUNTIME_INCREF}  # own the returned None",
+        f"mov {_ret_slot(frame)}, rax  # park it for the shared epilogue",
+        f"jmp .Lret_{sym}  # join the normal return path",
+    ]
+    lines += body
+    lines += [
+        f".Lret_{sym}:  # every return lands here with the value parked in the return slot",
+        f"# shared epilogue for {name}: release every local, return the parked value",
+    ]
+    for s in slots:
+        lines.append(f"mov rdi, {_slot(frame, s)}  # release local {s}")
+        lines.append(f"call {RUNTIME_DECREF}  # (params die here too; ownership was ours)")
+    lines += [
+        f"mov rax, {_ret_slot(frame)}  # rax = owned return value for the caller",
+        "mov rsp, rbp  # drop the whole frame",
+        "pop rbp  # restore the caller's frame base",
+        "ret  # back to the caller; stack args were already cleaned by them",
+    ]
+    _current_fn = None
+    return lines
+
+
+def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
+    """Locate a top-level function definition by name.
+
+    Args:
+        tree: Validated module to search.
+        name: Function name from the global table.
+
+    Returns:
+        The ``FunctionDef`` node, or None if it is not top-level
+        (which the frontend forbids, so None means a frontend bug).
+    """
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    return None
+
+
+def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
+    """Emit ``return`` (or bare ``return`` meaning ``None``).
+
+    The value is parked in the reserved return slot and control jumps to
+    the function's shared epilogue, which releases every local first so
+    no path leaks. Must only run inside a function body.
+
+    Args:
+        node: Validated ``Return``; value may be None.
+        frame: Function frame layout with one reserved slot.
+        depth: Temp base for the returned expression.
+
+    Returns:
+        Assembly lines that never fall through to the next statement.
+
+    Raises:
+        CodegenError: If emitted outside a function (frontend bug).
+    """
+    if _current_fn is None:
+        raise CodegenError("return outside function")
+    sym = _fn_sym(_current_fn)
+    lines = [f"# line {_line_no(node)}: return <expr> (park value, release locals, leave)"]
+    if node.value is not None:
+        lines += _emit_expr(node.value, frame, depth)
+    else:
+        lines += [
+            f"lea rax, {SINGLETON_NONE}[rip]  # bare return means None",
+            "mov rdi, rax  # arg = None singleton",
+            f"call {RUNTIME_INCREF}  # own the returned None",
+        ]
+    lines += [
+        f"mov {_ret_slot(frame)}, rax  # park the owned value where decrefs cannot touch it",
+        f"jmp .Lret_{sym}  # shared epilogue releases locals, returns the parked value",
+    ]
+    return lines
+
+
+def _emit_user_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit a call to a user-defined function with stack-passed args.
+
+    Each arg is evaluated to an owned temp, then all are pushed in
+    reverse so arg0 lands deepest (``[rbp+16]`` in the callee). An odd
+    count gets an 8-byte pad so the ``call`` sees 16-aligned ``rsp``;
+    the count travels in ``r10d`` for the callee's arity check. The
+    callee adopts every arg (no incref); the caller just pops the stack
+    afterwards and owns the returned ``rax``.
+
+    Args:
+        name: Validated function name in the global table.
+        args: Already-validated argument expressions.
+        frame: Caller frame layout for slots and temps.
+        depth: Temp base; one slot per argument above it.
+
+    Returns:
+        Assembly lines leaving the owned result in rax.
+    """
+    n = len(args)
+    lines = [f"# call {name}(...) ({n} args on the stack, count in r10d)"]
+    sub = depth + n + 1
+    for i, arg in enumerate(args):
+        lines += _emit_expr(arg, frame, sub)
+        lines.append(f"mov {_temp(frame, depth + i)}, rax  # park owned arg{i}")
+    # Pad FIRST so the args always sit directly above the return address:
+    # [rbp+16+8*i] is arg i regardless of parity. Padding after the pushes
+    # would wedge a dead slot between the return address and arg0.
+    if n % 2 == 1:
+        lines.append("sub rsp, 8  # pad: odd arg count would misalign rsp at call")
+    for i in range(n - 1, -1, -1):
+        lines.append(f"push qword ptr {_temp(frame, depth + i)}  # arg{i} (reverse: arg0 deepest)")
+    lines += [
+        f"mov r10d, {n}  # argc for the callee's arity check",
+        f"call {_fn_sym(name)}  # rax = owned result; args adopted, not borrowed",
+    ]
+    cleanup = 8 * (n + n % 2)
+    if cleanup:
+        lines.append(f"add rsp, {cleanup}  # drop our arg slots (ownership already transferred)")
     return lines
 
 
@@ -806,9 +1052,10 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
 
     ``print``/``append`` in value position evaluate their effects and
     then produce an owned ``None``, matching CPython's return value.
+    User functions return whatever they parked in the return slot.
 
     Args:
-        node: Validated ``print``/``len``/``append`` call.
+        node: Validated ``print``/``len``/``append``/user-function call.
         frame: Frame layout for slots and temps.
         depth: Temp base for argument spills.
 
@@ -819,6 +1066,8 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         CodegenError: On any other callee (frontend bug).
     """
     func = node.func
+    if isinstance(func, ast.Name) and func.id in _func_params:
+        return _emit_user_call(func.id, node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "print":
         lines = _emit_print(node.args, node, frame, depth)
         lines += [
