@@ -292,8 +292,10 @@ def _prologue_lines(frame: Frame, frame_bytes: int) -> list[str]:
     """Emit the single frame setup and slot initialization.
 
     Every variable slot starts as a borrowed reference to the immortal
-    ``None`` singleton, so use-before-assign reads ``None`` instead of
-    dereferencing null. Straight-line corpus programs never do this.
+    ``None`` singleton. Reads of never-assigned names are refused by the
+    frontend, so ``None`` here only surfaces for maybe-assigned slots
+    (e.g. a name bound on just one side of an ``if`` whose other side
+    ran) — CPython would raise ``NameError`` there, a documented gap.
 
     Args:
         frame: Frame layout with the variable slots to initialize.

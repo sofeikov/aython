@@ -16,7 +16,7 @@ uv sync
 
 ## Write a program
 
-Straight lines plus branches, loops, and calls: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, lists, `+ - * // %` (Python floor semantics), unary `-`, `not`, single comparisons, `a[i]`, `len(...)`, calls. No `for`, no `and`/`or`, no strings, dicts, or imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
+Straight lines plus branches, loops, and calls: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, lists, `+ - * // %` (Python floor semantics; `+` concats and `*` repeats lists), unary `-`, `not`, single comparisons, `a[i]`, `len(...)`, calls. No `for`, no `and`/`or`, no strings, dicts, or imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
 
 ```python
 # demo.py

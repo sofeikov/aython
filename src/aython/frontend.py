@@ -132,7 +132,7 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
     elif isinstance(node, ast.AugAssign):
         _check_augassign(node, variables, funcs, scope)
     elif isinstance(node, ast.Expr):
-        _check_expr_statement(node, funcs, scope)
+        _check_expr_statement(node, variables, funcs, scope)
     elif isinstance(node, ast.If):
         _check_if(node, variables, funcs, scope)
     elif isinstance(node, ast.While):
@@ -142,7 +142,7 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
             raise _unsupported("nested def (define functions at top level only)")
         _check_def(node, funcs)
     elif isinstance(node, ast.Return):
-        _check_return(node, funcs, scope)
+        _check_return(node, variables, funcs, scope)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
         raise _unsupported("for statement")
     elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -185,12 +185,16 @@ def _check_assign(node: ast.Assign, variables: list[str], funcs: dict[str, list[
         raise _unsupported("multiple assignment targets")
     target = node.targets[0]
     if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
+        # Check the value FIRST so `x = x + 1` cannot read the slot the
+        # target is about to create; CPython raises NameError there.
+        check_expr(node.value, variables, funcs, scope)
         _remember(variables, target.id)
+        return
     elif isinstance(target, ast.Subscript) and isinstance(target.ctx, ast.Store):
         _check_subscript_store_target(target, variables, funcs, scope)
     else:
         raise _unsupported(f"assignment target {type(target).__name__}")
-    check_expr(node.value, funcs, scope)
+    check_expr(node.value, variables, funcs, scope)
 
 
 def _check_subscript_store_target(node: ast.Subscript, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -206,7 +210,7 @@ def _check_subscript_store_target(node: ast.Subscript, variables: list[str], fun
     Raises:
         FrontendError: On slices, multi-indices, or non-name bases.
     """
-    _check_index(node.slice, funcs, scope)
+    _check_index(node.slice, variables, funcs, scope)
     base = node.value
     if not isinstance(base, ast.Name):
         raise _unsupported("subscript store on non-name")
@@ -231,7 +235,7 @@ def _check_if(node: ast.If, variables: list[str], funcs: dict[str, list[str]], s
         FrontendError: Never for the ``If`` shape itself; inner
             statements and the test are validated recursively.
     """
-    check_expr(node.test, funcs, scope)
+    check_expr(node.test, variables, funcs, scope)
     for stmt in node.body:
         check_statement(stmt, variables, funcs, scope)
     for stmt in node.orelse:
@@ -258,7 +262,7 @@ def _check_while(node: ast.While, variables: list[str], funcs: dict[str, list[st
     """
     if node.orelse:
         raise _unsupported("while-else clause")
-    check_expr(node.test, funcs, scope)
+    check_expr(node.test, variables, funcs, scope)
     for stmt in node.body:
         check_statement(stmt, variables, funcs, scope)
 
@@ -278,14 +282,15 @@ def _check_augassign(node: ast.AugAssign, variables: list[str], funcs: dict[str,
     if not isinstance(node.target, ast.Name):
         raise _unsupported("augmented assignment to non-name")
     _remember(variables, node.target.id)
-    check_expr(node.value, funcs, scope)
+    check_expr(node.value, variables, funcs, scope)
 
 
-def _check_expr_statement(node: ast.Expr, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_expr_statement(node: ast.Expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a bare-expression statement (calls only).
 
     Args:
         node: The ``Expr`` statement node.
+        variables: Module-level assigned names for top-level reads.
         funcs: Function table for validating the call.
         scope: Enclosing function slots, or None at module top level.
 
@@ -294,10 +299,10 @@ def _check_expr_statement(node: ast.Expr, funcs: dict[str, list[str]], scope: li
     """
     if not isinstance(node.value, ast.Call):
         raise _unsupported("bare expression (only calls allowed)")
-    check_expr(node.value, funcs, scope)
+    check_expr(node.value, variables, funcs, scope)
 
 
-def check_expr(node: ast.expr, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Recursively validate one expression node.
 
     Args:
@@ -313,20 +318,20 @@ def check_expr(node: ast.expr, funcs: dict[str, list[str]], scope: list[str] | N
     if isinstance(node, ast.Constant):
         _check_constant(node)
     elif isinstance(node, ast.Name):
-        _check_name_load(node, scope)
+        _check_name_load(node, variables, scope)
     elif isinstance(node, ast.List):
         for element in node.elts:
-            check_expr(element, funcs, scope)
+            check_expr(element, variables, funcs, scope)
     elif isinstance(node, ast.BinOp):
-        _check_binop(node, funcs, scope)
+        _check_binop(node, variables, funcs, scope)
     elif isinstance(node, ast.UnaryOp):
-        _check_unaryop(node, funcs, scope)
+        _check_unaryop(node, variables, funcs, scope)
     elif isinstance(node, ast.Compare):
-        _check_compare(node, funcs, scope)
+        _check_compare(node, variables, funcs, scope)
     elif isinstance(node, ast.Subscript):
-        _check_subscript_load(node, funcs, scope)
+        _check_subscript_load(node, variables, funcs, scope)
     elif isinstance(node, ast.Call):
-        _check_call(node, funcs, scope)
+        _check_call(node, variables, funcs, scope)
     elif isinstance(node, ast.BoolOp):
         raise _unsupported("and/or (BoolOp)")
     elif isinstance(node, (ast.Dict, ast.DictComp)):
@@ -373,26 +378,32 @@ def _check_constant(node: ast.Constant) -> None:
     raise _unsupported(f"literal {type(value).__name__}")
 
 
-def _check_name_load(node: ast.Name, scope: list[str] | None) -> None:
+def _check_name_load(node: ast.Name, variables: list[str], scope: list[str] | None) -> None:
     """Validate a variable read.
 
     Args:
         node: The ``Name`` node, which must be in ``Load`` context.
-        scope: None at module top level (reads unchecked legacy
-            behavior); the function's slot list inside a body.
+        variables: Module-level assigned names; a top-level read must
+            resolve to one assigned by an earlier statement.
+        scope: None at module top level; the function's slot list
+            inside a body, where every read must resolve to a slot.
 
     Raises:
-        FrontendError: On ``Store``/``Del`` contexts leaking into
-            expression position, or on reads that resolve to neither a
-            slot nor a known function inside a function body.
+        FrontendError: On reads of names with no slot (use before
+            assignment, or a global/closure from inside a function).
     """
     if not isinstance(node.ctx, ast.Load):
         raise _unsupported(f"name context {type(node.ctx).__name__}")
-    if scope is not None and node.id not in scope:
-        raise _unsupported(f"name {node.id!r} is not assigned in this function (no globals or closures in MVP)")
+    if scope is not None:
+        if node.id not in scope:
+            raise _unsupported(f"name {node.id!r} is not assigned in this function (no globals or closures in MVP)")
+    elif node.id not in variables:
+        # Function names have no value slots either (calls resolve
+        # through _check_call, never here), so this covers them too.
+        raise _unsupported(f"use of unassigned name {node.id!r} (assign before use)")
 
 
-def _check_binop(node: ast.BinOp, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a binary operation (``+ - * // %`` only).
 
     Args:
@@ -405,11 +416,11 @@ def _check_binop(node: ast.BinOp, funcs: dict[str, list[str]], scope: list[str] 
     """
     if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)):
         raise _unsupported(f"binary operator {type(node.op).__name__}")
-    check_expr(node.left, funcs, scope)
-    check_expr(node.right, funcs, scope)
+    check_expr(node.left, variables, funcs, scope)
+    check_expr(node.right, variables, funcs, scope)
 
 
-def _check_unaryop(node: ast.UnaryOp, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_unaryop(node: ast.UnaryOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a unary operation (``-x`` and ``not x`` only).
 
     Args:
@@ -423,7 +434,7 @@ def _check_unaryop(node: ast.UnaryOp, funcs: dict[str, list[str]], scope: list[s
         FrontendError: On ``+x``/``~x`` or bad operands.
     """
     if isinstance(node.op, ast.Not):
-        check_expr(node.operand, funcs, scope)
+        check_expr(node.operand, variables, funcs, scope)
         return
     if not isinstance(node.op, ast.USub):
         raise _unsupported(f"unary operator {type(node.op).__name__}")
@@ -435,10 +446,10 @@ def _check_unaryop(node: ast.UnaryOp, funcs: dict[str, list[str]], scope: list[s
         and operand.value == ABS_LITERAL_MAX
     ):
         return
-    check_expr(operand, funcs, scope)
+    check_expr(operand, variables, funcs, scope)
 
 
-def _check_compare(node: ast.Compare, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_compare(node: ast.Compare, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a comparison (exactly one operator).
 
     Args:
@@ -456,11 +467,11 @@ def _check_compare(node: ast.Compare, funcs: dict[str, list[str]], scope: list[s
         node.ops[0], (ast.Lt, ast.LtE, ast.Eq, ast.NotEq, ast.Gt, ast.GtE)
     ):
         raise _unsupported(f"comparison {type(node.ops[0]).__name__}")
-    check_expr(node.left, funcs, scope)
-    check_expr(node.comparators[0], funcs, scope)
+    check_expr(node.left, variables, funcs, scope)
+    check_expr(node.comparators[0], variables, funcs, scope)
 
 
-def _check_index(node: ast.expr, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a subscript index expression.
 
     Args:
@@ -477,10 +488,10 @@ def _check_index(node: ast.expr, funcs: dict[str, list[str]], scope: list[str] |
         raise _unsupported("slices")
     if isinstance(node, ast.Tuple):
         raise _unsupported("multiple indices")
-    check_expr(node, funcs, scope)
+    check_expr(node, variables, funcs, scope)
 
 
-def _check_subscript_load(node: ast.Subscript, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a subscript read (``a[i]``).
 
     Args:
@@ -494,11 +505,11 @@ def _check_subscript_load(node: ast.Subscript, funcs: dict[str, list[str]], scop
     """
     if not isinstance(node.ctx, ast.Load):
         raise _unsupported("subscript store outside assignment")
-    check_expr(node.value, funcs, scope)
-    _check_index(node.slice, funcs, scope)
+    check_expr(node.value, variables, funcs, scope)
+    _check_index(node.slice, variables, funcs, scope)
 
 
-def _check_call(node: ast.Call, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a call to ``print``/``len``/``*.append`` or a user function.
 
     Arity is checked at runtime (the callee compares the passed count
@@ -519,22 +530,22 @@ def _check_call(node: ast.Call, funcs: dict[str, list[str]], scope: list[str] | 
     func = node.func
     if isinstance(func, ast.Name) and func.id == "print":
         for argument in node.args:
-            check_expr(argument, funcs, scope)
+            check_expr(argument, variables, funcs, scope)
         return
     if isinstance(func, ast.Name) and func.id == "len":
         if len(node.args) != 1:
             raise _unsupported("len arity (exactly one argument)")
-        check_expr(node.args[0], funcs, scope)
+        check_expr(node.args[0], variables, funcs, scope)
         return
     if isinstance(func, ast.Name) and func.id in funcs:
         for argument in node.args:
-            check_expr(argument, funcs, scope)
+            check_expr(argument, variables, funcs, scope)
         return
     if isinstance(func, ast.Attribute) and func.attr == "append":
         if len(node.args) != 1:
             raise _unsupported("append arity (exactly one argument)")
-        check_expr(func.value, funcs, scope)
-        check_expr(node.args[0], funcs, scope)
+        check_expr(func.value, variables, funcs, scope)
+        check_expr(node.args[0], variables, funcs, scope)
         return
     if isinstance(func, ast.Name):
         raise _unsupported(f"call {func.id}")
@@ -600,11 +611,12 @@ def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, li
         check_statement(stmt, slots, funcs, slots)
 
 
-def _check_return(node: ast.Return, funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_return(node: ast.Return, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a ``return`` statement.
 
     Args:
         node: The ``Return`` node; the value may be absent (``None``).
+        variables: Module-level assigned names for top-level reads.
         funcs: Function table for validating the returned expression.
         scope: The function's slot list; None means module top level,
             where returning is refused.
@@ -615,4 +627,4 @@ def _check_return(node: ast.Return, funcs: dict[str, list[str]], scope: list[str
     if scope is None:
         raise _unsupported("return outside function")
     if node.value is not None:
-        check_expr(node.value, funcs, scope)
+        check_expr(node.value, variables, funcs, scope)

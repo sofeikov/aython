@@ -1,0 +1,551 @@
+"""Differential fuzzer: random subset programs vs CPython, by seed.
+
+Generates straight-line-plus-branches programs (assign, arithmetic,
+lists, ``print``/``len``/``append``, ``if``, bounded ``while``, and
+non-recursive user functions), builds each with the judge pipeline, and
+compares ELF vs CPython exactly like ``judge.check_file`` does — but
+without needing a ``# mvp:`` marker, since the generator only emits
+in-subset constructs.
+
+Termination is by construction, not timeout: ``while`` loops are always
+``i = 0`` ... ``while i < K`` with the increment unconditionally last in
+the body (no ``if`` inside loop bodies), and calls form a DAG (later
+functions may call earlier ones only; recursion stays in the curated
+corpus). Integer literals stay small so i64 overflow cannot occur; any
+``OverflowError``-vs-success split would be the documented bigint
+divergence and is classified separately rather than failing.
+
+Usage: ``uv run aython fuzz --count 200 --seed 7``.
+"""
+
+import logging
+import random
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import codegen, frontend
+from .judge import ENTRY_SYMBOL, build_program, find_runtime, run_cpython, run_elf
+
+log = logging.getLogger(__name__)
+
+# Generation bounds. Small literals keep every arithmetic result inside
+# i64 (no overflow possible); small loop bounds keep output short.
+INT_LO = -20
+INT_HI = 20
+MAX_LIST_LEN = 4
+MAX_LOOP = 5
+MAX_STMTS = 6
+MAX_NEST = 2
+MAX_FUNCS = 2
+MAX_PARAMS = 2
+MAX_ARGS = 3
+# Exit statuses and kinds.
+EXIT_OK = 0
+# CPython traceback kind, e.g. "ZeroDivisionError: ..." on the last line.
+TRACEBACK_KIND = re.compile(r"^(\w+)(Error|Warning|Exception)?", re.MULTILINE)
+AYTHON_KIND = re.compile(r"aython: (\w+)")
+KNOWN_DIVERGENCE = "OverflowError"
+
+
+@dataclass
+class Env:
+    """Names the generator may use, with static list-length tracking.
+
+    Args:
+        ints: Variables known to hold ints (or fresh unknowns at top).
+        lists: List variables mapped to their exact current length.
+        funcs: Defined function names mapped to parameter counts.
+    """
+
+    ints: list[str] = field(default_factory=list)
+    lists: dict[str, int] = field(default_factory=dict)
+    funcs: dict[str, int] = field(default_factory=dict)
+
+
+class Fuzzer:
+    """Seeded generator for terminating subset programs.
+
+    Args:
+        rng: Seeded random source; same seed replays the same stream.
+    """
+
+    def __init__(self, rng: random.Random) -> None:
+        """Seed the generator.
+
+        Args:
+            rng: Random source controlling every choice below.
+        """
+        self.rng = rng
+        self.var_seq = 0
+
+    def fresh(self, prefix: str = "v") -> str:
+        """Mint a variable name never used before in this program.
+
+        Args:
+            prefix: Name stem; a counter keeps it unique.
+
+        Returns:
+            A fresh identifier like ``v3``.
+        """
+        self.var_seq += 1
+        return f"{prefix}{self.var_seq}"
+
+    def int_expr(self, env: Env, depth: int) -> str:
+        """Render a small integer expression (never divides by zero).
+
+        Division and modulo take nonzero literal divisors; everything
+        else recurses with a depth cap. Values stay far inside i64.
+
+        Args:
+            env: Names available for operands.
+            depth: Remaining nesting budget; 0 forces a leaf.
+
+        Returns:
+            Source text of the expression.
+        """
+        r = self.rng
+        if depth <= 0 or (env.ints and r.random() < 0.4):
+            if env.ints and r.random() < 0.5:
+                return r.choice(env.ints)
+            return str(r.randint(INT_LO, INT_HI))
+        op = r.choice(["+", "-", "*", "//", "%"])
+        left = self.int_expr(env, depth - 1)
+        if op in ("//", "%"):
+            right = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))
+        else:
+            right = self.int_expr(env, depth - 1)
+        return f"({left} {op} {right})"
+
+    def cmp_test(self, env: Env) -> str:
+        """Render a comparison (or ``not``-wrapped truthiness probe).
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of a boolean-valued test.
+        """
+        r = self.rng
+        if env.ints and r.random() < 0.7:
+            a = r.choice(env.ints + [str(r.randint(INT_LO, INT_HI))])
+            b = r.choice(env.ints + [str(r.randint(INT_LO, INT_HI))])
+            return f"{a} {r.choice(['<', '<=', '==', '!=', '>', '>='])} {b}"
+        v = r.choice(env.ints) if env.ints else str(r.randint(0, 5))
+        return f"not {v}" if r.random() < 0.5 else v
+
+    def printable(self, env: Env) -> str:
+        """Render one printable argument expression.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of an int/bool/None/list expression.
+        """
+        r = self.rng
+        choices = ["int"]
+        if env.lists:
+            choices.append("list")
+        if r.random() < 0.2:
+            choices.append("const")
+        kind = r.choice(choices)
+        if kind == "list":
+            name = r.choice(sorted(env.lists))
+            return name if r.random() < 0.7 else f"len({name})"
+        if kind == "const":
+            return r.choice(["True", "False", "None"])
+        return self.int_expr(env, 2)
+
+    def stmt(self, env: Env, nest: int, in_loop: bool, scope: list[str] | None) -> list[str]:
+        """Render 1+ lines for one random statement.
+
+        Loop bodies skip ``if`` (the increment must stay unconditional)
+        and function bodies are validated against their own scope.
+
+        Args:
+            env: Tracked names; updated in place for assignments.
+            nest: Remaining block-nesting budget.
+            in_loop: True inside a ``while`` body (no ``if`` emitted).
+            scope: None at top level; the owning function slots inside
+                a body (reads must resolve there).
+
+        Returns:
+            Source lines for the statement.
+        """
+        r = self.rng
+        kinds = ["assign", "print", "listop"]
+        if nest > 0 and not in_loop:
+            kinds.append("if")
+        if nest > 0:
+            kinds.append("while")
+        kind = r.choice(kinds)
+        if kind == "assign":
+            return [self.assign(env, scope)]
+        if kind == "print":
+            args = ", ".join(self.printable(env) for _ in range(r.randint(1, 3)))
+            return [f"print({args})"]
+        if kind == "listop":
+            return self.listop(env, scope)
+        if kind == "if":
+            return self.if_stmt(env, nest, scope)
+        return self.while_stmt(env, nest, scope)
+
+    def assign(self, env: Env, scope: list[str] | None) -> str:
+        """Render an int assignment, rebinding or defining a name.
+
+        The value is generated before the target is registered, so a
+        fresh name can never read itself (``v = v`` is a NameError in
+        CPython and a refusal here).
+
+        Args:
+            env: Tracked names; the target is recorded as an int.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One assignment line.
+        """
+        r = self.rng
+        if env.ints and r.random() < 0.5:
+            target = r.choice(env.ints)
+        else:
+            target = self.fresh()
+        value = self.int_expr(env, 2)
+        if target not in env.ints:
+            env.ints.append(target)
+            if scope is not None:
+                scope.append(target)
+        return f"{target} = {value}"
+
+    def snapshot(self, env: Env) -> tuple[list[str], dict[str, int]]:
+        """Copy the readable pool for branch-local restoration.
+
+        Args:
+            env: Tracked names to snapshot.
+
+        Returns:
+            Independent copies of the int list and length map.
+        """
+        return (list(env.ints), dict(env.lists))
+
+    def restore(self, env: Env, snap: tuple[list[str], dict[str, int]]) -> None:
+        """Restore the readable pool, dropping branch-born names.
+
+        Slots created inside the branch keep existing (the frontend
+        registered them), but later reads must not see values that only
+        exist when the branch runs — CPython would raise NameError on
+        the untaken path. Lengths likewise revert: appends inside an
+        untaken branch never happened.
+
+        Args:
+            env: Tracked names to restore in place.
+            snap: Snapshot taken before the branch.
+        """
+        ints, lists = snap
+        env.ints[:] = ints
+        env.lists.clear()
+        env.lists.update(lists)
+
+    def listop(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render a list display, append, store, or length print.
+
+        Lengths are tracked exactly (no aliasing generated), so every
+        index is in range and every divisor nonzero.
+
+        Args:
+            env: Tracked names with exact list lengths; updated in place.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One or two source lines.
+        """
+        r = self.rng
+        if not env.lists or r.random() < 0.4:
+            name = self.fresh("a")
+            n = r.randint(0, MAX_LIST_LEN)
+            env.lists[name] = n
+            if scope is not None:
+                scope.append(name)
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+            return [f"{name} = [{elts}]"]
+        name = r.choice(sorted(env.lists))
+        op = r.choice(["append", "store", "load", "len"])
+        if op == "append":
+            env.lists[name] += 1
+            return [f"{name}.append({self.int_expr(env, 1)})"]
+        if op == "store" and env.lists[name] > 0:
+            idx = r.randrange(env.lists[name])
+            return [f"{name}[{idx}] = {self.int_expr(env, 1)}"]
+        if op == "load" and env.lists[name] > 0:
+            idx = r.randrange(env.lists[name])
+            tmp = self.fresh()
+            env.ints.append(tmp)
+            if scope is not None:
+                scope.append(tmp)
+            return [f"{tmp} = {name}[{idx}]"]
+        return [f"print(len({name}))"]
+
+    def if_stmt(self, env: Env, nest: int, scope: list[str] | None) -> list[str]:
+        """Render an ``if``/``else`` with straight-line branches.
+
+        Args:
+            env: Tracked names shared by both branches.
+            nest: Remaining nesting budget for the branches.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            Source lines for the whole statement.
+        """
+        test = self.cmp_test(env)
+        lines = [f"if {test}:"]
+        snap = self.snapshot(env)
+        for _ in range(self.rng.randint(1, 3)):
+            for line in self.stmt(env, 0, False, scope):
+                lines.append(f"    {line}")
+        self.restore(env, snap)
+        if self.rng.random() < 0.6:
+            lines.append("else:")
+            for _ in range(self.rng.randint(1, 3)):
+                for line in self.stmt(env, 0, False, scope):
+                    lines.append(f"    {line}")
+            self.restore(env, snap)
+        return lines
+
+    def while_stmt(self, env: Env, nest: int, scope: list[str] | None) -> list[str]:
+        """Render a provably terminating counter loop.
+
+        Bodies are straight-line only with the increment unconditionally
+        last, so the counter always reaches the bound.
+
+        Args:
+            env: Tracked names; the counter is (re)defined as an int.
+            nest: Unused beyond 0 (bodies do not nest further branches).
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            Source lines for the counter setup plus loop.
+        """
+        r = self.rng
+        ctr = self.fresh("i")
+        if ctr not in env.ints:
+            env.ints.append(ctr)
+        if scope is not None and ctr not in scope:
+            scope.append(ctr)
+        bound = r.randint(1, MAX_LOOP)
+        lines = [f"{ctr} = 0", f"while {ctr} < {bound}:"]
+        snap = self.snapshot(env)
+        for _ in range(r.randint(0, 2)):
+            for line in self.stmt(env, 0, True, scope):
+                if line.startswith(f"{ctr} ="):
+                    continue
+                lines.append(f"    {line}")
+        self.restore(env, snap)
+        lines.append(f"    {ctr} = {ctr} + 1")
+        return lines
+
+    def funcdef(self, env: Env, fname: str, nparams: int) -> list[str]:
+        """Render one non-recursive function definition.
+
+        Bodies use straight-line code plus ``if``; calls may only target
+        earlier functions (DAG, so every call terminates).
+
+        Args:
+            env: Top-level tracked names for call arguments.
+            fname: Fresh function name.
+            nparams: Positional parameter count (0-2).
+
+        Returns:
+            Source lines for the whole definition.
+        """
+        r = self.rng
+        params = [f"p{i}" for i in range(nparams)]
+        slots: list[str] = list(params)
+        local = Env(ints=list(params), lists={}, funcs=dict(env.funcs))
+        lines = [f"def {fname}({', '.join(params)}):"]
+        body: list[str] = []
+        for _ in range(r.randint(1, 4)):
+            for line in self.stmt(local, 1, False, slots):
+                body.append(f"    {line}")
+        if r.random() < 0.7:
+            body.append(f"    return {self.printable(local)}")
+        else:
+            body.append("    return")
+        return lines + body
+
+    def program(self) -> str:
+        """Render one complete terminating program.
+
+        Functions come first (top-level ``def``), then main-line code
+        with calls only to already-defined functions.
+
+        Returns:
+            Full source text ending in a newline.
+        """
+        r = self.rng
+        env = Env()
+        chunks: list[str] = []
+        for fi in range(r.randint(0, MAX_FUNCS)):
+            fname = f"f{fi}"
+            env.funcs[fname] = r.randint(0, MAX_PARAMS)
+        for fname, nparams in env.funcs.items():
+            chunks.extend(self.funcdef(env, fname, nparams))
+        for _ in range(r.randint(3, MAX_STMTS)):
+            chunks.extend(self.top_stmt(env))
+        return "\n".join(chunks) + "\n"
+
+    def top_stmt(self, env: Env) -> list[str]:
+        """Render one top-level statement, possibly a call.
+
+        Args:
+            env: Top-level tracked names.
+
+        Returns:
+            Source lines for the statement.
+        """
+        r = self.rng
+        if env.funcs and r.random() < 0.3:
+            fname = r.choice(sorted(env.funcs))
+            nparams = env.funcs[fname]
+            args = ", ".join(self.printable(env) for _ in range(nparams))
+            if r.random() < 0.5:
+                return [f"print({fname}({args}))" if args else f"print({fname}())"]
+            call = f"{fname}({args})" if args else f"{fname}()"
+            return [call]
+        return self.stmt(env, MAX_NEST, False, None)
+
+
+def extract_kind(side: str, text: bytes) -> str | None:
+    """Pull the error kind out of stderr text.
+
+    Args:
+        side: ``"elf"`` (``aython: <Kind>`` lines) or ``"py"`` (a
+            CPython traceback whose last line names the error).
+        text: Raw stderr bytes.
+
+    Returns:
+        The kind word (``ZeroDivisionError``), or None if unparseable.
+    """
+    decoded = text.decode("utf-8", errors="replace")
+    if side == "elf":
+        match = AYTHON_KIND.search(decoded)
+        return match.group(1) if match else None
+    lines = [line for line in decoded.splitlines() if line.strip()]
+    if not lines:
+        return None
+    match = TRACEBACK_KIND.match(lines[-1].strip())
+    return match.group(1) if match else None
+
+
+def compare_runs(
+    elf_out: bytes,
+    elf_rc: int,
+    elf_err: bytes,
+    py_out: bytes,
+    py_rc: int,
+    py_err: bytes,
+    elf_timed_out: bool = False,
+    py_timed_out: bool = False,
+) -> tuple[bool, str, str]:
+    """Judge one ELF-vs-CPython pair without a corpus marker.
+
+    Args:
+        elf_out: ELF stdout bytes.
+        elf_rc: ELF exit status.
+        elf_err: ELF stderr bytes.
+        py_out: CPython stdout bytes.
+        py_rc: CPython exit status.
+        py_err: CPython stderr bytes.
+        elf_timed_out: True if the ELF hit the timeout.
+        py_timed_out: True if CPython hit the timeout.
+
+    Returns:
+        ``(ok, bucket, detail)`` where bucket is one of ``pass``,
+        ``both-abort``, ``known-divergence`` (documented bigint gap),
+        or ``mismatch``.
+    """
+    if elf_timed_out or py_timed_out:
+        return False, "mismatch", "timeout (non-termination?)"
+    if elf_rc == EXIT_OK and py_rc == EXIT_OK:
+        if elf_out == py_out:
+            return True, "pass", f"{len(elf_out)} stdout bytes match"
+        return False, "mismatch", f"stdout differs: {elf_out!r} vs {py_out!r}"
+    if elf_rc != EXIT_OK and py_rc != EXIT_OK:
+        elf_kind = extract_kind("elf", elf_err)
+        py_kind = extract_kind("py", py_err)
+        if elf_kind and elf_kind == py_kind:
+            return True, "both-abort", f"both abort {elf_kind}"
+        return False, "mismatch", f"error kinds differ: ELF {elf_kind!r} vs CPython {py_kind!r}"
+    if elf_rc != EXIT_OK and py_rc == EXIT_OK:
+        elf_kind = extract_kind("elf", elf_err)
+        if elf_kind == KNOWN_DIVERGENCE:
+            return True, "known-divergence", "i64 overflow aborts where CPython bigints on"
+        return False, "mismatch", f"ELF aborts ({elf_kind!r}) where CPython exits 0"
+    return False, "mismatch", "ELF exits 0 where CPython fails"
+
+
+def check_source(source: Path, runtime_src: Path, name: str) -> tuple[bool, str, str]:
+    """Build and differentially check one generated program.
+
+    Frontend refusals and toolchain crashes are verdicts too (a fuzzer
+    must never emit them, so they fail loudly with the seed attached).
+
+    Args:
+        source: Fuzzed ``.py`` file.
+        runtime_src: Path to ``runtime.s``.
+        name: Display name for the verdict.
+
+    Returns:
+        ``(ok, bucket, detail)`` as in ``compare_runs``.
+    """
+    try:
+        elf_path = build_program(source, runtime_src)
+    except frontend.FrontendError as exc:
+        return False, "mismatch", f"frontend refused generated program: {exc}"
+    except subprocess.CalledProcessError as exc:
+        return False, "mismatch", f"toolchain failed: {exc}"
+    from .judge import run_cpython, run_elf
+
+    elf_out, elf_err, elf_rc, elf_timed_out = run_elf(elf_path)
+    py_out, py_err, py_rc, py_timed_out = run_cpython(source)
+    return compare_runs(elf_out, elf_rc, elf_err, py_out, py_rc, py_err, elf_timed_out, py_timed_out)
+
+
+def fuzz(count: int, seed: int, out_dir: Path, runtime_src: Path) -> int:
+    """Generate, check, and report on ``count`` seeded programs.
+
+    Every program is kept on disk (they are tiny) so any failure
+    reproduces from the printed seed and file name.
+
+    Args:
+        count: How many programs to generate.
+        seed: Base seed; program ``i`` uses ``seed + i``.
+        out_dir: Directory for generated sources (created fresh).
+        runtime_src: Path to ``runtime.s``.
+
+    Returns:
+        Process exit status: 0 when every program passes or lands in a
+        known bucket, 1 on the first unexpected mismatch (the rest are
+        skipped so the report stays short).
+    """
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+    buckets: dict[str, int] = {}
+    for i in range(count):
+        rng = random.Random(seed + i)
+        fuzzer = Fuzzer(rng)
+        path = out_dir / f"fuzz_{i:04d}.py"
+        path.write_text(fuzzer.program(), encoding="utf-8")
+        ok, bucket, detail = check_source(path, runtime_src, path.name)
+        buckets[bucket] = buckets.get(bucket, 0) + 1
+        if ok:
+            log.info("ok %s [%s] %s", path.name, bucket, detail)
+        else:
+            log.error("FAIL %s [%s] %s (seed %d)", path.name, bucket, detail, seed + i)
+            log.error("reproduce: uv run aython check %s --runtime runtime.s", path)
+            break
+    summary = ", ".join(f"{k}: {v}" for k, v in sorted(buckets.items()))
+    log.info("fuzz done: %s", summary)
+    return EXIT_OK if "mismatch" not in buckets else 1

@@ -8,6 +8,7 @@ from pathlib import Path
 import typer
 
 from . import judge
+from . import fuzz as fuzz_mod
 
 log = logging.getLogger("aython")
 
@@ -95,6 +96,40 @@ def check(
             log.error("FAIL %s [%s] %s", result.name, result.kind, result.detail)
     log.info("%d/%d checks passed", len(results) - failures, len(results))
     raise typer.Exit(EXIT_OK if failures == 0 else EXIT_FAIL)
+
+
+@app.command()
+def fuzz(
+    count: int = typer.Option(100, help="How many seeded programs to generate and check."),
+    seed: int = typer.Option(7, help="Base seed; program i uses seed + i."),
+    out: Path = typer.Option(Path("build/fuzz"), help="Directory for generated sources (emptied first)."),
+    runtime: Path | None = typer.Option(None, help="Path to runtime.s (default: cwd)."),
+    verbose: bool = typer.Option(False, help="Debug logging."),
+) -> None:
+    """Fuzz the straight-line-plus-branches subset against CPython.
+
+    Generates ``count`` terminating programs from ``seed``, builds each
+    to an ELF, and diffs stdout/exit against ``python3``. Any error on
+    both sides must name the same kind; only the documented bigint
+    overflow gap may diverge.
+
+    Args:
+        count: How many programs to generate.
+        seed: Base seed for the deterministic stream.
+        out: Directory for generated sources.
+        runtime: Optional explicit ``runtime.s`` location.
+        verbose: Enable debug logging.
+
+    Returns:
+        Nothing; exits 0 only when every program passes.
+    """
+    configure_logging(verbose)
+    try:
+        runtime_src = judge.find_runtime(Path.cwd(), runtime)
+    except FileNotFoundError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(EXIT_FAIL) from exc
+    raise typer.Exit(fuzz_mod.fuzz(count, seed, out, runtime_src))
 
 
 if __name__ == "__main__":

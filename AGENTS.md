@@ -26,6 +26,7 @@ The documentation is part of the change, not a follow-up. Update it in the same 
 | Object layout, refcount rules, allocator, abort behavior | `docs/core-design.md` (Object layout, Correctness policy) and any header comment in `runtime.s` |
 | Frontend CLI (`run`, `check`, output format) | `README.md`, `docs/core-design.md` (Phases / Correctness policy) |
 | The judge: corpus layout, pass/reject criteria | `docs/core-design.md` (Phases: judge + harness) |
+| The fuzzer: generation rules, verdict kinds, CI counts | `src/aython/fuzz.py`, `.github/workflows/ci.yml` |
 | A new milestone (control flow, strings, dicts, self-hosted parser) | New section in `docs/core-design.md` under Later, or a new `docs/<topic>-design.md` linked from it |
 | User-facing explanation, interactive reader, site nav or layout | `docsite/pages/`, `docsite/site.toml`, `docsite/templates/` in the same pull request; `uv run docsite build` must pass |
 

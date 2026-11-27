@@ -179,6 +179,38 @@ abort_recursion:  # entry for RecursionError abort
     lea rdi, [rip + msg_recursion]  # rdi points to Recursion message
     mov rsi, msg_recursion_end - msg_recursion  # rsi gets Recursion message length
     jmp abort_msg  # jump to shared write plus exit
+# ---- shared int-or-bool operand check --------------------------------------
+# CPython treats True/False as 1/0 in arithmetic, and their payload layout
+# matches int boxes (+16 holds the value), so every arithmetic helper
+# accepts both tags here. Ordering comparisons use numeric_value instead
+# (same rule); equality has its own lenient path in obj_eq.
+check_intlike_rbx:  # rbx = borrowed operand; aborts TypeError unless int-like
+    mov rax, [rbx + 8]  # rax = ob_type at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare tag against int
+    je check_intlike_ret  # tag matches, done
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare tag against bool
+    jne abort_type  # anything else aborts TypeError
+check_intlike_ret:  # shared return for both entries below
+    ret  # ownership untouched, rax/rcx clobbered only
+check_intlike_rbx_r12:  # rbx/r12 = borrowed operands; aborts unless both int-like
+    mov rax, [rbx + 8]  # rax = left ob_type at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je check_intlike_right  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne abort_type  # left is neither, abort TypeError
+check_intlike_right:  # left ok; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right ob_type at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je check_intlike_ret  # right is an int, both pass
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    jne abort_type  # right is neither, abort TypeError
+    ret  # both int-like; ownership untouched, rax/rcx clobbered only
 
 # ---- internal: alloc_raw --------------------------------------------
 # Input: rdi = byte size (multiple of 8). Output: rax = fresh address.
@@ -355,13 +387,14 @@ int_add:  # entry, rdi rsi are borrowed ints
     push r15  # save r15, keeps stack aligned
     mov rbx, rdi  # rbx keeps left borrowed object
     mov r12, rsi  # r12 keeps right borrowed object
-    lea rcx, [rip + type_int]  # rcx gets address of int tag
-    mov rax, [rbx + 8]  # rax gets left type at offset 8
-    cmp rax, rcx  # compare left type with int
-    jne abort_type  # abort TypeError if left is not int
-    mov rax, [r12 + 8]  # rax gets right type at offset 8
-    cmp rax, rcx  # compare right type with int
-    jne abort_type  # abort TypeError if right is not int
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx
+    je .Ladd_concat  # [x] + [y] concatenates, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx
+    je abort_type  # int + list is a TypeError in CPython too
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
     mov rax, [rbx + 16]  # rax gets left boxed value
     add rax, [r12 + 16]  # add right boxed value, sets flags
     jo abort_overflow  # abort OverflowError on signed overflow
@@ -374,6 +407,17 @@ int_add:  # entry, rdi rsi are borrowed ints
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # return new owned int in rax
+.Ladd_concat:  # both sides are lists: build one fresh concatenated list
+    mov rdi, rbx  # arg1 = left list (borrowed)
+    mov rsi, r12  # arg2 = right list (borrowed)
+    call list_concat  # rax = new owned list with both element runs
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned list in rax
 
 .p2align 4  # align function to 16 bytes
 .globl int_sub  # make int_sub visible to linker
@@ -388,13 +432,7 @@ int_sub:  # entry, rdi rsi are borrowed ints
     push r15  # save r15, keeps stack aligned
     mov rbx, rdi  # rbx keeps left borrowed object
     mov r12, rsi  # r12 keeps right borrowed object
-    lea rcx, [rip + type_int]  # rcx gets address of int tag
-    mov rax, [rbx + 8]  # rax gets left type at offset 8
-    cmp rax, rcx  # compare left type with int
-    jne abort_type  # abort TypeError if left is not int
-    mov rax, [r12 + 8]  # rax gets right type at offset 8
-    cmp rax, rcx  # compare right type with int
-    jne abort_type  # abort TypeError if right is not int
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
     mov rax, [rbx + 16]  # rax gets left boxed value
     sub rax, [r12 + 16]  # subtract right value, sets flags
     jo abort_overflow  # abort OverflowError on signed overflow
@@ -421,13 +459,14 @@ int_mul:  # entry, rdi rsi are borrowed ints
     push r15  # save r15, keeps stack aligned
     mov rbx, rdi  # rbx keeps left borrowed object
     mov r12, rsi  # r12 keeps right borrowed object
-    lea rcx, [rip + type_int]  # rcx gets address of int tag
-    mov rax, [rbx + 8]  # rax gets left type at offset 8
-    cmp rax, rcx  # compare left type with int
-    jne abort_type  # abort TypeError if left is not int
-    mov rax, [r12 + 8]  # rax gets right type at offset 8
-    cmp rax, rcx  # compare right type with int
-    jne abort_type  # abort TypeError if right is not int
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx
+    je .Lmul_repeat_ab  # [x] * n repeats, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx
+    je .Lmul_repeat_ba  # n * [x] repeats too
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
     mov rax, [rbx + 16]  # rax gets left boxed value
     imul rax, [r12 + 16]  # signed multiply, sets overflow flag
     jo abort_overflow  # abort OverflowError on signed overflow
@@ -440,6 +479,28 @@ int_mul:  # entry, rdi rsi are borrowed ints
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # return new owned int in rax
+.Lmul_repeat_ab:  # left is a list: repeat it by the right count
+    mov rdi, rbx  # arg1 = list (borrowed; validated inside)
+    mov rsi, r12  # arg2 = count object (borrowed; must be int-like)
+    call list_repeat  # rax = new owned repeated list (empty when count <= 0)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned list in rax
+.Lmul_repeat_ba:  # right is a list: repeat it by the left count
+    mov rdi, r12  # arg1 = list (borrowed; validated inside)
+    mov rsi, rbx  # arg2 = count object (borrowed; must be int-like)
+    call list_repeat  # rax = new owned repeated list (empty when count <= 0)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned list in rax
 # ---- int_floordiv / int_mod (Python floor semantics) -------------------
 # -7 // 2 is -4 in Python but -3 in C. After truncated idiv, when the
 # remainder is nonzero and remainder/divisor disagree in sign, the
@@ -460,13 +521,7 @@ int_floordiv:  # entry: rdi=dividend obj, rsi=divisor obj, both borrowed
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx holds borrowed dividend pointer
     mov r12, rsi  # r12 holds borrowed divisor pointer
-    lea rcx, [rip + type_int]  # rcx points at int type marker
-    mov rax, [rbx + 8]  # rax loads dividend type pointer at offset 8
-    cmp rax, rcx  # compare dividend type against int marker
-    jne abort_type  # abort TypeError if dividend is not an int
-    mov rax, [r12 + 8]  # rax loads divisor type pointer at offset 8
-    cmp rax, rcx  # compare divisor type against int marker
-    jne abort_type  # abort TypeError if divisor is not an int
+    call check_intlike_rbx_r12  # both must be int-like; bools count as 1/0
     mov rax, [rbx + 16]  # rax loads dividend value at offset 16
     mov rcx, [r12 + 16]  # rcx loads divisor value at offset 16
     test rcx, rcx  # test divisor for zero
@@ -511,13 +566,7 @@ int_mod:  # entry: rdi=dividend obj, rsi=divisor obj, both borrowed
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx holds borrowed dividend pointer
     mov r12, rsi  # r12 holds borrowed divisor pointer
-    lea rcx, [rip + type_int]  # rcx points at int type marker
-    mov rax, [rbx + 8]  # rax loads dividend type pointer at offset 8
-    cmp rax, rcx  # compare dividend type against int marker
-    jne abort_type  # abort TypeError if dividend is not an int
-    mov rax, [r12 + 8]  # rax loads divisor type pointer at offset 8
-    cmp rax, rcx  # compare divisor type against int marker
-    jne abort_type  # abort TypeError if divisor is not an int
+    call check_intlike_rbx_r12  # both must be int-like; bools count as 1/0
     mov rcx, [r12 + 16]  # rcx loads divisor value at offset 16
     test rcx, rcx  # test divisor for zero
     jz abort_zero  # abort ZeroDivisionError before idiv would trap
@@ -567,10 +616,7 @@ int_neg:  # entry: rdi holds borrowed int pointer
     push r14  # save callee-saved r14
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx holds borrowed input pointer
-    lea rcx, [rip + type_int]  # rcx points at int type marker
-    mov rax, [rbx + 8]  # rax loads input type pointer at offset 8
-    cmp rax, rcx  # compare input type against int marker
-    jne abort_type  # abort TypeError if input is not an int
+    call check_intlike_rbx  # must be int-like; bools count as 1/0
     mov rax, [rbx + 16]  # rax loads int value at offset 16
     movabs rcx, 0x8000000000000000  # rcx holds INT64_MIN for overflow check
     cmp rax, rcx  # check whether value equals INT64_MIN
@@ -1131,6 +1177,155 @@ list_store:  # entry: rdi list, rsi index int, rdx borrowed new value
     pop rbx  # restore rbx
     pop rbp  # restore caller frame pointer
     ret  # return, slot now owns the new value
+# ---- list_repeat / list_concat (static helpers for + and *) ------------------
+# Sequence semantics, like CPython: [1,2]*3 repeats, [1]+[2] concatenates.
+# list_repeat takes (list, count-object) in (rdi, rsi); the count must be
+# int-like and non-positive counts yield an empty list. list_concat takes
+# two borrowed lists. Both return a new owned list. Buffers are sized
+# exactly (cap == len) and item buffers stay caller-managed: a zero-size
+# result delegates to list_new so the capacity-8 invariant append relies
+# on always holds.
+list_repeat:  # rdi = borrowed list, rsi = borrowed count object
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed list
+    mov rax, [rbx + 8]  # rax loads list tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # dispatch guaranteed a list, re-check defensively
+    jne abort_type  # anything else is a TypeError
+    mov rax, [rsi + 8]  # rax loads count tag at offset 8
+    lea rcx, [rip + type_int]  # int counts pass
+    cmp rax, rcx
+    je repeat_have_count  # plain int count, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx
+    jne abort_type  # [x] * None is a TypeError in CPython too
+repeat_have_count:  # count object is int-like
+    mov r12, [rsi + 16]  # r12 holds raw count value
+    test r12, r12  # non-positive counts repeat to nothing
+    jle repeat_empty  # zero or negative: fresh empty list
+    mov rax, [rbx + 16]  # rax loads list length at offset 16
+    imul rax, r12  # total slots = len * count
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov r13, rax  # r13 holds total element count
+    test r13, r13  # empty source repeats to nothing
+    jz repeat_empty  # same clean empty list as above
+    mov rax, r13  # rax holds total for byte math
+    shl rax, 3  # bytes = total * 8 slots
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh item buffer (or aborts MemoryError)
+    mov r12, rax  # r12 holds new buffer base (count no longer needed)
+    xor r14d, r14d  # r14d zeroes copy index c
+    mov r15, [rbx + 32]  # r15 holds source item buffer (stable across calls)
+repeat_copy:  # one owned incref per destination slot
+    cmp r14, r13  # check copy index against total
+    jae repeat_fill  # every slot written, build the header
+    mov rax, r14  # rax holds flat copy index
+    xor edx, edx  # clear high half for divide
+    mov rcx, [rbx + 16]  # rcx reloads source length each pass
+    div rcx  # rdx = copy index mod length (source position)
+    mov rax, [r15 + rdx*8]  # rax loads source element pointer
+    mov [r12 + r14*8], rax  # store element into destination slot
+    mov rdi, rax  # arg = element (helper borrows it)
+    call aython_incref  # new list owns one reference per slot
+    inc r14  # advance copy index
+    jmp repeat_copy  # copy next slot
+repeat_fill:  # buffer complete: wrap it in a header
+    mov rdi, 40  # arg = list header bytes
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov qword ptr [rax], 1  # refcnt = 1: caller owns the new list
+    lea rcx, [rip + type_list]  # list tag
+    mov [rax + 8], rcx  # store type pointer at offset 8
+    mov [rax + 16], r13  # len = total repeated elements
+    mov [rax + 24], r13  # cap = total as well (exact; append doubles cleanly)
+    mov [rax + 32], r12  # items = new buffer
+    jmp repeat_ret  # header in rax, skip the empty path
+repeat_empty:  # zero/negative count or empty source: canonical empty list
+    call list_new  # rax = new owned empty list (cap 8, append-safe)
+repeat_ret:  # rax holds the new owned list either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned list in rax
+
+list_concat:  # rdi/rsi = borrowed left/right lists, returns new owned list
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed left list
+    mov r12, rsi  # r12 keeps borrowed right list
+    mov rax, [rbx + 8]  # rax loads left tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # dispatch guaranteed lists, re-check defensively
+    jne abort_type  # anything else is a TypeError
+    mov rax, [r12 + 8]  # rax loads right tag at offset 8
+    cmp rax, rcx  # compare right tag against list
+    jne abort_type  # anything else is a TypeError
+    mov r13, [rbx + 16]  # r13 holds left length
+    add r13, [r12 + 16]  # r13 holds total length
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    test r13, r13  # empty + empty needs no buffer math
+    jz concat_empty  # canonical empty list keeps append safe
+    mov rax, r13  # rax holds total for byte math
+    shl rax, 3  # bytes = total * 8 slots
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh item buffer (or aborts MemoryError)
+    mov r14, rax  # r14 holds new buffer base
+    mov rsi, [rbx + 32]  # rsi = left items source
+    mov rdi, r14  # rdi = new buffer destination
+    mov rax, [rbx + 16]  # rax = left length
+    mov rcx, rax  # rcx = word count for the copy
+    cld  # copy moves forward
+    rep movsq  # copy left run into the new buffer
+    mov rsi, [r12 + 32]  # rsi = right items source
+    lea rdi, [r14 + rax*8]  # rdi = destination after the left run
+    mov rax, [r12 + 16]  # rax = right length
+    mov rcx, rax  # rcx = word count for the copy
+    rep movsq  # copy right run after the left one
+    mov r15, r14  # r15 holds buffer base for the incref pass
+    xor r14d, r14d  # r14d zeroes slot index
+concat_own:  # one owned incref per copied slot
+    cmp r14, r13  # check slot index against total
+    jae concat_fill  # every slot owned, build the header
+    mov rdi, [r15 + r14*8]  # rdi loads copied element pointer
+    call aython_incref  # new list owns one reference per slot
+    inc r14  # advance slot index
+    jmp concat_own  # own the next slot
+concat_fill:  # buffer complete: wrap it in a header
+    mov rdi, 40  # arg = list header bytes
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov qword ptr [rax], 1  # refcnt = 1: caller owns the new list
+    lea rcx, [rip + type_list]  # list tag
+    mov [rax + 8], rcx  # store type pointer at offset 8
+    mov [rax + 16], r13  # len = total elements
+    mov [rax + 24], r13  # cap = total as well (exact; append doubles cleanly)
+    mov [rax + 32], r15  # items = new buffer
+    jmp concat_ret  # header in rax, skip the empty path
+concat_empty:  # both lists empty: canonical empty list
+    call list_new  # rax = new owned empty list (cap 8, append-safe)
+concat_ret:  # rax holds the new owned list either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned list in rax
+
 # ---- fixed-word prints ---------------------------------------------------------------
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl aython_print_space  # export helper so generated prog.s can call it
