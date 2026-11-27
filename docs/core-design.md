@@ -188,6 +188,14 @@ After that come the items deferred from before. The self-hosted parser written i
 
 If the MVP and control flow both succeed, the subset grows in an order where each step unlocks the next: immutable strings with slicing first, then dictionaries, then `for` and the iteration protocol that depends on method lookup, then exceptions with the unwinding tables needed to run cleanup on the way out, then floats, classes, and imports. Packaging with `pip install` and continuous integration running `aython check` on Linux, and possibly a bytecode virtual machine or just-in-time compiler if startup or throughput ever demands it, all wait until after that.
 
+## Runtime hardening (follow-ups, no design doc needed)
+
+A second runtime draft reviewed against the committed one; both agree on the borrow/owned contract and the `==` generic vs ordering-strict split. Worth adopting when the corpus presses against current limits:
+
+- Per-class item-buffer free lists. Currently buffers leak by design and only headers are reused; the 64 MiB arena makes this fine for straight-line tests.
+- Depth guard for `obj_eq`. Printing already caps nesting at 100, but equality of mutually-nested cycles (`a` in `b`, `b` in `a`) would recurse without bound. Identity (`a is a`) and self-print already terminate.
+- Leak probe design. `_start` exits without releasing `main`'s locals, so live-count-at-exit is always nonzero by construction. A flatness probe should use bump-pointer delta or free-list reuse across reruns, not a zero-balance assertion — or add an exported `arena_used()` helper.
+
 ## Decisions made in review
 
 | Question | Decision |
