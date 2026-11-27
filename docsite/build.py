@@ -46,7 +46,10 @@ READER_EXAMPLES = [
     ("pass_if_basic.py", ["obj_lt", "obj_eq", "aython_not", "aython_print_obj"]),
     ("pass_while_sum.py", ["obj_le", "int_add", "aython_not", "aython_print_obj"]),
     ("pass_fn_fib.py", ["obj_lt", "int_sub", "aython_not", "aython_print_obj"]),
-    ("pass_list_mut.py", ["list_new", "list_append", "list_load", "list_store", "obj_len"]),
+    ("pass_seq_ops.py", ["int_add", "int_mul", "obj_len", "aython_print_obj"]),
+    ("pass_str_basic.py", ["str_new", "obj_getitem", "obj_slice", "obj_eq", "aython_print_obj"]),
+    ("pass_dict_basic.py", ["dict_new", "obj_getitem", "obj_setitem", "obj_eq", "aython_print_obj"]),
+    ("pass_list_mut.py", ["list_new", "list_append", "obj_getitem", "obj_setitem", "obj_len"]),
     ("pass_alias.py", ["aython_incref", "aython_decref", "list_append"]),
 ]
 

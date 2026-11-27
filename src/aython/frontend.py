@@ -1,16 +1,19 @@
-"""Subset validation for straight-line MVP programs.
+"""Subset validation for aython programs.
 
 Parses a source file with :mod:`ast` and rejects anything outside the
-MVP subset with ``aython: unsupported: <feature>``. On success returns
-the variable names in order of first appearance for frame layout.
+subset with ``aython: unsupported: <feature>``. On success returns the
+variable names in order of first appearance plus the function table.
 
 Supported statements: ``Assign`` (``Name`` or ``a[i]`` target, single
 target only), ``AugAssign`` (``+=``/``-=``/``*=`` on a ``Name``),
-``If``/``elif``/``else`` with any supported test expression,
-``while`` loops (no ``else`` clause), and ``Expr`` holding a ``Call``. Supported expressions: int/bool/None
-constants, ``List``, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
-``not``), single-operator comparisons, ``Subscript`` loads (no slices),
-``Name`` loads, and calls to ``print``/``len``/``*.append``.
+``If``/``elif``/``else`` with any supported test expression, ``while``
+loops (no ``else`` clause), top-level ``def`` with positional args and
+``return``, and ``Expr`` holding a ``Call``. Supported expressions:
+int/bool/None constants, ASCII-only ``str`` literals, ``List`` and
+``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
+``not``), single-operator comparisons, ``Subscript`` loads (index only,
+no slices), ``Name`` loads, and calls to ``print``/``len``/``*.append``
+or to a user-defined function.
 """
 
 import ast
@@ -322,6 +325,13 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
     elif isinstance(node, ast.List):
         for element in node.elts:
             check_expr(element, variables, funcs, scope)
+    elif isinstance(node, ast.Dict):
+        for key in node.keys:
+            if key is None:
+                raise _unsupported("dict unpacking (no ** in displays)")
+            check_expr(key, variables, funcs, scope)
+        for value in node.values:
+            check_expr(value, variables, funcs, scope)
     elif isinstance(node, ast.BinOp):
         _check_binop(node, variables, funcs, scope)
     elif isinstance(node, ast.UnaryOp):
@@ -372,7 +382,9 @@ def _check_constant(node: ast.Constant) -> None:
             raise _unsupported("int literal out of range (no bigint in MVP)")
         return
     if isinstance(value, str):
-        raise _unsupported("str literal")
+        if not value.isascii():
+            raise _unsupported("non-ascii str literal (bytes == chars only)")
+        return
     if isinstance(value, float):
         raise _unsupported("float literal")
     raise _unsupported(f"literal {type(value).__name__}")
@@ -471,21 +483,33 @@ def _check_compare(node: ast.Compare, variables: list[str], funcs: dict[str, lis
     check_expr(node.comparators[0], variables, funcs, scope)
 
 
-def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None, allow_slice: bool = False) -> None:
     """Validate a subscript index expression.
 
     Args:
         node: The index expression. Any supported integer expression is
             admitted, including negative ones; negativity aborts at
             runtime with ``IndexError`` instead of being refused here.
+        variables: Module-level assigned names for top-level reads.
         funcs: Function table for validating the index expression.
         scope: Enclosing function slots, or None at module top level.
+        allow_slice: Whether ``a:b`` slices are admitted (loads only;
+            stores and multi-indices never allow them).
 
     Raises:
-        FrontendError: On slices or multi-dimensional indices.
+        FrontendError: On slices (unless allowed), steps, or
+            multi-dimensional indices.
     """
     if isinstance(node, ast.Slice):
-        raise _unsupported("slices")
+        if not allow_slice:
+            raise _unsupported("slices")
+        if node.step is not None:
+            raise _unsupported("slice step (only a:b)")
+        if node.lower is not None:
+            check_expr(node.lower, variables, funcs, scope)
+        if node.upper is not None:
+            check_expr(node.upper, variables, funcs, scope)
+        return
     if isinstance(node, ast.Tuple):
         raise _unsupported("multiple indices")
     check_expr(node, variables, funcs, scope)
@@ -506,7 +530,7 @@ def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict
     if not isinstance(node.ctx, ast.Load):
         raise _unsupported("subscript store outside assignment")
     check_expr(node.value, variables, funcs, scope)
-    _check_index(node.slice, variables, funcs, scope)
+    _check_index(node.slice, variables, funcs, scope, allow_slice=True)
 
 
 def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:

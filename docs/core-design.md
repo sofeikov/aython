@@ -62,19 +62,21 @@ On top of that arena sit the Python objects. Every value is a small box with a u
 
 This is the fifty words our translator knows, narrowed down to straight lines plus one branch. Anything else is politely refused.
 
-There are only four kinds of values. An integer is a boxed signed 64-bit number, so it can hold anything up to about nine quintillion, and if an operation would overflow past that the program aborts rather than silently wrapping or growing into a big integer, because big integers would need a whole allocator of their own. Booleans and `None` are single shared objects that live forever and are never freed. A list is a growable array holding pointers to other objects, so lists can nest. Lists add two operations with CPython's own meanings: `+` concatenates two lists, and `*` repeats a list by an integer count (`True` counts as 1, non-positive counts give `[]`). Every other mixed-type arithmetic (`[1] - [2]`, `1 + None`) aborts `TypeError` on both sides. There are no floats, dictionaries, strings, tuples, sets, or bytes yet, which also means `print("hi")` is rejected for now: printing is done by code that knows how to spell out integers, `True`, `False`, `None`, and lists directly, without needing a string object at all.
+There are six kinds of values. An integer is a boxed signed 64-bit number, so it can hold anything up to about nine quintillion, and if an operation would overflow past that the program aborts rather than silently wrapping or growing into a big integer, because big integers would need a whole allocator of their own. Booleans and `None` are single shared objects that live forever and are never freed. A list is a growable array holding pointers to other objects, so lists can nest. Lists add two operations with CPython's own meanings: `+` concatenates two lists, and `*` repeats a list by an integer count (`True` counts as 1, non-positive counts give `[]`). Every other mixed-type arithmetic (`[1] - [2]`, `1 + None`) aborts `TypeError` on both sides. A string is an immutable byte string (ASCII-only: literals with anything else are refused, so bytes always equal characters); indexing a negative or past-the-end position aborts `IndexError`, while slices clamp exactly like CPython's. A dict maps hashable keys (ints, bools, `None`, strings) to values in insertion order, growing by doubling with open addressing; a missing key aborts `KeyError`, and using a list or dict as a key aborts `TypeError` since neither is hashable, matching CPython on both. Ordered comparisons (`<`, `>`) on strings and dicts abort `TypeError` here while CPython orders strings lexicographically — a known gap, listed under Later. There are no floats, tuples, sets, or bytes yet, and no f-strings: printing spells out every value, with containers rendering their elements in `repr` form (strings quoted, escapes included) exactly like CPython.
 
 ```python
 x = 42        # int: boxed signed i64. Overflow -> abort.
 b = True      # bool: shared singleton
 n = None      # None: shared singleton
 a = [1, 2]    # list: growable array of object pointers
+s = "hi"      # str: immutable ASCII bytes (non-ASCII literals refused)
+d = {"a": 1}  # dict: insertion-ordered hash map, int/bool/None/str keys
 ```
 
 Statements are the ones that run straight through, plus two branches, one loop, and calls. You can assign to a name or to a list slot, use augmented forms like `+=`, branch with `if` and `elif` and `else`, repeat with `while`, define top-level functions with positional args, return a value or nothing, and call the supported builtins. That is the whole statement list. There is no `for`, no `import`, no `assert`. `if` came first because joining needs no merge logic here; `while` second because loop-carried values ride the slots the test reads; `def` third because a call is just a frame with adopted arguments — same slots, same release-then-store, one new convention (count in `r10d`, caller cleans the stack). Calls to runtime helpers like `int_add` still use the processor's `call` instruction internally; user calls compile to ordinary calls with stack-passed arguments, and a loop is just a label the end jumps back to.
 
 ```python
-x = expr          # assign (also x[i] = expr for lists)
+x = expr          # assign (also x[i] = expr for lists/dicts)
 x = x + 1         # += -= *= also allowed
 if x < 10:        # if / elif / else; any supported test (truthiness, not ==True)
     ...
@@ -82,21 +84,21 @@ while i < n:      # while (no else clause); same truthiness as if
     ...
 def f(a, b):      # top-level only; positional args, no defaults/annotations
     return a + b  # bare return means None; falling off returns None too
-print(x, y)       # ints, bools, None, lists; space-separated plus newline
-len(a)            # builtin
+print(x, y)       # ints, bools, None, lists, strs, dicts; space-separated plus newline
+len(a)            # builtin: works on lists, strs, dicts
 a.append(v)       # the only list method in the MVP
 ```
 
 **Functions:** calls pass every argument on the stack with the count in `r10d`; the callee checks arity first (wrong count aborts `TypeError`, like CPython), adopts each argument pointer (ownership transfers, no incref), and releases every local on return except the parked return value. Locals are invisible outside; globals and closures are refused — a body may only name its params and its own assignments, and nested `def` is refused. There are no first-class functions: a `def` name only ever appears as a call target. Recursion bottoms out on the native stack; depth that overflows it faults instead of aborting cleanly.
 
-Expressions stay similarly linear. Arithmetic, comparison, unary negation and `not`, list displays, subscript loads, `len`, and builtin calls are in. Short-circuiting `and` and `or` are out for now even though they look like plain expressions, because in Python they conditionally skip evaluating the right side, which is hidden control flow and would need jumps. Keeping `not` is fine because it always evaluates its one operand. Indexing takes the form `a[i]` where `i` must already be a non-negative integer smaller than the length.
+Expressions stay similarly linear. Arithmetic, comparison, unary negation and `not`, list and dict displays, subscript loads and slices (`a[i]`, `a[lo:hi]`, no step), `len`, and builtin or user-function calls are in. Short-circuiting `and` and `or` are out for now even though they look like plain expressions, because in Python they conditionally skip evaluating the right side, which is hidden control flow and would need jumps. Keeping `not` is fine because it always evaluates its one operand. Indexing takes the form `a[i]` where `i` must already be a non-negative integer smaller than the length; slicing takes `a[lo:hi]` with optional bounds and clamps like CPython.
 
 ```python
-42, None, True, False, [1, x+1]
--a, a+b, a-b, a*b, a//b, a%b
+42, None, True, False, [1, x+1], {"k": 1},
+"hi", -a, a+b, a-b, a*b, a//b, a%b
 a<b, a<=b, a==b, a!=b, a>b, a>=b
 not a
-a[i], len(a)
+a[i], a[lo:hi], len(a), f(x)
 ```
 
 Division and modulo use Python's floor semantics rather than C's truncation toward zero, which matters for negative numbers and is a classic porting trap worth learning early even in straight-line code.
@@ -140,9 +142,23 @@ list object (40 bytes) + data buffer:
   +16 ob_len    : i64
   +24 ob_cap    : i64
   +32 ob_items  : ptr -> array of PyObject* (cap * 8 bytes)
+
+str object (32 bytes) + byte buffer:
+  +0  ob_refcnt : i64
+  +8  ob_type   : ptr -> type_str
+  +16 ob_len    : i64 (bytes == characters: ASCII only)
+  +24 ob_data   : ptr -> bytes (len bytes, no terminator needed)
+
+dict object (48 bytes) + index and entry buffers:
+  +0  ob_refcnt : i64
+  +8  ob_type   : ptr -> type_dict
+  +16 ob_len    : i64 (live entries)
+  +24 ob_cap    : i64 (power of two; index slots)
+  +32 ob_indices: ptr -> cap i64 slots (0 = empty, else 1-based entry slot)
+  +40 ob_entries: ptr -> dense entry run, 24 bytes each: hash, key, value
 ```
 
-Allocation stays in size classes so reuse is simple: 24-byte headers go on one free list, 40-byte headers on another, and list buffers are rounded up to powers of two so a buffer that held 64 pointers can later serve any list that needs up to 64. When a count drops to zero the object is taken apart, which for a list means releasing each element it pointed to before returning the header and its buffer to their free lists. Reference cycles are the known hole here: if a list ever points to itself, its count can never reach zero and it leaks. The MVP accepts that leak as long as it never crashes, and real cycle collection waits for later.
+Allocation stays simple: one 64 MiB `mmap` arena with a bump pointer, plus free lists that recycle headers by size class (24-byte ints, 32-byte strs, 40-byte lists, 48-byte dicts). Item, byte, index, and entry buffers are exact-sized and leak by design once freed headers are reclaimed — straight-line tests never press the ceiling, and the fuzzer runs hundreds of programs through the same arena budget without touching it. When a count drops to zero the object is taken apart: a list releases each element, a dict releases each key and value, and the header rejoins its free list. Reference cycles are the known hole here: if a list ever points to itself, its count can never reach zero and it leaks. The MVP accepts that leak as long as it never crashes, and real cycle collection waits for later.
 
 Ownership follows one steady rule that the compiler applies everywhere. Helpers that create values hand back fresh owned references. Storing into a variable takes ownership while releasing whatever was there before. Straight lines have one path; `if` adds two that rejoin without negotiation because slots carry values; `while` repeats the same assignments each pass; `def` moves the same discipline into a fresh frame per call, with two additions: arguments arrive owned and are adopted (never increfed by the callee), and `return` parks its value where the epilogue's decrefs cannot reach before the locals die. There is no question of two branches disagreeing about who owns what, and no path — straight, branched, looped, or called — that leaks by leaving a temp unreleased.
 
@@ -150,7 +166,7 @@ Ownership follows one steady rule that the compiler applies everywhere. Helpers 
 
 Each test program declares whether it is expected to run or to be refused.
 
-A program that is supposed to run must produce output bytes identical to running the same file with `python3`, and exit with status zero. Standard error is deliberately not compared, because where CPython prints a traceback the MVP prints a single line. A program that steps outside the subset must be refused by the frontend with a message naming the unsupported feature and a non-zero exit, so `for`, `and`, `or`, `print("hi")`, a dictionary literal, nested `def`, or reading a global inside a function can never slip through into broken assembly. A program that fails at runtime, like dividing by zero, indexing past the end, or adding an integer to `None`, must exit non-zero and print one line such as `aython: ZeroDivisionError` to stderr. The exact wording beyond the error kind is not compared.
+A program that is supposed to run must produce output bytes identical to running the same file with `python3`, and exit with status zero. Standard error is deliberately not compared, because where CPython prints a traceback the MVP prints a single line. A program that steps outside the subset must be refused by the frontend with a message naming the unsupported feature and a non-zero exit, so `for`, `and`, `or`, non-ASCII string literals, dict unpacking, nested `def`, or reading a global inside a function can never slip through into broken assembly. A program that fails at runtime, like dividing by zero, indexing past the end, looking up a missing key, or adding an integer to `None`, must exit non-zero and print one line such as `aython: ZeroDivisionError` to stderr. The exact wording beyond the error kind is not compared.
 
 The equivalent of hotkernels' `report()` is `aython check prog.py`, which runs both versions, diffs the output, and on success prints something like how many bytes matched and how allocation behaved, or otherwise shows the first difference.
 
@@ -186,15 +202,15 @@ The MVP as a whole is done when every runnable test program prints byte-identica
 
 ## Non-goals (MVP explicitly does not do)
 
-No `for`, no `and`/`or` short-circuiting, no nested `def`, no first-class functions, no globals or closures in bodies, no `while`-`else` clause, no `global` or `nonlocal`. No floats, dictionaries, strings or bytes, slicing, negative indices, comprehensions, `try` and `except` and `raise`, classes, generators, `with`, imports, string formatting, file input and output, or command-line arguments. Integers never grow beyond 64 bits and overflow aborts. Reference cycles leak rather than being collected. Performance beyond finishing promptly is not measured. Anything outside x86-64 Linux is out of scope.
+No `for`, no `and`/`or` short-circuiting, no nested `def`, no first-class functions, no globals or closures in bodies, no `while`-`else` clause, no `global` or `nonlocal`, no dict `del`, no slice steps, no string ordering comparisons. No floats, tuples, sets, or bytes, no slicing of non-sequences, no negative indexing, no comprehensions, `try` and `except` and `raise`, classes, generators, `with`, imports, string formatting, file input and output, or command-line arguments. Integers never grow beyond 64 bits and overflow aborts. Reference cycles leak rather than being collected. Performance beyond finishing promptly is not measured. Anything outside x86-64 Linux is out of scope.
 
 The overflow behavior deserves one concrete example because it will surprise Python programmers: `2**62 + 1` runs fine, while `2**62 * 4` aborts with an overflow error where CPython would quietly produce a bigger integer.
 
 ## Later (not planned here)
 
-Control flow arrives one statement at a time, each with its judge corpus. `if`/`elif`/`else` is done: labels plus a normalized truthiness test, no merge logic needed since slots carry values. `while` is done too: the same test, a top label the end jumps back to, loop-carried values riding the slots. `def`/`return` is done: stack-passed args with a count register, per-call frames, adopted ownership, recursion on the native stack. The natural next slice is short-circuiting `and`/`or` as tiny branches, then `for` with the iteration protocol. The function milestone's tests are recursive Fibonacci and mutual even/odd, which need calls to terminate.
+Control flow arrives one statement at a time, each with its judge corpus. `if`/`elif`/`else` is done: labels plus a normalized truthiness test, no merge logic needed since slots carry values. `while` is done too: the same test, a top label the end jumps back to, loop-carried values riding the slots. `def`/`return` is done: stack-passed args with a count register, per-call frames, adopted ownership, recursion on the native stack. Immutable strings and dicts are done too: pooled literals, concat/repeat/slices with CPython clamping, insertion-ordered open-addressed maps. The natural next slice is short-circuiting `and`/`or` as tiny branches, then `for` with the iteration protocol. With `str` and `dict` in place, the self-hosted parser track is unblocked and needs a design doc of its own.
 
-After that come the items deferred from before. The self-hosted parser written in assembly stays explicitly on the wishlist: it would read source files with `open` and `read`, tokenize and parse the grammar with a recursive-descent parser, and build syntax trees directly in the arena. The reason it waits is that a parser needs strings for names and dictionaries for symbol tables, neither of which exists in the MVP, so building it now would mean building those types prematurely. It is expected to be two to three times the size of the MVP runtime and will need a design doc of its own.
+After that come the items deferred from before. The self-hosted parser written in assembly stays explicitly on the wishlist: it would read source files with `open` and `read`, tokenize and parse the grammar with a recursive-descent parser, and build syntax trees directly in the arena. Its two prerequisites — strings for names and dictionaries for symbol tables — now exist, so it needs a design doc of its own rather than new runtime types. It is expected to be two to three times the size of the MVP runtime.
 
 If the MVP and control flow both succeed, the subset grows in an order where each step unlocks the next: immutable strings with slicing first, then dictionaries, then `for` and the iteration protocol that depends on method lookup, then exceptions with the unwinding tables needed to run cleanup on the way out, then floats, classes, and imports. Packaging with `pip install` and continuous integration running `aython check` on Linux, and possibly a bytecode virtual machine or just-in-time compiler if startup or throughput ever demands it, all wait until after that.
 
@@ -212,7 +228,7 @@ A second runtime draft reviewed against the committed one; both agree on the bor
 |---|---|
 | Arch/OS | x86-64 Linux, raw syscalls, no libc |
 | Frontend location | Python host (`ast` + emitter); asm parser deferred to Later |
-| Subset | Straight lines plus `if`/`while`/`def`: ints/bools/None/lists, assign, print/len/append, calls; no `for`, no `and`/`or` |
+| Subset | Straight lines plus `if`/`while`/`def`, ints/bools/None/lists/strs/dicts, assign, print/len/append, calls, slices; no `for`, no `and`/`or` |
 | Object model | Boxed `PyObject` + refcount (not fixnums), to learn the real Python model |
 | Int width | Boxed i64, abort `OverflowError` on overflow. No bigint in MVP |
 | `for`, `"hi"` strings, `a[-1]` | Out. First Later candidates because each needs a new type or protocol |

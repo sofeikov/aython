@@ -52,17 +52,25 @@ KNOWN_DIVERGENCE = "OverflowError"
 
 @dataclass
 class Env:
-    """Names the generator may use, with static list-length tracking.
+    """Names the generator may use, with tracked shapes.
 
     Args:
-        ints: Variables known to hold ints (or fresh unknowns at top).
+        ints: Variables known to hold ints.
         lists: List variables mapped to their exact current length.
-        funcs: Defined function names mapped to parameter counts.
+        strs: String variables mapped to their exact byte length.
+        dicts: Dict variables mapped to (length, set of present keys).
+        funcs: Defined functions mapped to parameter counts.
     """
 
     ints: list[str] = field(default_factory=list)
     lists: dict[str, int] = field(default_factory=dict)
+    strs: dict[str, int] = field(default_factory=dict)
+    dicts: dict[str, tuple[int, set[int]]] = field(default_factory=dict)
     funcs: dict[str, int] = field(default_factory=dict)
+
+
+# ASCII-only pool for generated literals (non-ASCII is refused outright).
+STR_LITERALS = ["hi", "hey", "abc", "x", "yo!", "a b", "", "q"]
 
 
 class Fuzzer:
@@ -129,6 +137,13 @@ class Fuzzer:
             Source text of a boolean-valued test.
         """
         r = self.rng
+        if env.strs and r.random() < 0.12:
+            a = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
+            b = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
+            return f"{a} {r.choice(['==', '!='])} {b}"
+        if len(env.dicts) >= 2 and r.random() < 0.08:
+            names = sorted(env.dicts)
+            return f"{names[0]} {r.choice(['==', '!='])} {names[1]}"
         if env.ints and r.random() < 0.7:
             a = r.choice(env.ints + [str(r.randint(INT_LO, INT_HI))])
             b = r.choice(env.ints + [str(r.randint(INT_LO, INT_HI))])
@@ -143,17 +158,29 @@ class Fuzzer:
             env: Names available for operands.
 
         Returns:
-            Source text of an int/bool/None/list expression.
+            Source text of an int/bool/None/list/str/dict expression.
         """
         r = self.rng
         choices = ["int"]
         if env.lists:
             choices.append("list")
+        if env.strs or r.random() < 0.25:
+            choices.append("str")
+        if env.dicts:
+            choices.append("dict")
         if r.random() < 0.2:
             choices.append("const")
         kind = r.choice(choices)
         if kind == "list":
             name = r.choice(sorted(env.lists))
+            return name if r.random() < 0.7 else f"len({name})"
+        if kind == "str":
+            if env.strs and r.random() < 0.7:
+                name = r.choice(sorted(env.strs))
+                return name if r.random() < 0.7 else f"len({name})"
+            return repr(r.choice(STR_LITERALS))
+        if kind == "dict":
+            name = r.choice(sorted(env.dicts))
             return name if r.random() < 0.7 else f"len({name})"
         if kind == "const":
             return r.choice(["True", "False", "None"])
@@ -176,7 +203,7 @@ class Fuzzer:
             Source lines for the statement.
         """
         r = self.rng
-        kinds = ["assign", "print", "listop"]
+        kinds = ["assign", "print", "listop", "strop", "dictop"]
         if nest > 0 and not in_loop:
             kinds.append("if")
         if nest > 0:
@@ -189,6 +216,10 @@ class Fuzzer:
             return [f"print({args})"]
         if kind == "listop":
             return self.listop(env, scope)
+        if kind == "strop":
+            return self.strop(env, scope)
+        if kind == "dictop":
+            return self.dictop(env, scope)
         if kind == "if":
             return self.if_stmt(env, nest, scope)
         return self.while_stmt(env, nest, scope)
@@ -219,18 +250,23 @@ class Fuzzer:
                 scope.append(target)
         return f"{target} = {value}"
 
-    def snapshot(self, env: Env) -> tuple[list[str], dict[str, int]]:
+    def snapshot(self, env: Env) -> tuple[list[str], dict[str, int], dict[str, int], dict[str, tuple[int, set[int]]]]:
         """Copy the readable pool for branch-local restoration.
 
         Args:
             env: Tracked names to snapshot.
 
         Returns:
-            Independent copies of the int list and length map.
+            Independent copies of the int list and the shape maps.
         """
-        return (list(env.ints), dict(env.lists))
+        return (
+            list(env.ints),
+            dict(env.lists),
+            dict(env.strs),
+            {k: (n, set(ks)) for k, (n, ks) in env.dicts.items()},
+        )
 
-    def restore(self, env: Env, snap: tuple[list[str], dict[str, int]]) -> None:
+    def restore(self, env: Env, snap: tuple[list[str], dict[str, int], dict[str, int], dict[str, tuple[int, set[int]]]]) -> None:
         """Restore the readable pool, dropping branch-born names.
 
         Slots created inside the branch keep existing (the frontend
@@ -243,10 +279,14 @@ class Fuzzer:
             env: Tracked names to restore in place.
             snap: Snapshot taken before the branch.
         """
-        ints, lists = snap
+        ints, lists, strs, dicts = snap
         env.ints[:] = ints
         env.lists.clear()
         env.lists.update(lists)
+        env.strs.clear()
+        env.strs.update(strs)
+        env.dicts.clear()
+        env.dicts.update({k: (n, set(ks)) for k, (n, ks) in dicts.items()})
 
     def listop(self, env: Env, scope: list[str] | None) -> list[str]:
         """Render a list display, append, store, or length print.
@@ -285,6 +325,97 @@ class Fuzzer:
             if scope is not None:
                 scope.append(tmp)
             return [f"{tmp} = {name}[{idx}]"]
+        return [f"print(len({name}))"]
+
+    def strop(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render a str display, concat, repeat, index, slice, or compare.
+
+        Lengths are tracked exactly (no aliasing generated). Slices
+        always succeed (clamped), so only plain indexing needs a
+        nonempty string.
+
+        Args:
+            env: Tracked names with exact string lengths; updated in place.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One or two source lines.
+        """
+        r = self.rng
+        if not env.strs or r.random() < 0.4:
+            name = self.fresh("s")
+            lit = r.choice(STR_LITERALS)
+            env.strs[name] = len(lit)
+            if scope is not None:
+                scope.append(name)
+            return [f"{name} = {lit!r}"]
+        name = r.choice(sorted(env.strs))
+        op = r.choice(["concat", "repeat", "index", "slice", "len", "eq"])
+        if op == "concat":
+            other = r.choice(STR_LITERALS)
+            env.strs[name] += len(other)
+            return [f"{name} = {name} + {other!r}"]
+        if op == "repeat":
+            k = r.randint(0, 3)
+            env.strs[name] *= k
+            return [f"{name} = {name} * {k}"]
+        if op == "index" and env.strs[name] > 0:
+            idx = r.randrange(env.strs[name])
+            return [f"print({name}[{idx}])"]
+        if op == "slice":
+            n = env.strs[name]
+            a = r.randint(-2, n + 1)
+            b = r.randint(-2, n + 1)
+            return [f"print({name}[{a}:{b}])"]
+        if op == "eq":
+            other = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
+            return [f"print(({name} == {other}))"]
+        return [f"print(len({name}))"]
+
+    def dictop(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render a dict display, store, lookup, or length print.
+
+        Keys are small ints tracked exactly, so lookups always hit and
+        ``in``-style misses never occur. Values stay ints, keeping the
+        int pool sound for later arithmetic.
+
+        Args:
+            env: Tracked names with exact key sets; updated in place.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One or two source lines.
+        """
+        r = self.rng
+        if not env.dicts or r.random() < 0.4:
+            name = self.fresh("d")
+            keys = r.sample(range(0, 20), r.randint(0, 3))
+            env.dicts[name] = (len(keys), set(keys))
+            if scope is not None:
+                scope.append(name)
+            pairs = ", ".join(f"{k}: {self.int_expr(env, 1)}" for k in keys)
+            return [f"{name} = {{{pairs}}}"]
+        name = r.choice(sorted(env.dicts))
+        length, keys = env.dicts[name]
+        op = r.choice(["store_new", "store_old", "get", "len", "eq"])
+        if op == "store_new":
+            fresh = [k for k in range(0, 20) if k not in keys]
+            if not fresh:
+                op = "len"
+            else:
+                k = r.choice(fresh)
+                keys.add(k)
+                env.dicts[name] = (len(keys), keys)
+                return [f"{name}[{k}] = {self.int_expr(env, 1)}"]
+        if op == "store_old" and keys:
+            k = r.choice(sorted(keys))
+            return [f"{name}[{k}] = {self.int_expr(env, 1)}"]
+        if op == "get" and keys:
+            k = r.choice(sorted(keys))
+            return [f"print({name}[{k}])"]
+        if op == "eq" and len(env.dicts) >= 2:
+            other = r.choice(sorted(n for n in env.dicts if n != name))
+            return [f"print(({name} == {other}))"]
         return [f"print(len({name}))"]
 
     def if_stmt(self, env: Env, nest: int, scope: list[str] | None) -> list[str]:

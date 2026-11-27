@@ -16,7 +16,7 @@ uv sync
 
 ## Write a program
 
-Straight lines plus branches, loops, and calls: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, lists, `+ - * // %` (Python floor semantics; `+` concats and `*` repeats lists), unary `-`, `not`, single comparisons, `a[i]`, `len(...)`, calls. No `for`, no `and`/`or`, no strings, dicts, or imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
+Straight lines plus branches, loops, and calls: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, dicts (`{"k": v}`), `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi]` slices, `len(...)`, calls. No `for`, no `and`/`or`, no imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
 
 ```python
 # demo.py
@@ -36,6 +36,8 @@ while i < 3:
     print(i)  # 0 1 2
     i = i + 1
 print(fib(10)) # 55
+print("py" * 2)          # pypy
+print({"k": [1, 2]}["k"][1:])  # [2]
 ```
 
 Integers are boxed signed 64-bit. Overflow aborts instead of growing a bigint:
@@ -56,6 +58,8 @@ uv run aython run demo.py
 # 1
 # 2
 # 55
+# pypy
+# [2]
 ```
 
 This writes `demo.s.gen`, `demo.o`, `demo.elf` next to the source, then executes the ELF. Exit status is the program's: `0` on success, `1` on a runtime failure.
@@ -68,7 +72,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 21 runnable programs, 7 runtime-failure cases, 8 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
+`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 24 runnable programs, 10 runtime-failure cases, 10 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
 
 ## Outside the subset
 
@@ -88,7 +92,7 @@ $ uv run aython run oops.py   # where oops.py is: x = 1 // 0
 
 ## Limits (MVP)
 
-No `for`, no first-class functions, no strings/dicts/floats, no negative indexing, no `try/except`. Integers never exceed 64 bits. Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
+No `for`, no first-class functions, no negative indexing, no `try/except`. Integers never exceed 64 bits. Strings are ASCII-only. Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
 
 ## Layout
 

@@ -47,6 +47,12 @@ OWN_IF_TEST = 2
 # time, and the reset in generate() keeps programs independent.
 _label_seq = 0
 
+# String literal pool: source text -> rodata label, filled by
+# _emit_constant and flushed once at the end of generate(). Dedup keeps
+# repeated literals to a single copy in the executable.
+_str_pool: dict[str, str] = {}
+_str_seq = 0
+
 # Current function table (name -> full slot list, params first) and the
 # function being emitted (None for the top-level main). Same deal as the
 # label counter: set once per generate(), read by the emitters that need
@@ -64,6 +70,45 @@ def _next_label() -> int:
     global _label_seq
     _label_seq += 1
     return _label_seq
+
+
+def _str_label(value: str) -> str:
+    """Intern a string literal, returning its rodata label.
+
+    Args:
+        value: ASCII-only literal text (validated by the frontend).
+
+    Returns:
+        A label like ``.Lstr_3`` unique within the current program.
+    """
+    global _str_seq
+    if value not in _str_pool:
+        _str_seq += 1
+        _str_pool[value] = f".Lstr_{_str_seq}"
+    return _str_pool[value]
+
+
+def _rodata_lines() -> list[str]:
+    """Emit the pooled string literals as one read-only section.
+
+    Non-printable bytes use hex escapes so the assembler reproduces the
+    exact UTF-8 (ASCII-only by validation) byte sequence.
+
+    Returns:
+        The ``.section .rodata`` lines, or nothing when unused.
+    """
+    if not _str_pool:
+        return []
+    lines = [".section .rodata  # pooled string literal bytes"]
+    for value, label in sorted(_str_pool.items(), key=lambda kv: kv[1]):
+        raw = value.encode("utf-8")
+        escaped = "".join(
+            chr(b) if 32 <= b < 127 and chr(b) not in '"\\' else f"\\x{b:02x}"
+            for b in raw
+        )
+        lines.append(f"{label}:  # {len(raw)}-byte literal {value!r}")
+        lines.append(f'    .ascii "{escaped}"  # exact bytes, no terminator')
+    return lines
 
 # Runtime helpers: arithmetic, all borrowed in, new owned reference out.
 RUNTIME_INT_NEW = "int_new"
@@ -86,9 +131,12 @@ RUNTIME_INCREF = "aython_incref"
 RUNTIME_DECREF = "aython_decref"
 RUNTIME_LIST_NEW = "list_new"
 RUNTIME_LIST_APPEND = "list_append"
-RUNTIME_LIST_LOAD = "list_load"
-RUNTIME_LIST_STORE = "list_store"
+RUNTIME_OBJ_GETITEM = "obj_getitem"
+RUNTIME_OBJ_SETITEM = "obj_setitem"
+RUNTIME_OBJ_SLICE = "obj_slice"
 RUNTIME_OBJ_LEN = "obj_len"
+RUNTIME_DICT_NEW = "dict_new"
+RUNTIME_STR_NEW = "str_new"
 RUNTIME_PRINT_OBJ = "aython_print_obj"
 RUNTIME_PRINT_SPACE = "aython_print_space"
 RUNTIME_PRINT_NEWLINE = "aython_print_newline"
@@ -156,8 +204,10 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     Raises:
         CodegenError: If an unexpected node reaches the emitter.
     """
-    global _label_seq, _func_params, _current_fn
+    global _label_seq, _func_params, _current_fn, _str_pool, _str_seq
     _label_seq = 0  # branch labels start over for each program
+    _str_pool = {}
+    _str_seq = 0  # literal pool likewise starts empty
     _func_params = funcs
     frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
     log.debug("codegen: nvars=%d funcs=%d", frame.nvars, len(funcs))
@@ -172,6 +222,7 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     lines += _epilogue_lines(frame)
     for name in funcs:
         lines += _emit_function(tree, name)
+    lines += _rodata_lines()
     lines += _footer_lines()
     return "\n".join(lines) + "\n"
 
@@ -423,7 +474,10 @@ def _emit_assign_name(name: str, value: ast.expr, node: ast.stmt, frame: Frame, 
 
 
 def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stmt, frame: Frame, depth: int) -> list[str]:
-    """Emit ``a[i] = value`` via the ``list_store`` helper.
+    """Emit ``a[i] = value`` via the ``obj_setitem`` helper.
+
+    Lists bounds-check, dicts hash and insert-or-replace; strings abort
+    ``TypeError`` (immutable, like CPython).
 
     Args:
         target: Validated store-context subscript with a ``Name`` base.
@@ -441,17 +495,17 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
     sub = depth + OWN_SUBSCRIPT
     lines = [f"# line {_line_no(node)}: {base.id}[i] = <expr> (eval base, index, value, then store)"]
     lines += _emit_expr(base, frame, sub)
-    lines.append(f"mov {t_base}, rax  # park the borrowed-then-owned list pointer")
+    lines.append(f"mov {t_base}, rax  # park the borrowed-then-owned container pointer")
     lines += _emit_expr(target.slice, frame, sub)
-    lines.append(f"mov {t_idx}, rax  # park the owned index object")
+    lines.append(f"mov {t_idx}, rax  # park the owned index/key object")
     lines += _emit_expr(value, frame, sub)
     lines.append(f"mov {t_val}, rax  # park the owned new element")
     lines += [
-        f"mov rdi, {t_base}  # arg1 = list (helper borrows it)",
-        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"mov rdi, {t_base}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index/key (helper borrows it)",
         f"mov rdx, {t_val}  # arg3 = new element (helper takes its own incref)",
-        f"call {RUNTIME_LIST_STORE}  # items[i] = value; old element released inside",
-        f"mov rdi, {t_base}  # release our reference to the list",
+        f"call {RUNTIME_OBJ_SETITEM}  # store it; old element released inside",
+        f"mov rdi, {t_base}  # release our reference to the container",
         f"call {RUNTIME_DECREF}  # (list itself is untouched; only our temp ref dies)",
         f"mov rdi, {t_idx}  # release our reference to the index object",
         f"call {RUNTIME_DECREF}  # index was single-use; usually freed here",
@@ -856,6 +910,8 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
         return _emit_compare(node, frame, depth)
     if isinstance(node, ast.List):
         return _emit_list(node, frame, depth)
+    if isinstance(node, ast.Dict):
+        return _emit_dict(node, frame, depth)
     if isinstance(node, ast.Subscript):
         return _emit_subscript_load(node, frame, depth)
     if isinstance(node, ast.Call):
@@ -889,6 +945,15 @@ def _emit_constant(node: ast.Constant) -> list[str]:
             "# int literal: box it fresh (movabs covers the full i64 range)",
             f"movabs rdi, {value}  # arg = raw integer value (not a pointer yet)",
             f"call {RUNTIME_INT_NEW}  # rax = new owned int box (refcnt 1)",
+        ]
+    elif isinstance(value, str):
+        label = _str_label(value)
+        raw = value.encode("utf-8")
+        return [
+            f"# str literal {value!r}: copy pooled bytes into a fresh box",
+            f"lea rdi, {label}[rip]  # arg1 = pooled literal bytes",
+            f"mov rsi, {len(raw)}  # arg2 = byte length (chars == bytes: ASCII only)",
+            f"call {RUNTIME_STR_NEW}  # rax = new owned str (own buffer copy)",
         ]
     else:
         raise CodegenError(f"unexpected constant {value!r}")
@@ -1018,8 +1083,51 @@ def _emit_list(node: ast.List, frame: Frame, depth: int) -> list[str]:
     return lines
 
 
+def _emit_dict(node: ast.Dict, frame: Frame, depth: int) -> list[str]:
+    """Emit a dict display via ``dict_new`` plus per-pair inserts.
+
+    Keys may be any supported expression; unhashable ones (lists,
+    dicts) abort ``TypeError`` inside the insert, like CPython.
+
+    Args:
+        node: Validated ``Dict`` node with checked keys and values.
+        frame: Frame layout for slots and temps.
+        depth: Two spill slots (dict pointer, current key/value).
+
+    Returns:
+        Assembly lines leaving the owned new dict in rax.
+    """
+    t_dict, t_key, t_val = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
+    sub = depth + OWN_LIST + 1
+    lines = [
+        f"call {RUNTIME_DICT_NEW}  # rax = new owned empty dict",
+        f"mov {t_dict}, rax  # the growing dict lives here for the whole display",
+    ]
+    for key_node, value_node in zip(node.keys, node.values):
+        assert key_node is not None  # unpacking refused by the frontend
+        lines += _emit_expr(key_node, frame, sub)
+        lines.append(f"mov {t_key}, rax  # park the owned key")
+        lines += _emit_expr(value_node, frame, sub)
+        lines += [
+            f"mov {t_val}, rax  # park the owned value",
+            f"mov rdi, {t_dict}  # arg1 = dict (helper borrows it)",
+            f"mov rsi, {t_key}  # arg2 = key (helper takes its own incref)",
+            f"mov rdx, {t_val}  # arg3 = value (helper takes its own incref)",
+            f"call {RUNTIME_OBJ_SETITEM}  # d[k] = v; unhashable keys abort TypeError",
+            f"mov rdi, {t_key}  # release our reference to the key",
+            f"call {RUNTIME_DECREF}  # (the dict keeps its own incref from the insert)",
+            f"mov rdi, {t_val}  # release our reference to the value",
+            f"call {RUNTIME_DECREF}  # (the dict keeps its own incref from the insert)",
+        ]
+    lines.append(f"mov rax, {t_dict}  # rax = the finished owned dict")
+    return lines
+
+
 def _emit_subscript_load(node: ast.Subscript, frame: Frame, depth: int) -> list[str]:
-    """Emit ``a[i]`` via ``list_load`` (negative index aborts).
+    """Emit ``a[i]`` / ``d[k]`` / ``s[i]`` via ``obj_getitem``.
+
+    Lists check bounds (negative aborts), dicts hash and look up
+    (missing aborts ``KeyError``), strings return the one-char slice.
 
     Args:
         node: Validated load-context subscript.
@@ -1031,20 +1139,83 @@ def _emit_subscript_load(node: ast.Subscript, frame: Frame, depth: int) -> list[
     """
     t_base, t_idx, t_result = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
     sub = depth + OWN_SUBSCRIPT
+    if isinstance(node.slice, ast.Slice):
+        return _emit_subscript_slice(node, frame, depth)
     lines = _emit_expr(node.value, frame, sub)
-    lines.append(f"mov {t_base}, rax  # park the owned list pointer")
+    lines.append(f"mov {t_base}, rax  # park the owned container")
     lines += _emit_expr(node.slice, frame, sub)
     lines += [
-        f"mov {t_idx}, rax  # park the owned index object",
-        f"mov rdi, {t_base}  # arg1 = list (helper borrows it)",
-        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
-        f"call {RUNTIME_LIST_LOAD}  # rax = element, increfed (or aborts IndexError/TypeError)",
+        f"mov {t_idx}, rax  # park the owned index/key object",
+        f"mov rdi, {t_base}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index/key (helper borrows it)",
+        f"call {RUNTIME_OBJ_GETITEM}  # lists index, dicts look up, strs slice one char",
         f"mov {t_result}, rax  # park the owned element across the cleanup calls",
-        f"mov rdi, {t_base}  # release the list",
+        f"mov rdi, {t_base}  # release the container",
         f"call {RUNTIME_DECREF}  # (container temps die; the list itself lives in its slot)",
         f"mov rdi, {t_idx}  # release the index object",
         f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
         f"mov rax, {t_result}  # rax = owned element for our caller",
+    ]
+    return lines
+
+
+def _emit_subscript_slice(node: ast.Subscript, frame: Frame, depth: int) -> list[str]:
+    """Emit ``a[lo:hi]`` via ``obj_slice`` with CPython clamping.
+
+    Omitted bounds fill in as 0 and ``len(a)`` (computed at runtime, so
+    they track the actual object). Negative bounds shift by the length
+    and clamp, exactly like CPython; only a step is refused, by the
+    frontend. Dicts and non-slices abort ``TypeError`` in the helper.
+
+    Args:
+        node: Validated load-context subscript with a ``Slice``.
+        frame: Frame layout for slots and temps.
+        depth: Four spill slots (base, lo, hi, result).
+
+    Returns:
+        Assembly lines leaving the owned slice in rax.
+    """
+    assert isinstance(node.slice, ast.Slice)
+    t_base, t_lo, t_hi, t_result = (
+        _temp(frame, depth),
+        _temp(frame, depth + 1),
+        _temp(frame, depth + 2),
+        _temp(frame, depth + 3),
+    )
+    sub = depth + OWN_SUBSCRIPT + 1
+    lines = [f"# line {_line_no(node)}: a[lo:hi] (defaults 0/len, clamped like CPython)"]
+    lines += _emit_expr(node.value, frame, sub)
+    lines.append(f"mov {t_base}, rax  # park the owned container")
+    if node.slice.lower is not None:
+        lines += _emit_expr(node.slice.lower, frame, sub)
+    else:
+        lines += [
+            "# omitted lo means 0: box a fresh zero",
+            "movabs rdi, 0  # arg = raw 0 (not a pointer yet)",
+            f"call {RUNTIME_INT_NEW}  # rax = new owned int box",
+        ]
+    lines.append(f"mov {t_lo}, rax  # park the owned lo bound")
+    if node.slice.upper is not None:
+        lines += _emit_expr(node.slice.upper, frame, sub)
+    else:
+        lines += [
+            f"mov rdi, {t_base}  # arg = container (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = new owned length: omitted hi means len(a)",
+        ]
+    lines += [
+        f"mov {t_hi}, rax  # park the owned hi bound",
+        f"mov rdi, {t_base}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_lo}  # arg2 = lo (helper borrows it)",
+        f"mov rdx, {t_hi}  # arg3 = hi (helper borrows it)",
+        f"call {RUNTIME_OBJ_SLICE}  # new owned slice; bounds clamped inside",
+        f"mov {t_result}, rax  # park the owned result across the cleanup calls",
+        f"mov rdi, {t_base}  # release the container",
+        f"call {RUNTIME_DECREF}  # (container temps die; the original lives in its slot)",
+        f"mov rdi, {t_lo}  # release the lo bound",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_hi}  # release the hi bound",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rax, {t_result}  # rax = owned slice for our caller",
     ]
     return lines
 
