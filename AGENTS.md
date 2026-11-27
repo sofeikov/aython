@@ -27,10 +27,21 @@ The documentation is part of the change, not a follow-up. Update it in the same 
 | Frontend CLI (`run`, `check`, output format) | `README.md`, `docs/core-design.md` (Phases / Correctness policy) |
 | The judge: corpus layout, pass/reject criteria | `docs/core-design.md` (Phases: judge + harness) |
 | A new milestone (control flow, strings, dicts, self-hosted parser) | New section in `docs/core-design.md` under Later, or a new `docs/<topic>-design.md` linked from it |
+| User-facing explanation, interactive reader, site nav or layout | `docsite/pages/`, `docsite/site.toml`, `docsite/templates/` in the same pull request; `uv run docsite build` must pass |
 
 **Design documents.** A design in `docs/` ships in the same pull request as the code it describes. When the building departs from the plan, say so in the document in the same pull request (a "What changed in the building" section), and resolve what it listed as open. Do not leave a design that describes something other than what was built.
 
 **Say what you updated.** The pull request description lists the documents changed, or says that the change makes no existing statement untrue and how that was checked.
+
+## Documentation site (GitHub Pages)
+
+`docsite/` is the interactive reader for learning, published to GitHub Pages. It is additional work on top of the MVP runtime: same workflow as the code, not a separate process.
+
+- Pages are Markdown under `docsite/pages/` and are listed in `docsite/site.toml`. Static assets live in `docsite/static/`, page templates in `docsite/templates/`.
+- The interactive assembly reader (source Python on the left, generated `prog.s` in the middle, annotated `runtime.s` helper on the right, plus object-layout diagrams) is built from the real files in the repo, not from copies. When `runtime.s` or codegen changes, the pages that quote it change in the same pull request.
+- `uv run docsite build` must succeed after any change to `docsite/`, to `README.md`, or to any file the site reads (currently `README.md`, `docs/core-design.md`, `runtime.s` header comments, `tests/mvp/manifest.toml`). `uv run docsite serve` builds and serves locally for checking.
+- No phases, status, or roadmap in the pages themselves beyond a short "What exists" note. Plans belong in `docs/`, history belongs in git.
+- Figures and annotated listings are generated at build time from repo sources where possible; checked-in images under `docsite/static/` are only for hand-drawn diagrams with the source noted.
 
 ## Python code standards
 
