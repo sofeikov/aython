@@ -1,0 +1,10 @@
+# mvp: pass
+print(1 < 2)
+print(2 <= 2)
+print(3 == 4)
+print(3 != 4)
+print(5 > 6)
+print(6 >= 6)
+x = 10
+print(x == 10)
+print(x > 3)

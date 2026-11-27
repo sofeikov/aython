@@ -1,0 +1,19 @@
+[project]
+name = "aython"
+version = "0.1.0"
+description = "Host frontend and differential judge for the aython straight-line MVP"
+requires-python = ">=3.14"
+dependencies = ["typer>=0.9"]
+
+[project.scripts]
+aython = "aython.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aython"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
