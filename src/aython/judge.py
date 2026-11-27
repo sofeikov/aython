@@ -123,6 +123,11 @@ def build_program(source: Path, runtime_src: Path) -> Path:
         frontend.FrontendError: If the program is outside the subset.
         subprocess.CalledProcessError: If assembly or linking fails.
     """
+    # Resolve so artifact paths are absolute: the kernel execs the ELF
+    # directly, and a bare relative name (no directory component) would
+    # make execvp search PATH instead of the current directory.
+    source = source.resolve()
+    runtime_src = runtime_src.resolve()
     text = source.read_text(encoding="utf-8")
     tree, variables = frontend.compile_source(text, str(source))
     asm_text = codegen.generate(tree, variables)
