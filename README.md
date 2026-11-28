@@ -88,7 +88,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-COUNTS-PLACEHOLDER
+The corpus lives in `tests/mvp/` — 85 runnable programs, 73 runtime-failure cases (57 `error`, 16 `abort`), 42 refusal cases (plus 5 `inc_*.py` helper modules, marked `skip`, excluded from the recount). Stdlib acceptance: 3.9% (25/637 files on CPython 3.14 — see `docs/stdlib-census.md`, moved up by every subset slice).
 
 ## Time it against CPython
 
