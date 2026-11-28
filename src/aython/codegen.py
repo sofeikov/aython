@@ -37,6 +37,8 @@ OWN_SUBSCRIPT = 3
 OWN_UNARY = 1
 OWN_LEN = 1
 OWN_LIST = 2
+OWN_TUPLE = 2
+OWN_UNPACK = 4
 OWN_APPEND = 2
 OWN_ASSIGN = 1
 OWN_IF_TEST = 2
@@ -139,12 +141,20 @@ RUNTIME_CMP_EQ = "obj_eq"
 RUNTIME_CMP_NE = "obj_ne"
 RUNTIME_CMP_GT = "obj_gt"
 RUNTIME_CMP_GE = "obj_ge"
+RUNTIME_CMP_IS = "obj_is"
+RUNTIME_CMP_ISNOT = "obj_isnot"
+RUNTIME_CMP_IN = "obj_contains"
+RUNTIME_CMP_NOTIN = "obj_ncontains"
+RUNTIME_ABORT_VALUE = "abort_value"
 # Runtime helpers: objects and output.
 RUNTIME_INCREF = "aython_incref"
 RUNTIME_DECREF = "aython_decref"
 RUNTIME_LIST_NEW = "list_new"
 RUNTIME_LIST_APPEND = "list_append"
+RUNTIME_TUPLE_NEW = "tuple_new"
+RUNTIME_TUPLE_APPEND = "tuple_append"
 RUNTIME_OBJ_GETITEM = "obj_getitem"
+RUNTIME_UNPACK_GETITEM = "unpack_getitem"
 RUNTIME_OBJ_SETITEM = "obj_setitem"
 RUNTIME_OBJ_SLICE = "obj_slice"
 RUNTIME_OBJ_SLICE_STEP = "obj_slice_step"
@@ -160,6 +170,7 @@ RUNTIME_PRINT_NEWLINE = "aython_print_newline"
 SINGLETON_NONE = "aython_none"
 SINGLETON_TRUE = "aython_true"
 SINGLETON_FALSE = "aython_false"
+SINGLETON_EMPTY_TUPLE = "empty_tuple"
 # Type markers referenced by generated dispatch code.
 TYPE_DICT = "type_dict"
 # Exception machinery: handler stack push/pop, explicit raise, and
@@ -197,6 +208,10 @@ _CMP_HELPERS = {
     ast.NotEq: RUNTIME_CMP_NE,
     ast.Gt: RUNTIME_CMP_GT,
     ast.GtE: RUNTIME_CMP_GE,
+    ast.Is: RUNTIME_CMP_IS,
+    ast.IsNot: RUNTIME_CMP_ISNOT,
+    ast.In: RUNTIME_CMP_IN,
+    ast.NotIn: RUNTIME_CMP_NOTIN,
 }
 _AUG_HELPERS = {
     ast.Add: RUNTIME_INT_ADD,
@@ -476,6 +491,10 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         target = node.targets[0]
         if isinstance(target, ast.Name):
             return _emit_assign_name(target.id, node.value, node, frame, depth)
+        if isinstance(target, ast.Tuple):
+            names = [e.id for e in target.elts]
+            assert all(isinstance(e, ast.Name) for e in target.elts)
+            return _emit_assign_unpack(names, node.value, node, frame, depth)
         if isinstance(target, ast.Subscript):
             return _emit_assign_subscript(target, node.value, node, frame, depth)
     elif isinstance(node, ast.AugAssign):
@@ -564,6 +583,72 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
         f"call {RUNTIME_DECREF}  # index was single-use; usually freed here",
         f"mov rdi, {t_val}  # release our reference to the stored value",
         f"call {RUNTIME_DECREF}  # the list still holds its own incref from the store",
+    ]
+    return lines
+
+
+def _emit_assign_unpack(names: list[str], value: ast.expr, node: ast.stmt, frame: Frame, depth: int) -> list[str]:
+    """Emit ``a, b = rhs`` by evaluating the right side once, then storing.
+
+    The right side may be any sized object (list, tuple, string, range,
+    dict — dicts unpack their keys by position, like CPython iteration);
+    only its length must match the target count, checked with ``obj_len``
+    (a non-sized right side aborts ``TypeError`` there, like CPython,
+    while a wrong count aborts ``ValueError``). Because the whole right
+    side is parked first and each element is freshly increfed by
+    ``unpack_getitem``, swaps like ``a, b = b, a`` are safe: no target is
+    released before every element is owned by the parked container.
+
+    Args:
+        names: Flat target names in order.
+        value: Right-hand-side expression, leaving rax owned.
+        node: Statement node for the debug comment line number.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for this statement (rhs, length, index, element).
+
+    Returns:
+        Assembly lines performing the unpacking assignment.
+    """
+    count = len(names)
+    t_rhs, t_len, t_idx, t_elem = (
+        _temp(frame, depth),
+        _temp(frame, depth + 1),
+        _temp(frame, depth + 2),
+        _temp(frame, depth + 3),
+    )
+    sub = depth + OWN_UNPACK
+    lines = [f"# line {_line_no(node)}: {', '.join(names)} = <expr> (eval once, check arity, store each)"]
+    lines += _emit_expr(value, frame, sub)
+    lines += [
+        f"mov {t_rhs}, rax  # park the owned right side for the whole unpack",
+        f"mov rdi, {t_rhs}  # arg = right side (helper borrows it)",
+        f"call {RUNTIME_OBJ_LEN}  # rax = new owned length (aborts TypeError when unsized)",
+        f"mov {t_len}, rax  # park the owned length",
+        f"mov rax, {t_len}  # rax = length object (calls clobbered nothing yet, but be explicit)",
+        f"cmp qword ptr [rax + 16], {count}  # arity check: CPython raises ValueError here",
+        f"jne {RUNTIME_ABORT_VALUE}  # wrong count aborts ValueError (like CPython)",
+        f"mov rdi, {t_len}  # release the length (single-use)",
+        f"call {RUNTIME_DECREF}  # (the arity test already consumed it)",
+    ]
+    for i, name in enumerate(names):
+        lines += [
+            f"movabs rdi, {i}  # arg = raw element position {i}",
+            f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
+            f"mov {t_idx}, rax  # park the owned index",
+            f"mov rdi, {t_rhs}  # arg1 = right side (helper borrows it)",
+            f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+            f"call {RUNTIME_UNPACK_GETITEM}  # rax = new owned element {i}",
+            f"mov {t_elem}, rax  # park the owned element across the slot release",
+            f"mov rdi, {t_idx}  # release the index (single-use)",
+            f"call {RUNTIME_DECREF}  # (element lives on in its temp)",
+            f"mov rdi, {_slot(frame, name)}  # rdi = old {name} (borrowed for the call)",
+            f"call {RUNTIME_DECREF}  # release old {name}; the parked element survives in memory",
+            f"mov rax, {t_elem}  # rax = new element again",
+            f"mov {_slot(frame, name)}, rax  # {name} now owns element {i}",
+        ]
+    lines += [
+        f"mov rdi, {t_rhs}  # release the parked right side",
+        f"call {RUNTIME_DECREF}  # (every element was increfed out of it already)",
     ]
     return lines
 
@@ -805,7 +890,7 @@ def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
 
 
 def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
-    """Emit ``for x in ...`` over lists, strings, dicts, and ranges.
+    """Emit ``for x in ...`` over lists, tuples, strings, dicts, and ranges.
 
     The iterable is evaluated once and parked; a raw (unboxed) counter
     slot walks ``0 .. len-1`` with the length re-read every pass, so a
@@ -814,28 +899,41 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
     mid-loop, because CPython raises there instead of iterating garbage.
     Elements come from ``obj_getitem`` (dicts use ``dict_key_at`` for
     positional access), and the target slot takes ownership exactly like
-    an assignment. The counter is a plain integer, never an object, so
-    only the iterable, index, and length temps join the ownership
-    discipline.
+    an assignment. A tuple target (``for k, v in pairs:``) unpacks each
+    element the same way a tuple assignment does (dict elements unpack to
+    their keys by position, like CPython iteration): the element length
+    must match, else ``ValueError`` aborts. The counter is a plain integer,
+    never an object, so only the iterable, index, and length temps join
+    the ownership discipline.
 
     Args:
-        node: Validated ``For`` with a plain-``Name`` target.
+        node: Validated ``For`` with a plain-``Name`` or flat-tuple target.
         frame: Frame layout for slots and temps.
-        depth: Temp base (iterable, raw counter, length, index).
+        depth: Temp base (iterable, raw counter, length, index, plus two
+            more for tuple-target unpacking).
 
     Returns:
         Assembly lines looping over every element in order.
     """
     n = _next_label()
-    assert isinstance(node.target, ast.Name)
-    name = node.target.id
-    t_iter, t_ctr, t_len, t_idx = (
+    target = node.target
+    unpack: list[str] | None = None
+    if isinstance(target, ast.Tuple):
+        unpack = [e.id for e in target.elts]
+        assert all(isinstance(e, ast.Name) for e in target.elts)
+        name = ",".join(unpack)
+    else:
+        assert isinstance(target, ast.Name)
+        name = target.id
+    t_iter, t_ctr, t_len, t_idx, t_unp, t_unl = (
         _temp(frame, depth),
         _temp(frame, depth + 1),
         _temp(frame, depth + 2),
         _temp(frame, depth + 3),
+        _temp(frame, depth + 4),
+        _temp(frame, depth + 5),
     )
-    sub = depth + 4
+    sub = depth + 6
     lines = [f"# line {_line_no(node)}: for {name} in <iter>: (park iterable, walk 0..len-1)"]
     lines += _emit_expr(node.iter, frame, sub)
     lines += [
@@ -869,10 +967,23 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
         f"jae .Lfor_end_{n}  # done: exit with locals and target owned",
         f"mov rdi, r8  # arg = live length (re-read next pass)",
         f"call {RUNTIME_DECREF}  # released; the bound test already consumed it",
-        f"mov rdi, {_slot(frame, name)}  # arg = old target value",
-        f"call {RUNTIME_DECREF}  # release it before the new element arrives",
-        f"lea rax, {SINGLETON_NONE}[rip]  # slot must always hold a valid pointer",
-        f"mov {_slot(frame, name)}, rax  # park immortal None until the new element lands",
+    ]
+    if unpack is None:
+        lines += [
+            f"mov rdi, {_slot(frame, name)}  # arg = old target value",
+            f"call {RUNTIME_DECREF}  # release it before the new element arrives",
+            f"lea rax, {SINGLETON_NONE}[rip]  # slot must always hold a valid pointer",
+            f"mov {_slot(frame, name)}, rax  # park immortal None until the new element lands",
+        ]
+    else:
+        for uname in unpack:
+            lines += [
+                f"mov rdi, {_slot(frame, uname)}  # arg = old {uname} value",
+                f"call {RUNTIME_DECREF}  # release it before the new element arrives",
+                f"lea rax, {SINGLETON_NONE}[rip]  # every slot must hold a valid pointer",
+                f"mov {_slot(frame, uname)}, rax  # park immortal None until unpacking lands",
+            ]
+    lines += [
         f"mov rdi, {t_ctr}  # arg = raw counter value (reloaded: calls clobbered rcx)",
         f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
         f"mov {t_idx}, rax  # park the owned index",
@@ -890,12 +1001,46 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
         f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
         f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
         f".Lfor_store_{n}:  # rax = owned element; the slot already waits as None",
-        f"mov {_slot(frame, name)}, rax  # target takes ownership (old value already gone)",
-        f"mov rdi, {t_idx}  # release the index (single-use)",
-        f"call {RUNTIME_DECREF}  # freed here; the element lives on in its slot",
     ]
+    if unpack is None:
+        lines += [
+            f"mov {_slot(frame, name)}, rax  # target takes ownership (old value already gone)",
+            f"mov rdi, {t_idx}  # release the index (single-use)",
+            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its slot",
+        ]
+    else:
+        count = len(unpack)
+        lines += [
+            f"mov {t_unp}, rax  # park the owned element for the unpack",
+            f"mov rdi, {t_idx}  # release the position index (single-use)",
+            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its temp",
+            f"mov rdi, {t_unp}  # arg = element (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = new owned element length",
+            f"mov {t_unl}, rax  # park the owned element length",
+            f"mov rax, {t_unl}  # rax = element length object",
+            f"cmp qword ptr [rax + 16], {count}  # arity check: CPython raises ValueError here",
+            f"jne {RUNTIME_ABORT_VALUE}  # wrong element size aborts ValueError",
+            f"mov rdi, {t_unl}  # release the element length (single-use)",
+            f"call {RUNTIME_DECREF}  # (the arity test already consumed it)",
+        ]
+        for i, uname in enumerate(unpack):
+            lines += [
+                f"movabs rdi, {i}  # arg = raw position {i} inside the element",
+                f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
+                f"mov {t_idx}, rax  # park the owned position index",
+                f"mov rdi, {t_unp}  # arg1 = element (helper borrows it)",
+                f"mov rsi, {t_idx}  # arg2 = position (helper borrows it)",
+                f"call {RUNTIME_UNPACK_GETITEM}  # rax = new owned part {i}",
+                f"mov {_slot(frame, uname)}, rax  # {uname} takes ownership (slot waited as None)",
+                f"mov rdi, {t_idx}  # release the position index (single-use)",
+                f"call {RUNTIME_DECREF}  # freed here; the part lives on in its slot",
+            ]
+        lines += [
+            f"mov rdi, {t_unp}  # release the parked element",
+            f"call {RUNTIME_DECREF}  # (every part was increfed out of it already)",
+        ]
     for stmt in node.body:
-        lines += _emit_stmt(stmt, frame, depth + 4)  # body temps start above the loop's own
+        lines += _emit_stmt(stmt, frame, depth + 6)  # body temps start above the loop's own
     lines += [
         f"inc qword ptr {t_ctr}  # advance the raw counter",
         f"jmp .Lfor_top_{n}  # re-read the (possibly grown) length",
@@ -1203,6 +1348,8 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
         return _emit_compare(node, frame, depth)
     if isinstance(node, ast.List):
         return _emit_list(node, frame, depth)
+    if isinstance(node, ast.Tuple):
+        return _emit_tuple(node, frame, depth)
     if isinstance(node, ast.Dict):
         return _emit_dict(node, frame, depth)
     if isinstance(node, ast.Subscript):
@@ -1391,8 +1538,11 @@ def _emit_compare(node: ast.Compare, frame: Frame, depth: int) -> list[str]:
     """Emit a single comparison via the matching ``obj_*`` helper.
 
     Equality delegates to the generic recursive helper; ordering
-    helpers support ints/bools by value and lists lexicographically
-    (via ``list_compare``), aborting ``TypeError`` otherwise.
+    helpers support ints/bools by value and lists/tuples lexicographically
+    (via ``seq_compare``), aborting ``TypeError`` otherwise. Identity
+    (``is``/``is not``) compares pointers; membership (``in``/``not in``)
+    scans lists/tuples, substrings strings, hashes dict keys, and walks
+    ranges arithmetically.
 
     Args:
         node: Validated single-operator comparison.
@@ -1434,6 +1584,51 @@ def _emit_list(node: ast.List, frame: Frame, depth: int) -> list[str]:
             f"call {RUNTIME_DECREF}  # (the list keeps its own incref from the append)",
         ]
     lines.append(f"mov rax, {t_list}  # rax = the finished owned list")
+    return lines
+
+
+def _emit_tuple(node: ast.Tuple, frame: Frame, depth: int) -> list[str]:
+    """Emit a tuple display via ``tuple_new`` plus per-element appends.
+
+    The tuple is assembled with the same append-during-construction trick
+    as lists (unobservable: it never escapes before it is complete), and
+    user-visible stores abort ``TypeError`` in ``obj_setitem``, so the
+    value is immutable from the program's point of view. ``()`` and
+    ``(x,)`` need no special case: zero or one appends run.
+
+    Args:
+        node: Validated ``Tuple`` node with checked elements.
+        frame: Frame layout for slots and temps.
+        depth: Two spill slots (tuple pointer, current element).
+
+    Returns:
+        Assembly lines leaving the owned new tuple in rax.
+    """
+    t_tuple, t_elem = _temp(frame, depth), _temp(frame, depth + 1)
+    sub = depth + OWN_TUPLE
+    if not node.elts:
+        # `()` is the shared empty-tuple singleton, like CPython: every
+        # empty result (`()`, `(1,) * 0`, `t[3:3]`) is the same object.
+        return [
+            f"lea rax, [rip + {SINGLETON_EMPTY_TUPLE}]  # rax = shared empty tuple (immortal)",
+            "mov rdi, rax  # arg = same singleton (helper borrows it)",
+            f"call {RUNTIME_INCREF}  # own a shared ref; rax = empty tuple for our caller",
+        ]
+    lines = [
+        f"call {RUNTIME_TUPLE_NEW}  # rax = new owned empty tuple (len 0)",
+        f"mov {t_tuple}, rax  # the growing tuple lives here for the whole display",
+    ]
+    for element in node.elts:
+        lines += _emit_expr(element, frame, sub)
+        lines += [
+            f"mov {t_elem}, rax  # park the owned new element",
+            f"mov rdi, {t_tuple}  # arg1 = tuple (helper borrows it)",
+            f"mov rsi, {t_elem}  # arg2 = element (helper takes its own incref)",
+            f"call {RUNTIME_TUPLE_APPEND}  # items[len] = element; len += 1 (returns None)",
+            f"mov rdi, {t_elem}  # release our reference to the element",
+            f"call {RUNTIME_DECREF}  # (the tuple keeps its own incref from the append)",
+        ]
+    lines.append(f"mov rax, {t_tuple}  # rax = the finished owned tuple")
     return lines
 
 

@@ -7,9 +7,20 @@
 # with a clean message — lives in this file.
 #
 # Object model (draw this on paper):
-#   int  (24 bytes): +0 refcnt:i64 | +8 type:ptr | +16 value:i64
-#   list (40 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len:i64
+#   int   (24 bytes): +0 refcnt:i64 | +8 type:ptr | +16 value:i64
+#   list  (40 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len:i64
 #                    +24 cap:i64  | +32 items:ptr (cap * 8 bytes elsewhere)
+#   tuple (40 bytes): same header as a list (refcnt/type/len/cap/items).
+#                    Built with tuple_new/tuple_append during display only;
+#                    user-visible stores abort TypeError, so the value is
+#                    immutable from the program's point of view. Headers
+#                    recycle through the same 40-byte free list as lists.
+#   str   (32 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len:i64
+#                    +24 data:ptr (len bytes elsewhere)
+#   dict  (48 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len:i64
+#                    +24 cap:i64  | +32 indices:ptr | +40 entries:ptr
+#   range (48 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len:i64
+#                    +24 start:i64 | +32 step:i64 | +40 stop:i64
 #   None/True/False are immortal singletons in .data. Their refcnt is a
 #   huge sentinel so incref/decref can spot them and do nothing.
 #
@@ -46,6 +57,9 @@ type_int:  # label for int type tag
 .globl type_list  # make type_list visible to linker
 type_list:  # label for list type tag
     .quad 0x6c697374  # type tag bytes spelling list
+.globl type_tuple  # make type_tuple visible to linker
+type_tuple:  # label for tuple type tag
+    .quad 0x7475706c65  # type tag bytes spelling tuple (truncated to 8)
 .globl type_str  # make type_str visible to linker
 type_str:  # label for str type tag
     .quad 0x73747200  # type tag bytes spelling str
@@ -77,6 +91,20 @@ aython_false:  # address of the False singleton object
     .quad type_bool  # type pointer for False object
     .quad 0  # boxed value 0 for False
 
+# Canonical empty tuple. Every empty-tuple value (`()`, `(1,) * 0`,
+# `() + ()`, ``t[3:3]`` on an empty slice) returns this one object, so
+# `() is ()` holds exactly like CPython. Nothing ever appends to it:
+# displays with elements build their own headers via tuple_new, and the
+# empty-result paths below return here directly instead of allocating.
+.p2align 3  # align next object to 8 bytes
+.globl empty_tuple  # make empty_tuple visible to linker
+empty_tuple:  # address of the shared empty tuple
+    .quad SENTINEL  # refcnt sentinel so it is never freed
+    .quad type_tuple  # tuple type pointer
+    .quad 0  # len 0
+    .quad 0  # cap 0: no buffer, never appended to
+    .quad 0  # items NULL
+
 # ---- small-int cache: immortal singletons for -5..256, like CPython --------
 # int_new returns these directly instead of allocating, so counters,
 # bounds, and small arithmetic results never touch the arena or the int
@@ -104,8 +132,8 @@ arena_end:  # end limit of memory arena
     .skip 8  # reserve 8 bytes for arena end
 free_int_head:  # head of free 24-byte int objects
     .skip 8  # reserve 8 bytes for int free list
-free_list_head:  # head of free 40-byte list headers
-    .skip 8  # reserve 8 bytes for list free list
+free_list_head:  # head of free 40-byte list/tuple headers (same shape, shared pool)
+    .skip 8  # reserve 8 bytes for list/tuple free list
 free_str_hdr:  # head of free 32-byte str headers
     .skip 8  # reserve 8 bytes for str header free list
 free_dict_hdr:  # head of free 48-byte dict headers
@@ -478,8 +506,9 @@ incref_single:  # shared path done
 
 # ---- aython_decref ----------------------------------------------------
 # Input: rdi = object being released. At zero, ints go to the 24-byte
-# free list, strs to the 32-byte one, and lists, dicts and ranges to the
-# 40-byte one. Lists first release every element, dicts every key and
+# free list, strs to the 32-byte one, lists and tuples (same 40-byte
+# shape) to the shared 40-byte one, and dicts and ranges to the 48-byte
+# one. Lists and tuples first release every element, dicts every key and
 # value; ranges hold no pointers and free bare. Item, byte, index and
 # entry buffers leak by MVP design (documented): freeing them would need
 # size classes we do not have yet.
@@ -508,6 +537,9 @@ aython_decref:  # entry, rdi is object released
     lea rcx, [rip + type_list]  # rcx gets address of list tag
     cmp rax, rcx  # compare object type with list
     je decref_free_list  # go free list if it matches
+    lea rcx, [rip + type_tuple]  # rcx gets address of tuple tag
+    cmp rax, rcx  # compare object type with tuple
+    je decref_free_list  # same 40-byte shape, same shared free list
     lea rcx, [rip + type_str]  # rcx gets address of str tag
     cmp rax, rcx  # compare object type with str
     je decref_free_str  # go free str if it matches
@@ -645,6 +677,9 @@ int_add:  # entry, rdi rsi are borrowed ints
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx
     je .Ladd_concat  # [x] + [y] concatenates, like CPython
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx
+    je .Ladd_tconcat  # (x,) + (y,) concatenates, like CPython
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx
     je .Ladd_str_concat  # "x" + "y" concatenates, like CPython
@@ -652,6 +687,9 @@ int_add:  # entry, rdi rsi are borrowed ints
     lea rcx, [rip + type_list]  # sequence on the right?
     cmp rax, rcx
     je abort_type  # int + list is a TypeError in CPython too
+    lea rcx, [rip + type_tuple]  # tuple on the right?
+    cmp rax, rcx
+    je abort_type  # int + tuple is a TypeError in CPython too
     lea rcx, [rip + type_str]  # str on the right?
     cmp rax, rcx
     je abort_type  # int + str is a TypeError in CPython too
@@ -679,6 +717,17 @@ int_add:  # entry, rdi rsi are borrowed ints
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # return new owned list in rax
+.Ladd_tconcat:  # both sides are tuples: build one fresh concatenated tuple
+    mov rdi, rbx  # arg1 = left tuple (borrowed)
+    mov rsi, r12  # arg2 = right tuple (borrowed)
+    call tuple_concat  # rax = new owned tuple with both element runs
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned tuple in rax
 .Ladd_str_concat:  # left side is a str: both must be, like CPython
     mov rax, [r12 + 8]  # rax = right tag at offset 8
     lea rcx, [rip + type_str]  # str tag?
@@ -739,6 +788,9 @@ int_mul:  # entry, rdi rsi are borrowed ints
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx
     je .Lmul_repeat_ab  # [x] * n repeats, like CPython
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx
+    je .Lmul_trepeat_ab  # (x,) * n repeats, like CPython
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx
     je .Lmul_str_repeat_ab  # "x" * n repeats, like CPython
@@ -746,6 +798,9 @@ int_mul:  # entry, rdi rsi are borrowed ints
     lea rcx, [rip + type_list]  # list on the right?
     cmp rax, rcx
     je .Lmul_repeat_ba  # n * [x] repeats too
+    lea rcx, [rip + type_tuple]  # tuple on the right?
+    cmp rax, rcx
+    je .Lmul_trepeat_ba  # n * (x,) repeats too
     lea rcx, [rip + type_str]  # str on the right?
     cmp rax, rcx
     je .Lmul_str_repeat_ba  # n * "x" repeats too
@@ -784,6 +839,28 @@ int_mul:  # entry, rdi rsi are borrowed ints
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # return new owned list in rax
+.Lmul_trepeat_ab:  # left is a tuple: repeat it by the right count
+    mov rdi, rbx  # arg1 = tuple (borrowed; validated inside)
+    mov rsi, r12  # arg2 = count object (borrowed; must be int-like)
+    call tuple_repeat  # rax = new owned repeated tuple (empty when count <= 0)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned tuple in rax
+.Lmul_trepeat_ba:  # right is a tuple: repeat it by the left count
+    mov rdi, r12  # arg1 = tuple (borrowed; validated inside)
+    mov rsi, rbx  # arg2 = count object (borrowed; must be int-like)
+    call tuple_repeat  # rax = new owned repeated tuple (empty when count <= 0)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned tuple in rax
 .Lmul_str_repeat_ab:  # left is a str: repeat it by the right count
     mov rdi, rbx  # arg1 = str (borrowed; validated inside)
     mov rsi, r12  # arg2 = count object (borrowed; must be int-like)
@@ -1291,6 +1368,9 @@ truthiness:  # entry: rdi holds borrowed object, returns 0/1 in al
     lea rdx, [rip + type_list]  # rdx points at list type marker
     cmp rcx, rdx  # check whether object is a list
     je truth_list  # lists test their length
+    lea rdx, [rip + type_tuple]  # rdx points at tuple type marker
+    cmp rcx, rdx  # check whether object is a tuple
+    je truth_list  # tuples test their length too (len lives at +16)
     lea rdx, [rip + type_str]  # rdx points at str type marker
     cmp rcx, rdx  # check whether object is a str
     je truth_list  # strings test their length too (len lives at +16)
@@ -1389,13 +1469,18 @@ obj_lt:  # entry: rdi/rsi hold borrowed left/right operands
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare left tag against list
-    jne obj_lt_numeric  # not a list: numeric path below
-    mov rax, [r12 + 8]  # rax = right tag at offset 8
-    cmp rax, rcx  # compare right tag against list
-    jne abort_type  # list vs non-list is a TypeError, like CPython
-    mov rdi, rbx  # arg1 = borrowed left list
-    mov rsi, r12  # arg2 = borrowed right list
-    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    je obj_lt_seq  # lists order lexicographically below
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare left tag against tuple
+    jne obj_lt_numeric  # neither: numeric path below
+obj_lt_seq:  # left is a list or tuple: both sides must share the tag
+    mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
+    mov rcx, [r12 + 8]  # rcx = right tag at offset 8
+    cmp rax, rcx  # same sequence kind?
+    jne abort_type  # list vs tuple is unorderable in CPython too
+    mov rdi, rbx  # arg1 = borrowed left sequence
+    mov rsi, r12  # arg2 = borrowed right sequence
+    call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jl cmp_return_true  # negative means left is less
     jmp cmp_return_false  # zero or positive means not less
@@ -1424,13 +1509,18 @@ obj_le:  # entry: rdi/rsi hold borrowed left/right operands
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
-    jne obj_le_numeric  # not a list: numeric path below
-    mov rax, [r12 + 8]  # rax = right tag at offset 8
-    cmp rax, rcx  # compare tag against list
-    jne abort_type  # list vs non-list is a TypeError, like CPython
-    mov rdi, rbx  # arg1 = borrowed left list
-    mov rsi, r12  # arg2 = borrowed right list
-    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    je obj_le_seq  # lists order lexicographically below
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    jne obj_le_numeric  # neither: numeric path below
+obj_le_seq:  # left is a list or tuple: both sides must share the tag
+    mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
+    mov rcx, [r12 + 8]  # rcx = right tag at offset 8
+    cmp rax, rcx  # same sequence kind?
+    jne abort_type  # list vs tuple is unorderable in CPython too
+    mov rdi, rbx  # arg1 = borrowed left sequence
+    mov rsi, r12  # arg2 = borrowed right sequence
+    call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jle cmp_return_true  # non-positive means left is less or equal
     jmp cmp_return_false  # positive means not less-or-equal
@@ -1459,13 +1549,18 @@ obj_gt:  # entry: rdi/rsi hold borrowed left/right operands
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
-    jne obj_gt_numeric  # not a list: numeric path below
-    mov rax, [r12 + 8]  # rax = right tag at offset 8
-    cmp rax, rcx  # compare tag against list
-    jne abort_type  # list vs non-list is a TypeError, like CPython
-    mov rdi, rbx  # arg1 = borrowed left list
-    mov rsi, r12  # arg2 = borrowed right list
-    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    je obj_gt_seq  # lists order lexicographically below
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    jne obj_gt_numeric  # neither: numeric path below
+obj_gt_seq:  # left is a list or tuple: both sides must share the tag
+    mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
+    mov rcx, [r12 + 8]  # rcx = right tag at offset 8
+    cmp rax, rcx  # same sequence kind?
+    jne abort_type  # list vs tuple is unorderable in CPython too
+    mov rdi, rbx  # arg1 = borrowed left sequence
+    mov rsi, r12  # arg2 = borrowed right sequence
+    call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jg cmp_return_true  # positive means left is greater
     jmp cmp_return_false  # zero or negative means not greater
@@ -1494,13 +1589,18 @@ obj_ge:  # entry: rdi/rsi hold borrowed left/right operands
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
-    jne obj_ge_numeric  # not a list: numeric path below
-    mov rax, [r12 + 8]  # rax = right tag at offset 8
-    cmp rax, rcx  # compare tag against list
-    jne abort_type  # list vs non-list is a TypeError, like CPython
-    mov rdi, rbx  # arg1 = borrowed left list
-    mov rsi, r12  # arg2 = borrowed right list
-    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    je obj_ge_seq  # lists order lexicographically below
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    jne obj_ge_numeric  # neither: numeric path below
+obj_ge_seq:  # left is a list or tuple: both sides must share the tag
+    mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
+    mov rcx, [r12 + 8]  # rcx = right tag at offset 8
+    cmp rax, rcx  # same sequence kind?
+    jne abort_type  # list vs tuple is unorderable in CPython too
+    mov rdi, rbx  # arg1 = borrowed left sequence
+    mov rsi, r12  # arg2 = borrowed right sequence
+    call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jge cmp_return_true  # non-negative means left is greater or equal
     jmp cmp_return_false  # negative means not greater-or-equal
@@ -1529,13 +1629,14 @@ cmp_ret_common:  # rax holds owned immortal bool result
     pop rbp  # restore old frame pointer
     ret  # return owned bool pointer in rax
 
-# ---- list_compare: lexicographic ordering for lists (internal) ----------------
-# rdi/rsi = borrowed lists (caller verified both). Returns rax = -1/0/+1.
-# CPython rules: pairwise element compare (recursively, so nested lists
+# ---- seq_compare: lexicographic ordering for lists and tuples (internal) ----
+# rdi/rsi = borrowed sequences (caller verified both share one tag). Returns rax = -1/0/+1.
+# Both layouts keep length at +16 and items at +32, so one loop serves both.
+# CPython rules: pairwise element compare (recursively, so nested sequences
 # work), first unequal pair decides; a strict prefix is smaller.
 # Mixed-type elements abort TypeError via the recursive helpers, matching
 # CPython ([1] < ["a"] is an error there too). Never allocates.
-list_compare:  # rdi = a, rsi = b (both borrowed lists)
+seq_compare:  # rdi = a, rsi = b (both borrowed lists)
     push rbp  # save caller frame pointer
     mov rbp, rsp  # start our stack frame anchor
     push rbx  # save callee-saved rbx
@@ -1550,9 +1651,9 @@ list_compare:  # rdi = a, rsi = b (both borrowed lists)
     cmp r13, rax  # which run is shorter?
     cmova r13, rax  # r13 = shared prefix length to compare
     xor r14d, r14d  # r14d zeroes pair index i
-list_compare_loop:  # compare pair i while both lists have one
+seq_compare_loop:  # compare pair i while both lists have one
     cmp r14, r13  # check index against shared length
-    jae list_compare_lengths  # prefix equal: length decides
+    jae seq_compare_lengths  # prefix equal: length decides
     mov rax, [rbx + 32]  # rax reloads left items base (stable, kept simple)
     mov rdi, [rax + r14*8]  # rdi = borrowed left element
     mov rax, [r12 + 32]  # rax reloads right items base
@@ -1561,13 +1662,13 @@ list_compare_loop:  # compare pair i while both lists have one
     lea rcx, [rip + aython_true]  # rcx = True address for the test below
     cmp rax, rcx  # check whether the pair compared equal
     mov rdi, rax  # rdi = owned bool, to release either way
-    je list_compare_next  # hmm: decref BEFORE branching (flags!)
-    jmp list_compare_ne  # unequal pair: decide by ordering
-list_compare_next:  # pair was equal: release the bool and continue
+    je seq_compare_next  # hmm: decref BEFORE branching (flags!)
+    jmp seq_compare_ne  # unequal pair: decide by ordering
+seq_compare_next:  # pair was equal: release the bool and continue
     call aython_decref  # release owned True from the equal pair
     inc r14  # advance to the next pair
-    jmp list_compare_loop  # test the next pair
-list_compare_ne:  # first unequal pair found at index r14
+    jmp seq_compare_loop  # test the next pair
+seq_compare_ne:  # first unequal pair found at index r14
     call aython_decref  # release owned False from the unequal pair
     mov rax, [rbx + 32]  # rax reloads left items base (calls clobbered it)
     mov rdi, [rax + r14*8]  # rdi = borrowed left element again
@@ -1577,27 +1678,27 @@ list_compare_ne:  # first unequal pair found at index r14
     lea rcx, [rip + aython_true]  # rcx = True address for the test below
     cmp rax, rcx  # check the ordering answer
     mov rdi, rax  # rdi = owned bool, to release either way
-    jne list_compare_greater  # anything but True means greater here
+    jne seq_compare_greater  # anything but True means greater here
     call aython_decref  # release owned True from the less-than answer
     mov rax, -1  # return -1: left sorts before right
-    jmp list_compare_ret  # done, no more comparisons
-list_compare_greater:  # equal was ruled out above, so this means greater
+    jmp seq_compare_ret  # done, no more comparisons
+seq_compare_greater:  # equal was ruled out above, so this means greater
     call aython_decref  # release owned False from the less-than answer
     mov eax, 1  # return +1: left sorts after right
-    jmp list_compare_ret  # done, no more comparisons
-list_compare_lengths:  # shared prefix: the shorter list is smaller
+    jmp seq_compare_ret  # done, no more comparisons
+seq_compare_lengths:  # shared prefix: the shorter list is smaller
     mov rax, [rbx + 16]  # rax reloads left length (stable, kept simple)
     cmp rax, [r12 + 16]  # compare left length against right length
-    jb list_compare_less  # shorter left means less
-    ja list_compare_greater_len  # longer left means greater
+    jb seq_compare_less  # shorter left means less
+    ja seq_compare_greater_len  # longer left means greater
     xor eax, eax  # equal lengths with an equal prefix: identical
-    jmp list_compare_ret  # done, no more comparisons
-list_compare_less:  # prefix equal and left is shorter
+    jmp seq_compare_ret  # done, no more comparisons
+seq_compare_less:  # prefix equal and left is shorter
     mov rax, -1  # return -1: left sorts before right
-    jmp list_compare_ret  # done, no more comparisons
-list_compare_greater_len:  # prefix equal and left is longer
+    jmp seq_compare_ret  # done, no more comparisons
+seq_compare_greater_len:  # prefix equal and left is longer
     mov eax, 1  # return +1: left sorts after right
-list_compare_ret:  # rax holds -1, 0 or +1
+seq_compare_ret:  # rax holds -1, 0 or +1
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -1608,9 +1709,10 @@ list_compare_ret:  # rax holds -1, 0 or +1
 
 # ---- obj_eq / obj_ne (lenient: never abort on mixed types) ------------------
 # None == None by identity. int/bool compare by value (True == 1).
-# Lists compare elementwise via recursion (length first, then pairs).
-# Strings compare by length plus bytes. Dicts compare by lookup: same
-# length, and every key of the left present with an equal value.
+# Lists and tuples compare elementwise via recursion (length first, then
+# pairs); a list never equals a tuple. Strings compare by length plus
+# bytes. Dicts compare by lookup: same length, and every key of the left
+# present with an equal value.
 # Anything else is unequal. Each recursive call returns an owned bool
 # released immediately. All loop state lives in callee-saved registers
 # (rbx, r12-r15), which recursive calls preserve by contract.
@@ -1637,20 +1739,30 @@ obj_eq:  # entry: rdi/rsi hold borrowed left/right, returns owned bool
     mov rax, [rbx + 8]  # rax loads left type pointer at offset 8
     lea rcx, [rip + type_list]  # rcx points at list type marker
     cmp rax, rcx  # check whether left is a list
-    jne eq_try_str  # not a list: maybe str, dict, or numeric
+    jne eq_try_tuple  # not a list: maybe a tuple, str, dict, or numeric
     mov rax, [r12 + 8]  # rax loads right type pointer at offset 8
     cmp rax, rcx  # check whether right is also a list
     jne eq_false  # list versus non-list is unequal, lenient no abort
-    mov rax, [rbx + 16]  # rax loads left list length at offset 16
+    jmp eq_seq_setup  # same-type sequences share the element loop below
+eq_try_tuple:  # left is not a list: maybe a tuple with elementwise equality
+    mov rax, [rbx + 8]  # rax reloads left type pointer
+    lea rcx, [rip + type_tuple]  # rcx points at tuple type marker
+    cmp rax, rcx  # check whether left is a tuple
+    jne eq_try_str  # not a tuple: maybe str, dict, or numeric
+    mov rax, [r12 + 8]  # rax loads right type pointer at offset 8
+    cmp rax, rcx  # check whether right is also a tuple
+    jne eq_false  # tuple versus non-tuple is unequal, lenient no abort
+eq_seq_setup:  # rbx/r12 are same-type sequences: compare lengths, then pairs
+    mov rax, [rbx + 16]  # rax loads left sequence length at offset 16
     cmp rax, [r12 + 16]  # compare against right list length
     jne eq_false  # different lengths means unequal
     mov r13, [rbx + 32]  # r13 holds left item buffer pointer at offset 32
     mov r14, [r12 + 32]  # r14 holds right item buffer pointer at offset 32
     mov r12, [rbx + 16]  # r12 reuses register for loop bound length
     xor r15d, r15d  # r15d zeroes loop index i
-eq_list_loop:  # loop over element pairs at index r15
-    cmp r15, r12  # compare index against list length
-    jae eq_true  # all pairs equal means lists are equal
+eq_seq_loop:  # loop over element pairs at index r15
+    cmp r15, r12  # compare index against sequence length
+    jae eq_true  # all pairs equal means the sequences are equal
     mov rdi, [r13 + r15*8]  # rdi loads left element pointer
     mov rsi, [r14 + r15*8]  # rsi loads right element pointer
     call obj_eq  # rax returns new owned bool for pair, regs rbx/r12-r15 kept
@@ -1661,11 +1773,11 @@ eq_list_loop:  # loop over element pairs at index r15
     jne eq_elem_false  # unequal pair means whole lists unequal
     call aython_decref  # release owned True from equal pair
     inc r15  # advance loop index to next pair
-    jmp eq_list_loop  # continue loop
+    jmp eq_seq_loop  # continue loop
 eq_elem_false:  # one element pair was unequal
     call aython_decref  # release owned False from unequal pair
-    jmp eq_false  # whole list comparison returns False
-eq_try_str:  # left is not a list: maybe a str with byte equality
+    jmp eq_false  # whole sequence comparison returns False
+eq_try_str:  # left is neither list nor tuple: maybe a str with byte equality
     mov rax, [rbx + 8]  # rax reloads left type pointer (calls clobbered it)
     lea rcx, [rip + type_str]  # rcx points at str type marker
     cmp rax, rcx  # check whether left is a str
@@ -1685,7 +1797,7 @@ eq_try_str:  # left is not a list: maybe a str with byte equality
     repe cmpsb  # ZF set iff every byte matched
     je eq_true  # identical bytes means equal
     jmp eq_false  # any differing byte means unequal
-eq_try_dict:  # left is neither list nor str: maybe a dict or range
+eq_try_dict:  # left is no list, tuple, or str: maybe a dict or range
     mov rax, [rbx + 8]  # rax reloads left type pointer
     lea rcx, [rip + type_dict]  # rcx points at dict type marker
     cmp rax, rcx  # check whether left is a dict
@@ -1745,7 +1857,7 @@ eq_dict_loop:  # every left entry must exist in right with an equal value
 eq_dict_elem_false:  # one value pair was unequal
     call aython_decref  # release owned False from the unequal pair
     jmp eq_false  # whole dict comparison returns False
-eq_try_numeric:  # left is not a list, try int/bool by value
+eq_try_numeric:  # left is no sequence, try int/bool by value
     lea rcx, [rip + aython_true]  # rcx points at immortal True singleton
     cmp rbx, rcx  # check whether left is True
     je eq_num_right  # bools skip type-pointer load
@@ -1830,6 +1942,264 @@ ne_ret:  # rax holds owned immortal bool result
     pop rbx  # restore callee-saved rbx
     pop rbp  # restore old frame pointer
     ret  # return owned bool pointer in rax
+# ---- obj_contains / obj_ncontains (for `in` / `not in`) ------------------------
+# Borrow needle (rdi) and container (rsi); return a new owned immortal
+# bool. Lists and tuples scan with obj_eq (lenient: mixed types just
+# miss); strings substring-search (a non-str needle aborts TypeError,
+# like CPython); dicts hash and probe (unhashable needles abort
+# TypeError, like CPython); ranges test arithmetically (a non-int needle
+# is simply absent, like CPython). Anything else aborts TypeError.
+# obj_ncontains calls obj_contains and flips the answer, like obj_ne.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_contains  # export membership helper for generated code
+.type obj_contains, @function  # mark symbol as a function
+obj_contains:  # entry: rdi = borrowed needle, rsi = borrowed container
+    push rbp  # save old frame pointer
+    mov rbp, rsp  # set new frame pointer
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed needle
+    mov r12, rsi  # r12 keeps borrowed container
+    mov rax, [r12 + 8]  # rax = container tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # compare tag against list
+    je contains_scan  # lists scan elementwise
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    je contains_scan  # tuples share the layout, scan the same way
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare tag against str
+    je contains_str  # strings substring-search
+    lea rcx, [rip + type_dict]  # dict tag?
+    cmp rax, rcx  # compare tag against dict
+    je contains_dict  # dicts probe by hash
+    lea rcx, [rip + type_range]  # range tag?
+    cmp rax, rcx  # compare tag against range
+    je contains_range  # ranges test arithmetically
+    jmp abort_type  # ints/bools/None are not containers, like CPython
+contains_scan:  # list/tuple path: True on the first equal element
+    mov r13, [r12 + 16]  # r13 = element count
+    mov r14, [r12 + 32]  # r14 = item buffer base
+    xor r15d, r15d  # r15d zeroes index i
+contains_scan_loop:  # compare the needle against element i
+    cmp r15, r13  # check index against count
+    jae contains_false  # exhausted: absent
+    mov rdi, [r14 + r15*8]  # rdi = borrowed element i
+    mov rsi, rbx  # rsi = borrowed needle
+    call obj_eq  # rax = new owned immortal bool for the pair
+    lea rcx, [rip + aython_true]  # rcx = True address for the test
+    cmp rax, rcx  # check whether the pair compared equal
+    mov rdi, rax  # rdi = owned pair result, to release either way
+    je contains_scan_hit  # equal: release, then answer True
+    call aython_decref  # release owned False from the unequal pair
+    inc r15  # advance to the next element
+    jmp contains_scan_loop  # test the next element
+contains_scan_hit:  # one element matched
+    call aython_decref  # release owned True from the equal pair
+    jmp contains_true  # present
+contains_str:  # both sides are strings: naive substring search
+    mov rax, [rbx + 8]  # rax = needle tag at offset 8
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare needle tag against str
+    jne abort_type  # 1 in "ab" is a TypeError in CPython too
+    mov r13, [rbx + 16]  # r13 = needle length
+    mov r14, [r12 + 16]  # r14 = haystack length
+    test r13, r13  # empty needle?
+    jz contains_true  # "" is in every string, like CPython
+    cmp r13, r14  # needle longer than the haystack?
+    ja contains_false  # cannot occur then
+    mov rax, r14  # rax = haystack length for the bound math
+    sub rax, r13  # rax = last start position (hlen - nlen)
+    xor r15d, r15d  # r15d zeroes start position p
+contains_str_loop:  # try position p while p <= hlen - nlen
+    cmp r15, rax  # check position against the last start
+    ja contains_false  # no position matched: absent
+    mov rsi, [rbx + 24]  # rsi = needle data pointer
+    mov rdi, [r12 + 24]  # rdi = haystack data pointer
+    add rdi, r15  # rdi = haystack start at position p
+    mov rcx, r13  # rcx = needle byte count
+    cld  # compare moves forward
+    repe cmpsb  # ZF set iff all needle bytes matched here
+    je contains_true  # full match at p: present
+    inc r15  # advance to the next start position
+    jmp contains_str_loop  # try the next position
+contains_dict:  # dict path: hash the needle, then probe
+    mov rdi, rbx  # arg = borrowed needle for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the lookup
+    mov rdi, r12  # arg1 = borrowed dict for the lookup
+    mov rdx, rbx  # arg3 = borrowed needle for the lookup
+    call dict_lookup  # rax = entry address or NULL
+    test rax, rax  # hit?
+    jz contains_false  # empty bucket: absent
+    jmp contains_true  # key present
+contains_range:  # range path: arithmetic, no allocation
+    mov rax, [rbx + 8]  # rax = needle tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare needle tag against int
+    je contains_range_have  # plain int needle, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare needle tag against bool
+    jne contains_false  # non-int needles are absent, like CPython
+contains_range_have:  # needle is int-like
+    cmp qword ptr [r12 + 16], 0  # empty range?
+    je contains_false  # nothing is in an empty range
+    mov r13, [rbx + 16]  # r13 = needle value
+    mov r14, [r12 + 24]  # r14 = start value
+    mov r15, [r12 + 32]  # r15 = step value
+    cmp r15, 0  # which way does this range run?
+    jg contains_range_pos  # positive step: start <= val < stop
+    mov rax, [r12 + 40]  # rax = stop value
+    cmp r13, rax  # needle <= stop?
+    jle contains_false  # below the run: absent
+    cmp r13, r14  # needle > start?
+    jg contains_false  # above the run: absent
+    mov rax, r14  # rax = start for the stride math
+    sub rax, r13  # rax = start - needle (>= 0: needle <= start here)
+    neg r15  # r15 = stride as u64 (wraps fine: exact, like range_new)
+    jmp contains_range_div  # divide the distance by the stride
+contains_range_pos:  # step > 0: member iff start <= val < stop, aligned
+    cmp r13, r14  # needle < start?
+    jl contains_false  # below the run: absent
+    mov rax, [r12 + 40]  # rax = stop value
+    cmp r13, rax  # needle >= stop?
+    jge contains_false  # at or past the end: absent
+    mov rax, r13  # rax = needle for the stride math
+    sub rax, r14  # rax = needle - start (>= 0: needle >= start here)
+contains_range_div:  # rax = non-negative distance, r15 = positive stride
+    xor edx, edx  # clear high half for unsigned divide
+    div r15  # rdx = distance mod stride (unsigned: always exact here)
+    test rdx, rdx  # aligned?
+    jnz contains_false  # lands between elements: absent
+    jmp contains_true  # aligned inside the run: present
+contains_true:  # needle is present
+    lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
+    call aython_incref  # take new owned ref to True
+    jmp contains_ret  # join common return path
+contains_false:  # needle is absent
+    lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
+    call aython_incref  # take new owned ref to False
+contains_ret:  # rax holds owned immortal bool result
+    pop r15  # restore callee-saved r15
+    pop r14  # restore callee-saved r14
+    pop r13  # restore callee-saved r13
+    pop r12  # restore callee-saved r12
+    pop rbx  # restore callee-saved rbx
+    pop rbp  # restore old frame pointer
+    ret  # return owned bool pointer in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_ncontains  # export not-in helper for generated code
+.type obj_ncontains, @function  # mark symbol as a function
+obj_ncontains:  # entry: rdi/rsi hold borrowed needle/container, returns owned bool
+    push rbp  # save old frame pointer
+    mov rbp, rsp  # set new frame pointer
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    call obj_contains  # rax holds new owned in-bool, rdi/rsi still borrowed inputs
+    mov rbx, rax  # rbx keeps owned in-result across incref calls
+    lea rcx, [rip + aython_true]  # rcx points at immortal True singleton
+    cmp rbx, rcx  # check whether membership returned True
+    je ncontains_is_false  # present inputs mean not-in returns False
+    lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
+    call aython_incref  # take new owned ref to True for not-in result
+    mov r12, rax  # r12 keeps new owned True result
+    mov rdi, rbx  # rdi passes old owned in-result for release
+    call aython_decref  # release old in-result
+    mov rax, r12  # rax returns new owned not-in result
+    jmp ncontains_ret  # join common return path
+ncontains_is_false:  # membership was true so non-membership is false
+    lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
+    call aython_incref  # take new owned ref to False for not-in result
+    mov r12, rax  # r12 keeps new owned False result
+    mov rdi, rbx  # rdi passes old owned in-result for release
+    call aython_decref  # release old in-result
+    mov rax, r12  # rax returns new owned not-in result
+ncontains_ret:  # rax holds owned immortal bool result
+    pop r15  # restore callee-saved r15
+    pop r14  # restore callee-saved r14
+    pop r13  # restore callee-saved r13
+    pop r12  # restore callee-saved r12
+    pop rbx  # restore callee-saved rbx
+    pop rbp  # restore old frame pointer
+    ret  # return owned bool pointer in rax
+
+# ---- obj_is / obj_isnot (identity: a pointer compare) ------------------------
+# Borrow both, return a new owned immortal bool. True for singletons and
+# shared small ints (same address, like CPython's cache hits), else only
+# when both sides are the very same object.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_is  # export identity helper for generated code
+.type obj_is, @function  # mark symbol as a function
+obj_is:  # entry: rdi/rsi hold borrowed left/right operands
+    push rbp  # save old frame pointer
+    mov rbp, rsp  # set new frame pointer
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    cmp rdi, rsi  # same pointer?
+    je is_true  # identical addresses are identical objects
+    lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
+    call aython_incref  # take new owned ref to False
+    jmp is_ret  # join common return path
+is_true:  # operands share one address
+    lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
+    call aython_incref  # take new owned ref to True
+is_ret:  # rax holds owned immortal bool result
+    pop r15  # restore callee-saved r15
+    pop r14  # restore callee-saved r14
+    pop r13  # restore callee-saved r13
+    pop r12  # restore callee-saved r12
+    pop rbx  # restore callee-saved rbx
+    pop rbp  # restore old frame pointer
+    ret  # return owned bool pointer in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_isnot  # export not-identity helper for generated code
+.type obj_isnot, @function  # mark symbol as a function
+obj_isnot:  # entry: rdi/rsi hold borrowed operands, returns owned bool
+    push rbp  # save old frame pointer
+    mov rbp, rsp  # set new frame pointer
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    call obj_is  # rax holds new owned is-bool, rdi/rsi still borrowed inputs
+    mov rbx, rax  # rbx keeps owned is-result across incref calls
+    lea rcx, [rip + aython_true]  # rcx points at immortal True singleton
+    cmp rbx, rcx  # check whether identity returned True
+    je isnot_is_false  # identical inputs mean is-not returns False
+    lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
+    call aython_incref  # take new owned ref to True for is-not result
+    mov r12, rax  # r12 keeps new owned True result
+    mov rdi, rbx  # rdi passes old owned is-result for release
+    call aython_decref  # release old is-result
+    mov rax, r12  # rax returns new owned is-not result
+    jmp isnot_ret  # join common return path
+isnot_is_false:  # identity was true so non-identity is false
+    lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
+    call aython_incref  # take new owned ref to False for is-not result
+    mov r12, rax  # r12 keeps new owned False result
+    mov rdi, rbx  # rdi passes old owned is-result for release
+    call aython_decref  # release old is-result
+    mov rax, r12  # rax returns new owned is-not result
+isnot_ret:  # rax holds owned immortal bool result
+    pop r15  # restore callee-saved r15
+    pop r14  # restore callee-saved r14
+    pop r13  # restore callee-saved r13
+    pop r12  # restore callee-saved r12
+    pop rbx  # restore callee-saved rbx
+    pop rbp  # restore old frame pointer
+    ret  # return owned bool pointer in rax
 # ---- obj_len ---------------------------------------------------------------
 # Input: rdi = borrowed list, str, or dict. Output: rax = new owned int.
 # All three layouts keep the length at offset +16, so one load serves all.
@@ -1852,6 +2222,9 @@ obj_len:  # entry: len of borrowed sized object, returns new owned int
     lea rcx, [rip + type_str]  # rcx holds address of str type marker
     cmp rax, rcx  # compare object type against str
     je obj_len_have  # strings have their length at offset 16
+    lea rcx, [rip + type_tuple]  # rcx holds address of tuple type marker
+    cmp rax, rcx  # compare object type against tuple
+    je obj_len_have  # tuples have their length at offset 16
     lea rcx, [rip + type_dict]  # rcx holds address of dict type marker
     cmp rax, rcx  # compare object type against dict
     je obj_len_have  # dicts have their length at offset 16 too
@@ -1965,6 +2338,101 @@ append_store:  # buffer has room, store the new item
     pop rbp  # restore caller frame pointer
     ret  # return, no value, list keeps owned item
 
+# ---- tuple_new / tuple_append (construction only) ------------------------------
+# A tuple shares the 40-byte list header (refcnt/type/len/cap/items) and
+# the same shared free list. Display code builds the value with these two
+# helpers exactly like a list display; once the display finishes, nothing
+# can mutate it: obj_setitem aborts TypeError on tuples, and no other
+# helper writes through the items pointer. So the value is immutable from
+# the program's point of view even though construction appends.
+.globl tuple_new  # export for generated code
+.type tuple_new, @function  # mark tuple_new as a function symbol
+tuple_new:  # entry: make new owned empty tuple (capacity 8)
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # set up our stack frame
+    push rbx  # save rbx, will hold the new tuple
+    push r12  # save r12, will hold the item buffer
+    push r13  # save r13, callee-saved register
+    push r14  # save r14, callee-saved register
+    push r15  # save r15, callee-saved register
+    mov rax, [rip + free_list_head]  # rax holds recycled header if free list nonempty
+    test rax, rax  # check if we got a recycled header
+    jz tuplenew_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx holds next free header, link lives in len slot
+    mov [rip + free_list_head], rcx  # pop used header off the free list
+    mov rbx, rax  # rbx holds recycled tuple header
+    jmp tuplenew_buf  # skip bump path, now make the buffer
+tuplenew_bump:  # no recycled header, allocate a new 40-byte header
+    mov rdi, 40  # rdi holds 40 bytes for header: refcnt type len cap items
+    call alloc_raw  # rax holds fresh raw memory for header
+    mov rbx, rax  # rbx holds new tuple header
+tuplenew_buf:  # now allocate the 8-slot item buffer
+    mov rdi, 64  # rdi holds 64 bytes for 8 item slots
+    call alloc_raw  # rax holds fresh buffer for item pointers
+    mov r12, rax  # r12 holds new item buffer
+    mov qword ptr [rbx], 1  # refcnt is 1, caller owns the new tuple
+    lea rcx, [rip + type_tuple]  # rcx holds address of tuple type marker
+    mov [rbx + 8], rcx  # store type pointer at offset 8
+    mov qword ptr [rbx + 16], 0  # len is 0, tuple starts empty
+    mov qword ptr [rbx + 24], 8  # cap is 8 slots
+    mov [rbx + 32], r12  # items pointer holds new buffer address
+    mov rax, rbx  # rax holds return value, new owned tuple
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return with new owned tuple in rax
+
+.globl tuple_append  # export for generated code
+.type tuple_append, @function  # mark tuple_append as a function symbol
+tuple_append:  # entry: rdi holds borrowed tuple, rsi holds borrowed item
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # set up our stack frame
+    push rbx  # save rbx, will hold the tuple
+    push r12  # save r12, will hold the item
+    push r13  # save r13, will hold len
+    push r14  # save r14, will hold cap
+    push r15  # save r15, will hold newcap while growing
+    mov rbx, rdi  # rbx holds borrowed tuple
+    mov r12, rsi  # r12 holds borrowed item, tuple will incref it
+    lea rcx, [rip + type_tuple]  # rcx holds address of tuple type marker
+    mov rax, [rbx + 8]  # rax holds type pointer of first arg
+    cmp rax, rcx  # compare object type against tuple type
+    jne abort_type  # abort TypeError if first arg is not a tuple
+    mov r13, [rbx + 16]  # r13 holds len from header offset 16
+    mov r14, [rbx + 24]  # r14 holds cap from header offset 24
+    cmp r13, r14  # compare len against cap for room
+    jl tuple_append_store  # len below cap means room, skip the grow path
+    cld  # clear direction flag so the copy moves forward
+    mov r15, r14  # r15 holds old cap for doubling
+    shl r15, 1  # r15 holds newcap, old cap times 2
+    mov [rbx + 24], r15  # publish new cap into header
+    mov rdi, r15  # rdi holds newcap for byte-size math
+    shl rdi, 3  # rdi holds newcap times 8 bytes needed
+    call alloc_raw  # rax holds fresh bigger buffer
+    mov r10, rax  # r10 holds new buffer
+    mov r11, [rbx + 32]  # r11 holds old buffer pointer
+    mov rsi, r11  # rsi holds copy source, the old buffer
+    mov rdi, r10  # rdi holds copy destination, the new buffer
+    mov rcx, r13  # rcx holds len pointers to copy
+    rep movsq  # copy len slots from old buffer to new buffer
+    mov [rbx + 32], r10  # publish new buffer, old buffer leaks by design
+tuple_append_store:  # buffer has room, store the new item
+    mov rax, [rbx + 32]  # rax holds current items buffer pointer
+    mov [rax + r13*8], r12  # items[len] holds new item pointer
+    mov rdi, r12  # rdi holds new item for ownership
+    call aython_incref  # incref item, tuple now owns one reference
+    inc qword ptr [rbx + 16]  # len grows by one
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return, no value, tuple keeps owned item
+
 # ---- dict helpers: new, hash, lookup, insert ---------------------------------
 # A dict is a 48-byte header (refcnt/type/len/cap/indices/entries) plus
 # two exact-size buffers. `entries` is a dense array in INSERTION order
@@ -2038,6 +2506,9 @@ obj_hash:  # rdi = borrowed hashable -> rax = u64 hash (aborts TypeError)
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare tag against str
     je obj_hash_str  # strings hash by FNV-1a over their bytes
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    je obj_hash_tuple  # tuples hash by combining element hashes
     jmp abort_type  # lists and dicts are unhashable, like CPython
 obj_hash_int:  # int payload is already a good hash
     mov rax, [rdi + 16]  # rax = boxed value at offset 16
@@ -2066,6 +2537,47 @@ obj_hash_str_loop:  # one xor-multiply per byte
 obj_hash_str_done:  # rax = FNV-1a of the bytes
     pop r12  # restore callee-saved r12
     pop rbx  # restore callee-saved rbx
+    ret  # return hash in rax
+
+obj_hash_tuple:  # rdi = borrowed tuple -> rax = u64 hash (aborts TypeError)
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # scratch: [rsp] = running hash (keeps 16-byte alignment)
+    mov rbx, rdi  # rbx keeps borrowed tuple (survives the recursion below)
+    mov r12, [rbx + 16]  # r12 keeps element count
+    mov r13, [rbx + 32]  # r13 keeps item buffer base
+    xor r14d, r14d  # r14d zeroes element index i
+    movabs rax, 0xcbf29ce484222325  # FNV offset basis, like strings
+    xor rax, r12  # fold the element count in first (empty tuples differ)
+    mov rcx, 0x100000001b3  # FNV prime for 64-bit (wraps mod 2^64, by design)
+    imul rax, rcx  # multiply by the prime
+    mov [rsp], rax  # running hash starts from basis ^ count
+    jmp obj_hash_tuple_test  # enter the element loop
+obj_hash_tuple_loop:  # one FNV combine per element hash
+    mov rdi, [r13 + r14*8]  # rdi = borrowed element i
+    call obj_hash  # rax = element hash (aborts TypeError when unhashable)
+    mov rcx, [rsp]  # rcx = running hash
+    xor rcx, rax  # fold the element hash into the low bits
+    mov rax, 0x100000001b3  # FNV prime for 64-bit (wraps mod 2^64, by design)
+    imul rcx, rax  # multiply by the prime
+    mov [rsp], rcx  # running hash updated
+    inc r14  # advance to the next element
+obj_hash_tuple_test:  # loop while i < count
+    cmp r14, r12  # compare index against count
+    jl obj_hash_tuple_loop  # hash the next element
+    mov rax, [rsp]  # rax = combined hash
+    add rsp, 8  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
     ret  # return hash in rax
 
 dict_lookup:  # rdi = borrowed dict, rsi = u64 hash, rdx = borrowed key
@@ -2301,8 +2813,10 @@ range_new_box:  # rax = header; len in r15, stop parked, start/step in objs
 
 # ---- obj_getitem / obj_setitem: type-dispatched element access --------------
 # The compiler calls these for every `a[i]` and `a[i] = v`, whatever `a`
-# is. Lists bounds-check, dicts hash and look up, strings slice one char;
-# anything else aborts TypeError, like CPython.
+# is. Lists and tuples bounds-check, dicts hash and look up, strings
+# slice one char; anything else aborts TypeError, like CPython. Stores
+# into strings, tuples, and ranges abort TypeError (immutable, like
+# CPython).
 obj_getitem:  # rdi = borrowed container, rsi = borrowed index/key
     push rbp  # save caller frame pointer
     mov rbp, rsp  # start our stack frame anchor
@@ -2317,6 +2831,9 @@ obj_getitem:  # rdi = borrowed container, rsi = borrowed index/key
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
     je obj_getitem_list  # lists index with bounds checks
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    je obj_getitem_list  # tuples share the 40-byte layout and bounds rule
     lea rcx, [rip + type_dict]  # dict tag?
     cmp rax, rcx  # compare tag against dict
     je obj_getitem_dict  # dicts hash and look up
@@ -2380,6 +2897,45 @@ obj_getitem_ret:  # rax = owned element either way
 .globl obj_getitem
 .type obj_getitem, @function
 
+# ---- unpack_getitem: positional element access for unpacking ------------------
+# Like obj_getitem, except dicts yield their keys by position (insertion
+# order) instead of looking the index up as a key. Unpacking ``a, b = d``
+# binds dict keys in CPython too (iteration yields keys), so both the
+# assignment and the for-target unpack paths call this instead of
+# obj_getitem. Anything else dispatches exactly like obj_getitem.
+.globl unpack_getitem  # export for generated unpacking code
+.type unpack_getitem, @function  # mark symbol as a function
+unpack_getitem:  # rdi = borrowed container, rsi = borrowed int index
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed container
+    mov r12, rsi  # r12 keeps borrowed index object
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    lea rcx, [rip + type_dict]  # dict tag?
+    cmp rax, rcx  # compare tag against dict
+    je unpack_getitem_dict  # dicts yield keys by position when unpacked
+    mov rdi, rbx  # arg1 = container (helper borrows it)
+    mov rsi, r12  # arg2 = index (helper borrows it)
+    call obj_getitem  # rax = owned element (lists/tuples/strs/ranges)
+    jmp unpack_getitem_ret  # element owned, join the exit
+unpack_getitem_dict:  # dict path: positional key access
+    mov rdi, rbx  # arg1 = dict (helper borrows it)
+    mov rsi, r12  # arg2 = index (helper borrows it)
+    call dict_key_at  # rax = owned key at position i
+unpack_getitem_ret:  # rax = owned element either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned element in rax
+
 obj_setitem:  # rdi = container, rsi = index/key, rdx = value (all borrowed)
     push rbp  # save caller frame pointer
     mov rbp, rsp  # start our stack frame anchor
@@ -2398,6 +2954,9 @@ obj_setitem:  # rdi = container, rsi = index/key, rdx = value (all borrowed)
     lea rcx, [rip + type_dict]  # dict tag?
     cmp rax, rcx  # compare tag against dict
     je obj_setitem_dict  # dicts replace or insert
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    je abort_type  # tuples are immutable (like CPython), abort TypeError
     jmp abort_type  # strings and ranges are immutable (like CPython); rest unsubscriptable
 obj_setitem_list:  # list path: incref-new before decref-old (self-assign safe)
     lea rcx, [rip + type_int]  # int tag
@@ -2876,6 +3435,157 @@ concat_ret:  # rax holds the new owned list either way
     pop rbp  # restore caller frame pointer
     ret  # return new owned list in rax
 
+# ---- tuple_repeat / tuple_concat (helpers for + and *) ----------------------
+# Tuple semantics match CPython: (1,2)*3 repeats, (1,)+(2,) concatenates.
+# tuple_repeat takes (tuple, count-object) in (rdi, rsi); the count must be
+# int-like and non-positive counts yield an empty tuple. tuple_concat
+# takes two borrowed tuples. Both return a new owned tuple. Buffers are
+# sized exactly (cap == len) and item buffers stay caller-managed: a
+# zero-size result delegates to tuple_new so the capacity-8 invariant
+# display code relies on always holds.
+tuple_repeat:  # rdi = borrowed tuple, rsi = borrowed count object
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed tuple
+    mov rax, [rbx + 8]  # rax loads tuple tag at offset 8
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # dispatch guaranteed a tuple, re-check defensively
+    jne abort_type  # anything else is a TypeError
+    mov rax, [rsi + 8]  # rax loads count tag at offset 8
+    lea rcx, [rip + type_int]  # int counts pass
+    cmp rax, rcx
+    je tuple_repeat_have  # plain int count, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx
+    jne abort_type  # (x,) * None is a TypeError in CPython too
+tuple_repeat_have:  # count object is int-like
+    mov r12, [rsi + 16]  # r12 holds raw count value
+    test r12, r12  # non-positive counts repeat to nothing
+    jle tuple_repeat_empty  # zero or negative: fresh empty tuple
+    mov rax, [rbx + 16]  # rax loads tuple length at offset 16
+    imul rax, r12  # total slots = len * count
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov r13, rax  # r13 holds total element count
+    test r13, r13  # empty source repeats to nothing
+    jz tuple_repeat_empty  # same clean empty tuple as above
+    mov rax, r13  # rax holds total for byte math
+    shl rax, 3  # bytes = total * 8 slots
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh item buffer (or aborts MemoryError)
+    mov r12, rax  # r12 holds new buffer base (count no longer needed)
+    xor r14d, r14d  # r14d zeroes copy index c
+    mov r15, [rbx + 32]  # r15 holds source item buffer (stable across calls)
+tuple_repeat_copy:  # one owned incref per destination slot
+    cmp r14, r13  # check copy index against total
+    jae tuple_repeat_fill  # every slot written, build the header
+    mov rax, r14  # rax holds flat copy index
+    xor edx, edx  # clear high half for divide
+    mov rcx, [rbx + 16]  # rcx reloads source length each pass
+    div rcx  # rdx = copy index mod length (source position)
+    mov rax, [r15 + rdx*8]  # rax loads source element pointer
+    mov [r12 + r14*8], rax  # store element into destination slot
+    mov rdi, rax  # arg = element (helper borrows it)
+    call aython_incref  # new tuple owns one reference per slot
+    inc r14  # advance copy index
+    jmp tuple_repeat_copy  # copy next slot
+tuple_repeat_fill:  # buffer complete: wrap it in a header
+    mov rdi, 40  # arg = tuple header bytes
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov qword ptr [rax], 1  # refcnt = 1: caller owns the new tuple
+    lea rcx, [rip + type_tuple]  # tuple tag
+    mov [rax + 8], rcx  # store type pointer at offset 8
+    mov [rax + 16], r13  # len = total repeated elements
+    mov [rax + 24], r13  # cap = total as well (exact; display appends never run here)
+    mov [rax + 32], r12  # items = new buffer
+    jmp tuple_repeat_ret  # header in rax, skip the empty path
+tuple_repeat_empty:  # zero/negative count or empty source: canonical empty tuple
+    lea rdi, [rip + empty_tuple]  # arg = shared empty tuple singleton
+    call aython_incref  # own a shared ref (no-op inside, kept for uniformity)
+tuple_repeat_ret:  # rax holds the new owned tuple either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned tuple in rax
+
+tuple_concat:  # rdi/rsi = borrowed left/right tuples, returns new owned tuple
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed left tuple
+    mov r12, rsi  # r12 keeps borrowed right tuple
+    mov rax, [rbx + 8]  # rax loads left tag at offset 8
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # dispatch guaranteed tuples, re-check defensively
+    jne abort_type  # anything else is a TypeError
+    mov rax, [r12 + 8]  # rax loads right tag at offset 8
+    cmp rax, rcx  # compare right tag against tuple
+    jne abort_type  # anything else is a TypeError
+    mov r13, [rbx + 16]  # r13 holds left length
+    add r13, [r12 + 16]  # r13 holds total length
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    test r13, r13  # empty + empty needs no buffer math
+    jz tuple_concat_empty  # canonical empty tuple keeps display safe
+    mov rax, r13  # rax holds total for byte math
+    shl rax, 3  # bytes = total * 8 slots
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh item buffer (or aborts MemoryError)
+    mov r14, rax  # r14 holds new buffer base
+    mov rsi, [rbx + 32]  # rsi = left items source
+    mov rdi, r14  # rdi = new buffer destination
+    mov rax, [rbx + 16]  # rax = left length
+    mov rcx, rax  # rcx = word count for the copy
+    cld  # copy moves forward
+    rep movsq  # copy left run into the new buffer
+    mov rsi, [r12 + 32]  # rsi = right items source
+    lea rdi, [r14 + rax*8]  # rdi = destination after the left run
+    mov rax, [r12 + 16]  # rax = right length
+    mov rcx, rax  # rcx = word count for the copy
+    rep movsq  # copy right run after the left one
+    mov r15, r14  # r15 holds buffer base for the incref pass
+    xor r14d, r14d  # r14d zeroes slot index
+tuple_concat_own:  # one owned incref per copied slot
+    cmp r14, r13  # check slot index against total
+    jae tuple_concat_fill  # every slot owned, build the header
+    mov rdi, [r15 + r14*8]  # rdi loads copied element pointer
+    call aython_incref  # new tuple owns one reference per slot
+    inc r14  # advance slot index
+    jmp tuple_concat_own  # own the next slot
+tuple_concat_fill:  # buffer complete: wrap it in a header
+    mov rdi, 40  # arg = tuple header bytes
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov qword ptr [rax], 1  # refcnt = 1: caller owns the new tuple
+    lea rcx, [rip + type_tuple]  # tuple tag
+    mov [rax + 8], rcx  # store type pointer at offset 8
+    mov [rax + 16], r13  # len = total elements
+    mov [rax + 24], r13  # cap = total as well (exact)
+    mov [rax + 32], r15  # items = new buffer
+    jmp tuple_concat_ret  # header in rax, skip the empty path
+tuple_concat_empty:  # both tuples empty: canonical empty tuple
+    lea rdi, [rip + empty_tuple]  # arg = shared empty tuple singleton
+    call aython_incref  # own a shared ref (no-op inside, kept for uniformity)
+tuple_concat_ret:  # rax holds the new owned tuple either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned tuple in rax
+
 # ---- list_substr: a[lo:hi] with CPython clamping ---------------------------------
 # Inputs: rdi = borrowed list, rsi = lo obj, rdx = hi obj (all borrowed).
 # Negative bounds shift by the length and everything clamps into
@@ -2992,11 +3702,117 @@ list_substr_ret:  # rax holds the new owned list either way
     pop rbp  # restore caller frame pointer
     ret  # return new owned list in rax
 
+# ---- tuple_substr: t[lo:hi] with CPython clamping -------------------------------
+# Same clamped slicing as lists, but the result is a tuple (like CPython:
+# slicing a tuple yields a tuple). Inputs: rdi = borrowed tuple,
+# rsi = lo obj, rdx = hi obj (all borrowed).
+tuple_substr:  # rdi = tuple, rsi = lo, rdx = hi (all borrowed) -> new owned tuple
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed tuple
+    mov r14, rsi  # r14 keeps borrowed lo object
+    mov r15, rdx  # r15 keeps borrowed hi object
+    mov rax, [rbx + 8]  # rax = tuple tag check at offset 8
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    jne abort_type  # dispatch guarantees tuple, re-check defensively
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    cmp rax, rcx  # compare hi tag against int (rcx still holds int tag)
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+    mov r12, [r14 + 16]  # r12 = raw lo value
+    mov r13, [r15 + 16]  # r13 = raw hi value
+    mov rax, [rbx + 16]  # rax = tuple length for clamping
+    test r12, r12  # negative lo counts from the end, like CPython
+    jns tuple_substr_lo_ok  # non-negative lo needs no shift
+    add r12, rax  # lo += len
+tuple_substr_lo_ok:  # r12 = shifted lo, possibly still negative
+    test r13, r13  # negative hi counts from the end, like CPython
+    jns tuple_substr_hi_ok  # non-negative hi needs no shift
+    add r13, rax  # hi += len
+tuple_substr_hi_ok:  # r12/r13 shifted, now clamp both into [0, len]
+    test r12, r12  # lo below zero?
+    jns tuple_substr_lo_clamped  # non-negative lo is already in range
+    xor r12d, r12d  # lo clamps to 0
+tuple_substr_lo_clamped:  # lo in [0, ...], now cap it at len
+    cmp r12, rax  # compare lo against length
+    cmova r12, rax  # lo above len clamps to len
+    test r13, r13  # hi below zero?
+    jns tuple_substr_hi_clamped  # non-negative hi is already in range
+    xor r13d, r13d  # hi clamps to 0
+tuple_substr_hi_clamped:  # hi in [0, ...], now cap it at len
+    cmp r13, rax  # compare hi against length
+    cmova r13, rax  # hi above len clamps to len
+    cmp r12, r13  # empty when lo >= hi, like CPython
+    jae tuple_substr_empty  # inverted or empty range gives ()
+    mov r14, r13  # r14 = hi bound for the byte math below
+    sub r14, r12  # r14 = out element count (hi - lo)
+    mov rax, r14  # rax = out count for byte math
+    shl rax, 3  # rax = out bytes (count * 8)
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov r15, rax  # r15 keeps new item buffer
+    mov rax, [rbx + 32]  # rax = source items pointer
+    lea rsi, [rax + r12*8]  # rsi = copy source at items[lo]
+    mov rdi, r15  # rdi = new buffer destination
+    mov rcx, r14  # rcx = element count to copy
+    cld  # copy moves forward
+    rep movsq  # copy the clamped range into the new buffer
+    xor r12d, r12d  # r12d zeroes slot index for the incref pass
+tuple_substr_own:  # one owned incref per copied slot
+    cmp r12, r14  # compare index against out count
+    jae tuple_substr_fill  # every slot owned, wrap it in a header
+    mov rdi, [r15 + r12*8]  # rdi loads copied element pointer
+    call aython_incref  # new tuple owns one reference per slot
+    inc r12  # advance slot index
+    jmp tuple_substr_own  # own the next slot
+tuple_substr_fill:  # buffer complete: wrap it in a header
+    mov rax, [rip + free_list_head]  # rax = recycled 40-byte header, if any
+    test rax, rax  # check whether the free list has one
+    jz tuple_substr_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx = next free header, link lives in len slot
+    mov [rip + free_list_head], rcx  # pop used header off the free list
+    mov rbx, rax  # rbx keeps recycled header (tuple no longer needed below)
+    jmp tuple_substr_box  # skip bump path, fill the recycled header
+tuple_substr_bump:  # no recycled header, allocate a fresh 40-byte header
+    mov rdi, 40  # arg = header bytes
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov rbx, rax  # rbx keeps new header
+tuple_substr_box:  # fill reused or fresh header around the buffer
+    mov qword ptr [rbx], 1  # refcnt = 1: caller owns the new tuple
+    lea rcx, [rip + type_tuple]  # tuple tag
+    mov [rbx + 8], rcx  # store type pointer at offset 8
+    mov [rbx + 16], r14  # store out length at offset 16
+    mov [rbx + 24], r14  # cap = out count as well (exact)
+    mov [rbx + 32], r15  # store items pointer at offset 32
+    mov rax, rbx  # rax = new owned sliced tuple
+    jmp tuple_substr_ret  # header in rax, skip the empty path
+tuple_substr_empty:  # empty or inverted range: canonical empty tuple
+    lea rdi, [rip + empty_tuple]  # arg = shared empty tuple singleton
+    call aython_incref  # own a shared ref (no-op inside, kept for uniformity)
+tuple_substr_ret:  # rax holds the new owned tuple either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned tuple in rax
+
 # ---- obj_slice: type-dispatched a[lo:hi] -----------------------------------------
 # Inputs: rdi = container, rsi = lo obj, rdx = hi obj (all borrowed).
-# Lists slice elementwise and strings bytewise, both with CPython
-# clamping; anything else aborts TypeError (dicts cannot slice, like
-# CPython where a slice is unhashable).
+# Lists slice elementwise, tuples elementwise into a fresh tuple, and
+# strings bytewise, all with CPython clamping; anything else aborts
+# TypeError (dicts cannot slice, like CPython where a slice is unhashable).
 obj_slice:  # rdi = container, rsi = lo, rdx = hi (all borrowed) -> new owned
     push rbp  # save caller frame pointer
     mov rbp, rsp  # start our stack frame anchor
@@ -3012,6 +3828,9 @@ obj_slice:  # rdi = container, rsi = lo, rdx = hi (all borrowed) -> new owned
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
     je obj_slice_list  # lists slice elementwise
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare tag against tuple
+    je obj_slice_tuple  # tuples slice elementwise into a fresh tuple
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare tag against str
     je obj_slice_str  # strings slice bytewise
@@ -3027,6 +3846,12 @@ obj_slice_list:  # list path: bounds-checked slice into a fresh list
     mov rsi, r12  # arg2 = borrowed lo
     mov rdx, r13  # arg3 = borrowed hi
     call list_substr  # rax = new owned sliced list
+    jmp obj_slice_ret  # slice complete, join the exit
+obj_slice_tuple:  # tuple path: bounds-checked slice into a fresh tuple
+    mov rdi, rbx  # arg1 = borrowed tuple
+    mov rsi, r12  # arg2 = borrowed lo
+    mov rdx, r13  # arg3 = borrowed hi
+    call tuple_substr  # rax = new owned sliced tuple
     jmp obj_slice_ret  # slice complete, join the exit
 obj_slice_str:  # str path: bounds-checked slice into a fresh str
     mov rdi, rbx  # arg1 = borrowed str
@@ -3283,6 +4108,244 @@ list_step_ret:  # rax holds the new owned list either way
     pop rbx  # restore rbx
     pop rbp  # restore caller frame pointer
     ret  # return new owned list in rax
+
+# ---- tuple_slice_step: t[lo:hi:step] with CPython stride semantics ----------------
+# Inputs: rdi = borrowed tuple, rsi = lo or None, rdx = hi or None,
+# rcx = borrowed step int (all borrowed). Returns new owned tuple.
+# Tuples share the 40-byte list layout (len +16, items +32), so the
+# bound math and the fill loop match list_slice_step exactly; only the
+# header is boxed type_tuple (cap = length, exact: display appends
+# never run on a slice) and the empty case returns the empty_tuple
+# singleton instead of a fresh list.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl tuple_slice_step  # export for generated code and obj_slice_step
+.type tuple_slice_step, @function  # mark symbol as a function
+tuple_slice_step:  # rdi = tuple, rsi = lo/None, rdx = hi/None, rcx = step
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed tuple
+    mov r14, rsi  # r14 keeps borrowed lo (or None)
+    mov r15, rdx  # r15 keeps borrowed hi (or None)
+    mov r12, rcx  # r12 keeps borrowed step object
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against tuple
+    jne abort_type  # dispatch guarantees tuple, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = step tag at offset 8
+    cmp rax, rcx  # compare step tag against int
+    je tup_step_have  # plain int step, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare step tag against bool
+    jne abort_type  # non-int steps are a TypeError, like CPython
+tup_step_have:  # step is int-like
+    mov r12, [r12 + 16]  # r12 = raw step value
+    test r12, r12  # step 0 has no meaning, in CPython or here
+    jz abort_value  # slice step 0 is a ValueError
+    mov r13, [rbx + 16]  # r13 = tuple length for clamping
+    cmp r12, 0  # which way does this slice run?
+    jg tup_step_pos  # positive stride: defaults 0/len
+    jmp tup_step_neg  # negative stride: defaults len-1/-1
+tup_step_pos:  # step > 0: clamp both bounds into [0, len]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je tup_step_pos_lo_def  # None means 0 for a positive stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je tup_step_pos_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+tup_step_pos_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns tup_step_pos_lo_nn  # non-negative needs no shift
+    add r14, r13  # lo += len
+    jns tup_step_pos_lo_done  # shifted into range, keep it
+    xor r14d, r14d  # still negative clamps to 0
+    jmp tup_step_pos_lo_done  # done with lo
+tup_step_pos_lo_nn:  # lo >= 0, cap it at len
+    cmp r14, r13  # compare lo against length
+    cmova r14, r13  # lo above len clamps to len
+    jmp tup_step_pos_lo_done  # done with lo
+tup_step_pos_lo_def:  # omitted lo with positive stride
+    xor r14d, r14d  # start at 0
+tup_step_pos_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je tup_step_pos_hi_def  # None means len for a positive stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je tup_step_pos_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+tup_step_pos_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns tup_step_pos_hi_nn  # non-negative needs no shift
+    add r15, r13  # hi += len
+    jns tup_step_pos_hi_done  # shifted into range, keep it
+    xor r15d, r15d  # still negative clamps to 0
+    jmp tup_step_pos_hi_done  # done with hi
+tup_step_pos_hi_nn:  # hi >= 0, cap it at len
+    cmp r15, r13  # compare hi against length
+    cmova r15, r13  # hi above len clamps to len
+    jmp tup_step_pos_hi_done  # done with hi
+tup_step_pos_hi_def:  # omitted hi with positive stride
+    mov r15, r13  # stop at len
+tup_step_pos_hi_done:  # r14 = start, r15 = stop, r12 = step > 0
+    mov rax, r15  # rax = stop for the length math
+    sub rax, r14  # rax = span = stop - start (may be <= 0)
+    jle tup_step_empty  # empty when start >= stop, like CPython
+    dec rax  # rax = span - 1 (span >= 1, no underflow)
+    xor edx, edx  # clear high half for unsigned divide
+    div r12  # rax = (span - 1) / step (step > 0, exact)
+    inc rax  # rax = out length = (span - 1) // step + 1
+    mov r13, rax  # r13 = out length (len no longer needed below)
+    jmp tup_step_alloc  # allocate and fill
+tup_step_neg:  # step < 0: clamp both bounds into [-1, len-1]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je tup_step_neg_lo_def  # None means len-1 for a negative stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je tup_step_neg_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+tup_step_neg_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns tup_step_neg_lo_nn  # non-negative: cap at len-1
+    add r14, r13  # lo += len
+    jns tup_step_neg_lo_done  # shifted into range, keep it
+    mov r14, -1  # still negative clamps to -1 (before the start)
+    jmp tup_step_neg_lo_done  # done with lo
+tup_step_neg_lo_nn:  # lo >= 0, cap it at len-1
+    cmp r14, r13  # compare lo against length
+    jl tup_step_neg_lo_done  # lo < len, keep it
+    mov r14, r13  # lo >= len clamps to len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+    jmp tup_step_neg_lo_done  # done with lo
+tup_step_neg_lo_def:  # omitted lo with negative stride
+    mov r14, r13  # start at len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+tup_step_neg_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je tup_step_neg_hi_def  # None means -1 for a negative stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je tup_step_neg_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+tup_step_neg_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns tup_step_neg_hi_nn  # non-negative: cap at len-1
+    add r15, r13  # hi += len
+    jns tup_step_neg_hi_done  # shifted into range, keep it
+    mov r15, -1  # still negative clamps to -1
+    jmp tup_step_neg_hi_done  # done with hi
+tup_step_neg_hi_nn:  # hi >= 0, cap at len-1
+    cmp r15, r13  # compare hi against length
+    jl tup_step_neg_hi_done  # hi < len, keep it
+    mov r15, r13  # hi >= len clamps to len-1
+    dec r15  # (may be -1 when len is 0, which is correct)
+    jmp tup_step_neg_hi_done  # done with hi
+tup_step_neg_hi_def:  # omitted hi with negative stride
+    mov r15, -1  # stop before the start
+tup_step_neg_hi_done:  # r14 = start, r15 = stop, r12 = step < 0
+    mov rax, r14  # rax = start for the length math
+    sub rax, r15  # rax = span = start - stop (may be <= 0)
+    jle tup_step_empty  # empty when start <= stop, like CPython
+    movabs rcx, 0x8000000000000000  # INT64_MIN: -step would overflow
+    cmp r12, rcx  # is the stride the most negative int?
+    je tup_step_one  # huge stride visits one element when non-empty
+    mov rcx, rax  # rcx = span (> 0)
+    dec rcx  # rcx = span - 1 (span >= 1, no underflow)
+    mov rax, rcx  # rax = dividend = span - 1
+    mov r10, r12  # r10 = step for the stride below
+    neg r10  # r10 = -step (> 0, exact: MIN ruled out above)
+    xor edx, edx  # clear high half for unsigned divide
+    div r10  # rax = (span - 1) / -step (unsigned: always exact here)
+    inc rax  # rax = out length = (span - 1) // -step + 1
+    mov r13, rax  # r13 = out length (len no longer needed below)
+    jmp tup_step_alloc  # allocate and fill
+tup_step_one:  # stride INT64_MIN: one element when non-empty
+    mov r13, 1  # r13 = out length 1
+    jmp tup_step_alloc  # allocate and fill
+tup_step_empty:  # empty or inverted range: canonical empty tuple
+    lea rdi, [rip + empty_tuple]  # arg = shared empty tuple singleton
+    call aython_incref  # own a shared ref (no-op inside, kept for uniformity)
+    lea rax, [rip + empty_tuple]  # rax = owned empty tuple either way
+    jmp tup_step_ret  # header in rax, skip the fill path
+tup_step_alloc:  # r13 = out length (> 0), r14 = start, r12 = step
+    test r13, r13  # empty?
+    jz tup_step_empty  # zero length: canonical empty tuple
+    mov rax, r13  # rax = out count for byte math
+    shl rax, 3  # rax = out bytes (count * 8)
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh item buffer (or aborts MemoryError)
+    mov r15, rax  # r15 = dest cursor, starts at the base
+    sub rsp, 16  # scratch: [rsp] = base, [rsp+8] = out length (keeps 16-aligned)
+    mov [rsp], r15  # park base (cursor advances, base stays for the header)
+    mov [rsp + 8], r13  # park out length for the header below
+    jmp tup_step_test  # enter the fill loop
+tup_step_loop:  # one owned incref per destination slot
+    mov rax, [rbx + 32]  # rax reloads source items base (stable, kept simple)
+    mov rdi, [rax + r14*8]  # rdi = borrowed source element at cur
+    mov [r15], rdi  # dest slot = element pointer first
+    call aython_incref  # new tuple owns one reference per slot
+    add r15, 8  # advance dest cursor by one slot
+    add r14, r12  # cur += step (wraps fine: next cur stays in range or loop ends)
+    dec r13  # one fewer remaining
+tup_step_test:  # loop while remaining > 0
+    cmp r13, 0  # any slots left?
+    jg tup_step_loop  # fill the next slot
+    mov r15, [rsp]  # r15 = true base for the header below
+    mov r13, [rsp + 8]  # r13 = out length for the header below
+    add rsp, 16  # drop the scratch slots
+    mov rax, [rip + free_list_head]  # rax = recycled 40-byte header, if any
+    test rax, rax  # check whether the free list has one
+    jz tup_step_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx = next free header, link lives in len slot
+    mov [rip + free_list_head], rcx  # pop used header off the free list
+    mov rbx, rax  # rbx keeps recycled header (tuple no longer needed below)
+    jmp tup_step_box  # skip bump path, fill the recycled header
+tup_step_bump:  # no recycled header, allocate a fresh 40-byte header
+    mov rdi, 40  # arg = header bytes
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov rbx, rax  # rbx keeps new header
+tup_step_box:  # fill reused or fresh header around the buffer
+    mov qword ptr [rbx], 1  # refcnt = 1: caller owns the new tuple
+    lea rcx, [rip + type_tuple]  # tuple tag
+    mov [rbx + 8], rcx  # store type pointer at offset 8
+    mov [rbx + 16], r13  # store out length at offset 16
+    mov [rbx + 24], r13  # cap = out count as well (exact; display appends never run here)
+    mov [rbx + 32], r15  # store items pointer at offset 32
+    mov rax, rbx  # rax = new owned sliced tuple
+    jmp tup_step_ret  # header in rax, skip the empty path
+tup_step_ret:  # rax holds the new owned tuple either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned tuple in rax
 
 # ---- str_slice_step: s[lo:hi:step] with CPython stride semantics -------------------
 # Inputs: rdi = borrowed str, rsi = lo or None, rdx = hi or None,
@@ -3750,6 +4813,9 @@ obj_slice_step:  # rdi = container, rsi = lo/None, rdx = hi/None, rcx = step
     lea r10, [rip + type_range]  # range tag?
     cmp rax, r10  # compare tag against range
     je range_slice_step  # ranges compose strides into a new range
+    lea r10, [rip + type_tuple]  # tuple tag?
+    cmp rax, r10  # compare tag against tuple
+    je tuple_slice_step  # tuples slice elementwise into a fresh tuple
     lea r10, [rip + type_dict]  # dict tag?
     cmp rax, r10  # compare tag against dict
     je abort_key  # same KeyError rule as obj_slice: a slice key is never present
@@ -3908,6 +4974,9 @@ aython_print_obj:  # entry: rdi holds borrowed object pointer
     lea rcx, [rip + type_list]  # list type marker address
     cmp rax, rcx  # is it a list box
     je po_list  # jump to list path
+    lea rcx, [rip + type_tuple]  # tuple type marker address
+    cmp rax, rcx  # is it a tuple box
+    je po_tuple  # jump to tuple path
     lea rcx, [rip + type_str]  # str type marker address
     cmp rax, rcx  # is it a str box
     je po_str  # jump to str spelling path
@@ -4021,6 +5090,46 @@ po_end:  # list tail
     mov rdx, 1  # one byte
     call write_all  # write closing bracket
     dec qword ptr [rip + print_depth]  # count leaving one level
+    jmp po_ret  # skip the tuple path below
+po_tuple:  # tuple bracketing path: (a, b), (a,) for one, () for empty
+    mov rax, [rip + print_depth]  # load current nesting depth
+    cmp rax, 100  # compare against depth cap 100
+    jae abort_recursion  # abort instead of overflowing native stack
+    inc qword ptr [rip + print_depth]  # count entering one deeper level
+    mov r12, [rbx + 16]  # load ob_len tuple length
+    mov r13, [rbx + 32]  # load ob_items element pointer array
+    xor r14d, r14d  # index i starts at 0
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_oparen]  # point at open parenthesis
+    mov rdx, 1  # one byte
+    call write_all  # write opening parenthesis
+po_tuple_loop:  # loop over elements
+    cmp r14, r12  # check if index reached length
+    jae po_tuple_end  # done when all elements printed
+    test r14, r14  # check if first element
+    jz po_tuple_no_comma  # no separator before element 0
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space spelling
+    mov rdx, 2  # comma-space is 2 bytes
+    call write_all  # write separator
+po_tuple_no_comma:  # print one element in repr mode
+    mov rdi, [r13 + r14*8]  # load element pointer items[i]
+    call print_repr  # repr, not str: strings print quoted inside containers
+    inc r14  # advance to next index
+    jmp po_tuple_loop  # check next element
+po_tuple_end:  # tuple tail: one-element tuples need a trailing comma
+    cmp r12, 1  # exactly one element?
+    jne po_tuple_close  # zero or many need no extra comma
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space spelling
+    mov rdx, 1  # one byte: just the comma, like CPython's (x,)
+    call write_all  # write trailing comma
+po_tuple_close:  # closing parenthesis either way
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_cparen]  # point at close parenthesis
+    mov rdx, 1  # one byte
+    call write_all  # write closing parenthesis
+    dec qword ptr [rip + print_depth]  # count leaving one level
     jmp po_ret  # skip the range path below
 po_range:  # range display path: range(...) in constructor spelling
     mov rdi, rbx  # arg = borrowed range
@@ -4068,6 +5177,9 @@ print_repr:  # entry: rdi holds borrowed object pointer
     lea rcx, [rip + type_list]  # list type marker address
     cmp rax, rcx  # is it a list box
     je pr_list  # lists recurse in repr mode
+    lea rcx, [rip + type_tuple]  # tuple type marker address
+    cmp rax, rcx  # is it a tuple box
+    je pr_tuple  # tuples recurse in repr mode
     lea rcx, [rip + type_dict]  # dict type marker address
     cmp rax, rcx  # is it a dict box
     je pr_dict  # dicts recurse in repr mode
@@ -4132,6 +5244,46 @@ pr_list_end:  # list tail
     lea rsi, [rip + ch_cbrack]  # point at close bracket
     mov rdx, 1  # one byte
     call write_all  # write closing bracket
+    dec qword ptr [rip + print_depth]  # count leaving one level
+    jmp pr_ret  # skip tuple path below
+pr_tuple:  # tuple bracketing path, elements in repr mode
+    mov rax, [rip + print_depth]  # load current nesting depth
+    cmp rax, 100  # compare against depth cap 100
+    jae abort_recursion  # abort instead of overflowing native stack
+    inc qword ptr [rip + print_depth]  # count entering one deeper level
+    mov r12, [rbx + 16]  # load ob_len tuple length
+    mov r13, [rbx + 32]  # load ob_items element pointer array
+    xor r14d, r14d  # index i starts at 0
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_oparen]  # point at open parenthesis
+    mov rdx, 1  # one byte
+    call write_all  # write opening parenthesis
+pr_tuple_loop:  # loop over elements
+    cmp r14, r12  # check if index reached length
+    jae pr_tuple_end  # done when all elements printed
+    test r14, r14  # check if first element
+    jz pr_tuple_no_comma  # no separator before element 0
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space spelling
+    mov rdx, 2  # comma-space is 2 bytes
+    call write_all  # write separator
+pr_tuple_no_comma:  # print one element in repr mode
+    mov rdi, [r13 + r14*8]  # load element pointer items[i]
+    call print_repr  # recurse in repr mode (strings stay quoted)
+    inc r14  # advance to next index
+    jmp pr_tuple_loop  # check next element
+pr_tuple_end:  # tuple tail: one-element tuples need a trailing comma
+    cmp r12, 1  # exactly one element?
+    jne pr_tuple_close  # zero or many need no extra comma
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space spelling
+    mov rdx, 1  # one byte: just the comma, like CPython's (x,)
+    call write_all  # write trailing comma
+pr_tuple_close:  # closing parenthesis either way
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_cparen]  # point at close parenthesis
+    mov rdx, 1  # one byte
+    call write_all  # write closing parenthesis
     dec qword ptr [rip + print_depth]  # count leaving one level
     jmp pr_ret  # skip dict path below
 pr_dict:  # dict display path, keys and values in repr mode
