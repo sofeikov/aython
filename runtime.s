@@ -174,6 +174,8 @@ free_float_head:  # head of free 24-byte float objects (same size as ints, separ
     .skip 8  # reserve 8 bytes for float free list
 print_depth:  # nesting depth guard for printing
     .skip 8  # reserve 8 bytes for print depth
+eq_depth:  # nesting depth guard for equality (obj_eq, shared with in/subset paths)
+    .skip 8  # reserve 8 bytes for eq depth
 exc_depth:  # active try-handler count (0 means uncaught aborts exit)
     .skip 8  # reserve 8 bytes for handler depth
 exc_kind:  # kind id of the in-flight exception (1..10, see below)
@@ -2675,11 +2677,18 @@ str_compare_ret:  # rax holds -1, 0 or +1
 # present with an equal value.
 # Anything else is unequal. Each recursive call returns an owned bool
 # released immediately. All loop state lives in callee-saved registers
-# (rbx, r12-r15), which recursive calls preserve by contract.
+# (rbx, r12-r15), which recursive calls preserve by contract. Nesting
+# over 100 aborts RecursionError instead of overflowing the native stack
+# on mutually-nested cycles, mirroring the print depth cap; dict/set
+# lookups funnel through here, so `in` and subset paths share the guard.
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl obj_eq  # export equality helper
 .type obj_eq, @function  # mark symbol as a function
 obj_eq:  # entry: rdi/rsi hold borrowed left/right, returns owned bool
+    mov rax, [rip + eq_depth]  # load current equality nesting depth
+    cmp rax, 100  # compare against depth cap 100, same as print
+    jae abort_recursion  # abort instead of overflowing native stack
+    inc qword ptr [rip + eq_depth]  # count entering one deeper level
     push rbp  # save old frame pointer
     mov rbp, rsp  # set new frame pointer
     push rbx  # save callee-saved rbx
@@ -2945,6 +2954,7 @@ eq_false:  # operands are unequal
     lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
     call aython_incref  # take new owned ref to False
 eq_ret:  # rax holds owned immortal bool result
+    dec qword ptr [rip + eq_depth]  # count leaving one level
     pop r15  # restore callee-saved r15
     pop r14  # restore callee-saved r14
     pop r13  # restore callee-saved r13
