@@ -451,7 +451,7 @@ def _header_lines(sym: str) -> list[str]:
     Returns:
         Assembly lines up to and including the function label.
     """
-    caller = "the runtime's _start" if sym == "main_main" else "generated callers"
+    caller = "the runtime's main" if sym == "main_main" else "generated callers"
     return [
         f".globl {sym}  # {caller} link against this symbol",
         f".type {sym}, @function  # marks it as code (not data) for the linker",
@@ -504,7 +504,7 @@ def _epilogue_lines(frame: Frame) -> list[str]:
 
     Returns:
         Assembly lines releasing every slot, tearing down the frame,
-        and returning to the runtime ``_start`` caller.
+        and returning to the runtime ``main`` caller.
     """
     lines = ["# epilogue: release every local (no-op on singletons)"]
     for name in frame.var_index:
@@ -513,7 +513,7 @@ def _epilogue_lines(frame: Frame) -> list[str]:
     lines += [
         "mov rsp, rbp  # drop the whole frame in one step (temps die with it)",
         "pop rbp  # restore the caller's frame base",
-        "ret  # back to _start, which exits the process",
+        "ret  # back to main, which returns 0 to libc",
     ]
     return lines
 
@@ -2616,8 +2616,8 @@ def _emit_read_file(args: list[ast.expr], frame: Frame, depth: int) -> list[str]
 def _emit_argv_list(frame: Frame, depth: int) -> list[str]:
     """Emit ``argv()`` via the ``argv_list`` helper.
 
-    The helper reads the argc/argv ``_start`` stashed before aligning
-    the stack, so the call takes no arguments and needs no spill slots.
+    The helper reads the argc/argv ``main`` stashed on entry
+    from crt, so the call takes no arguments and needs no spill slots.
 
     Args:
         frame: Frame layout (unused: no operands to spill).
@@ -2629,7 +2629,7 @@ def _emit_argv_list(frame: Frame, depth: int) -> list[str]:
     _ = frame
     _ = depth
     return [
-        "# argv() call (no args: _start stashed argc/argv in globals)",
+        "# argv() call (no args: main stashed argc/argv in globals)",
         f"call {RUNTIME_ARGV_LIST}  # rax = new owned argv list, argv[0] first",
     ]
 

@@ -6,7 +6,7 @@ See [docs/core-design.md](docs/core-design.md) for what is being built and why. 
 
 ## Requirements
 
-- Linux on x86-64, `as` + `ld` (GNU binutils), `python3`, [uv](https://docs.astral.sh/uv/).
+- Linux on x86-64, `as` + `cc` (GNU binutils + a C compiler/linker), `python3`, [uv](https://docs.astral.sh/uv/).
 
 ## Setup
 
@@ -123,8 +123,8 @@ No first-class functions, no slice stores. Integers never exceed 64 bits. String
 ## Layout
 
 - `src/aython/` — frontend (`frontend.py`), codegen (`codegen.py`), judge (`judge.py`), CLI (`cli.py`).
-- `runtime.s` — the hand-written runtime: objects, refcounting, allocator, builtins, `_start`.
+- `runtime.s` — the hand-written runtime: objects, refcounting, allocator, builtins, `main` (libc-linked).
 - `tests/mvp/` — differential corpus with `# mvp:` expectations.
 - `docs/core-design.md` — the MVP design: contract, object layout, phases, exit criteria.
 - `docsite/` — the learning site (GitHub Pages): user pages plus an interactive assembly reader generated from these very sources. `uv run docsite build --out build/site`, preview with `uv run docsite serve`.
-- `parser/` — the self-hosted track, slice by slice: `dump.s` copies a file to stdout on raw syscalls. Plan in `docs/parser-design.md`.
+- `parser/` — the self-hosted track, slice by slice: `dump.s` copies a file to stdout through libc. Plan in `docs/parser-design.md`.

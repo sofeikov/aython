@@ -1,4 +1,4 @@
-# runtime.s — aython straight-line MVP runtime (x86-64 Linux, no libc).
+# runtime.s — aython MVP runtime (x86-64 Linux, libc-linked).
 #
 # What this file is: the kitchen the generated code cooks in. The host
 # frontend (src/aython/) emits a single `main_main` function that only
@@ -38,10 +38,16 @@
 # bytes, a multiple of 16, then scratch). `#` starts a comment. The
 # final .note.GNU-stack line marks the stack non-executable.
 #
-# Syscalls used (rax = number, rdi/rsi/rdx = args):
-#   write = 1  (rdi fd, rsi buf, rdx len)
-#   mmap  = 9  (rdi addr, rsi len, rdx prot, r10 flags, r8 fd, r9 off)
-#   exit  = 60 (rdi status)
+# Libc calls used (System V AMD64: args in rdi, rsi, rdx, rcx, r8, r9):
+#   write = fd bytes out (returns the count, -1 on error)
+#   mmap  = 64 MiB arena (4th arg in rcx, not r10; returns -1/MAP_FAILED)
+#   open/read/close = file input (return -1 on error; read returns 0 on EOF)
+#   _exit = terminate with a status, no flushing (we never buffer stdio,
+#           so _exit is observably identical to exit here and stays safe
+#           on paths that never ran crt init)
+# Linked with cc: crt provides _start and calls our main. The allocator,
+# object model, and abort spellings are unchanged — only the kernel
+# crossing goes through libc instead of raw syscall instructions.
 .intel_syntax noprefix  # use Intel syntax, no percent prefixes
 
 # ---------------------------------------------------------------- data
@@ -162,9 +168,9 @@ exc_stack_rsp:  # saved stack pointers, one per active try (max 64)
     .skip 512  # reserve 64 qwords for saved rsp values
 exc_stack_rip:  # handler addresses, one per active try (max 64)
     .skip 512  # reserve 64 qwords for handler rips
-saved_argc:  # process argc, stashed by _start before aligning rsp
+saved_argc:  # process argc, stashed by main on entry (crt passes it in rdi)
     .skip 8  # reserve 8 bytes for the saved argument count
-saved_argv:  # address of argv[0] on the kernel stack, stashed by _start
+saved_argv:  # address of argv[0], stashed by main on entry (crt passes it in rsi)
     .skip 8  # reserve 8 bytes for the saved argument vector
 file_chunk:  # 8 KiB read scratch reused by every file_read_all pass
     .skip 8192  # reserve 8192 bytes for the file read buffer
@@ -265,15 +271,15 @@ str_int64min:  # literal for most negative int64
 .globl abort_file
 .type abort_file, @function
 abort_msg:  # shared abort entry point
+    and rsp, -16  # noreturn: realign unconditionally (callers arrive
+                  # via mixed call/jmp chains, so entry alignment is unknown)
     mov rdx, rsi  # rdx gets message length from rsi
     mov rsi, rdi  # rsi gets message pointer from rdi
     mov rdi, 2  # rdi gets stderr fd 2
-    mov rax, 1  # rax gets write syscall number 1
-    syscall  # write message to stderr
-    mov rdi, 1  # rdi gets exit status 1
-    mov rax, 60  # rax gets exit syscall number 60
-    syscall  # exit process with status 1
-    ud2  # trap in case exit ever returns
+    call write  # write message to stderr via libc (errno ignored here)
+    mov edi, 1  # rdi gets exit status 1
+    call _exit  # terminate via libc, never returns
+    ud2  # trap in case _exit ever returns
 abort_type:  # entry for TypeError abort
     mov eax, 1  # kind 1 = TypeError (see exc kinds below)
     jmp exc_check  # unwind to a handler if any, else exit below
@@ -508,23 +514,24 @@ write_all:  # entry for looped write, fd buf len
     push r13  # save r13, holds remaining length
     push r14  # save r14, kept aligned
     push r15  # save r15, keeps stack multiple of 16
-    mov rbx, rdi  # rbx keeps fd across syscalls
+    sub rsp, 8  # align for the libc call below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps fd across the libc call (callee-saved)
     mov r12, rsi  # r12 keeps current buffer position
     mov r13, rdx  # r13 keeps bytes still to write
 write_all_loop:  # top of write retry loop
     test r13, r13  # check if bytes remain
     jz write_all_done  # exit loop when count is zero
-    mov rdi, rbx  # rdi gets fd for syscall
+    mov rdi, rbx  # rdi gets fd for the write call
     mov rsi, r12  # rsi gets current buffer address
     mov rdx, r13  # rdx gets remaining length
-    mov rax, 1  # rax gets write syscall number 1
-    syscall  # write bytes to file
+    call write  # write bytes to the file via libc
     cmp rax, 0  # check written count in rax
-    jle write_all_done  # stop on error or zero return
+    jle write_all_done  # stop on error (-1) or zero return
     add r12, rax  # advance buffer by bytes written
     sub r13, rax  # shrink remaining count
     jmp write_all_loop  # retry with leftover bytes
 write_all_done:  # loop exit, all or failed
+    add rsp, 8  # drop the alignment pad before restoring
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -7670,6 +7677,7 @@ file_read_all:  # entry: rdi holds borrowed path str
     push r13  # save r13, holds the byte count
     push r14  # save r14, holds the buffer capacity
     push r15  # save r15, holds the fresh byte count
+    sub rsp, 8  # align for the libc calls below (6 pushes leave rsp % 16 == 8)
     mov rax, [rdi + 8]  # rax holds path tag at offset 8
     lea rcx, [rip + type_str]  # rcx holds address of str type marker
     cmp rax, rcx  # compare path tag against str
@@ -7687,15 +7695,14 @@ file_read_all:  # entry: rdi holds borrowed path str
     cld  # copy moves forward
     rep movsb  # copy path bytes into the scratch
     mov rax, [r12 + 16]  # rax reloads path length (rep consumed rcx, not the slot)
-    mov byte ptr [r15 + rax], 0  # NUL-terminate for the open syscall
+    mov byte ptr [r15 + rax], 0  # NUL-terminate for the open call
     mov rdi, r15  # arg1 holds NUL-terminated path
     xor esi, esi  # O_RDONLY is 0: open read-only
     xor edx, edx  # mode unused without O_CREAT
-    mov eax, 2  # syscall 2 is open
-    syscall  # rax holds fd, or -errno on failure
-    cmp rax, -4095  # kernel errors live in -4095..-1, like the mmap check
-    jae abort_file  # every open failure folds to FileNotFoundError
-    mov rbx, rax  # rbx keeps the fd (syscalls clobber only rcx/r11)
+    call open  # rax holds fd, or -1 on failure (libc sets errno)
+    cmp rax, -1  # libc errors return exactly -1, unlike raw -errno
+    je abort_file  # every open failure folds to FileNotFoundError
+    mov rbx, rax  # rbx keeps the fd (libc clobbers only caller-saved regs)
     mov rdi, 8192  # arg holds initial 8 KiB capacity
     call alloc_raw  # rax holds fresh data buffer (or aborts MemoryError)
     mov r12, rax  # r12 keeps the data buffer
@@ -7705,10 +7712,9 @@ file_read_loop:  # read one chunk, append it, repeat to EOF
     mov rdi, rbx  # fd to read from
     lea rsi, [rip + file_chunk]  # destination scratch in .bss
     mov edx, 8192  # read up to one chunk per pass
-    xor eax, eax  # syscall 0 is read
-    syscall  # rax holds byte count, 0 means EOF, -errno on failure
-    cmp rax, -4095  # kernel error?
-    jae abort_runtime  # a read failure is a RuntimeError (no OSError kind)
+    call read  # rax holds byte count, 0 means EOF, -1 on failure
+    cmp rax, -1  # libc read errors return exactly -1
+    je abort_runtime  # a read failure is a RuntimeError (no OSError kind)
     test rax, rax  # check for EOF
     jz file_read_done  # zero bytes: close and wrap what landed
     mov rcx, r14  # rcx holds capacity for the room check
@@ -7744,8 +7750,7 @@ file_have_room:  # rax holds fresh bytes sitting in file_chunk
     jmp file_read_loop  # chunk stored: read the next one
 file_read_done:  # EOF reached with no errors
     mov rdi, rbx  # fd to close (a handler below would leak it, like other throw-path state)
-    mov eax, 3  # syscall 3 is close
-    syscall  # errors ignored: the bytes already landed
+    call close  # errors ignored: the bytes already landed
     xor ecx, ecx  # rcx zeroes the scan index
 file_ascii_loop:  # every kept byte must read as ASCII, like str literals
     cmp rcx, r13  # compare index against count
@@ -7759,6 +7764,7 @@ file_ascii_ok:  # buffer holds count ASCII bytes
     mov rdi, r12  # arg1 holds filled buffer (adopted below)
     mov rsi, r13  # arg2 holds byte count
     call str_from_buf  # rax holds new owned str wrapping the buffer
+    add rsp, 8  # drop the alignment pad before restoring
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -7769,9 +7775,9 @@ file_ascii_ok:  # buffer holds count ASCII bytes
 
 # ---- argv_list -------------------------------------------------------------
 # Output: rax = new owned list of strs, one per process argument, argv[0]
-# first (the program name, like CPython's sys.argv). _start stashes the
-# kernel's argc/argv into saved_argc/saved_argv before aligning the stack,
-# because the call frame below would otherwise lose them. Non-ASCII bytes
+# first (the program name, like CPython's sys.argv). main stashes crt's
+# argc/argv into saved_argc/saved_argv on entry, because the call frame
+# below would otherwise lose them. Non-ASCII bytes
 # abort ValueError, like read_file: all strs are ASCII.
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl argv_list  # export argv reader for generated code
@@ -7786,8 +7792,8 @@ argv_list:  # entry: no arguments, returns new owned list
     push r15  # save r15, holds the fresh str
     call list_new  # rax holds fresh owned empty list
     mov rbx, rax  # rbx keeps the list for the whole walk
-    mov r12, [rip + saved_argc]  # r12 holds argc stashed by _start
-    mov r13, [rip + saved_argv]  # r13 holds argv base stashed by _start
+    mov r12, [rip + saved_argc]  # r12 holds argc stashed by main
+    mov r13, [rip + saved_argv]  # r13 holds argv base stashed by main
     xor r14d, r14d  # r14 zeroes the argument index
 argv_loop:  # wrap argv[i] and append it, until i reaches argc
     cmp r14, r12  # compare index against argc
@@ -7851,9 +7857,8 @@ aython_exit:  # entry: rdi holds borrowed status object
 aython_exit_have:  # status is int-like
     mov rdi, [rdi + 16]  # rdi holds raw status value
     and rdi, 255  # fold to the low byte, like wait status
-    mov eax, 60  # syscall 60 is exit
-    syscall  # leave, kernel never returns
-    ud2  # trap if exit ever returns
+    call _exit  # leave via libc, never returns (no flush needed: stdio unused)
+    ud2  # trap if _exit ever returns
 # ---- Goal 3: everyday builtins + value-to-str ------------------------------------
 # New helpers borrow their inputs and return new owned references, like the
 # rest of the runtime. Iteration uses the generic protocol the for-loop
@@ -8536,40 +8541,46 @@ reversed_test:  # loop while cursor >= 0
     pop rbp  # restore caller frame pointer
     ret  # return new owned reversed list in rax
 
-# ---- _start -------------------------------------------------------------------------------
-# Kernel entry: mmap the 64 MiB arena, stash the kernel's argc/argv for
-# argv_list, call the generated main_main, then exit(0). main_main takes no
-# arguments and returns nothing; generated code reads argv through the
-# stashed globals instead of an argument.
+# ---- entry: arena_init + main ---------------------------------------------------------------
+# crt calls main(argc, argv); both it and the leak probe's custom entry
+# share arena_init, which stashes the args and mmaps the 64 MiB arena.
+# main then calls the generated main_main and returns 0 to libc.
+# main_main takes no arguments and returns nothing; generated code reads
+# argv through the stashed globals instead of an argument.
 .p2align 4  # align entry code
-.globl _start  # kernel starts here, export it
-.type _start, @function  # mark entry as a function
-_start:  # kernel entry point, no args and no return
-    mov rbp, 0  # clear frame terminator for backtrace end
-    mov rax, [rsp]  # rax holds argc (kernel layout: argc, then argv pointers)
-    mov [rip + saved_argc], rax  # stash argc before the stack moves
-    lea rax, [rsp + 8]  # rax holds address of argv[0]
-    mov [rip + saved_argv], rax  # stash argv base before the stack moves
-    and rsp, -16  # align stack to 16 bytes for calls
-    xor edi, edi  # mmap hint address 0 lets kernel choose
+.globl arena_init  # shared entry helper, export it
+.type arena_init, @function  # mark it as code for the linker
+arena_init:  # entry: rdi = argc, rsi = argv (0, NULL when none)
+    push rbp  # save the frame base (also aligns for mmap below)
+    mov rbp, rsp  # frame base, restored before returning
+    mov [rip + saved_argc], rdi  # stash argc for argv()
+    mov [rip + saved_argv], rsi  # stash argv base for argv()
+    xor edi, edi  # mmap hint address 0 lets libc choose
     mov rsi, 67108864  # ask for 64 MiB arena
     mov edx, 3  # prot read plus write
-    mov r10d, 0x22  # private anonymous memory, no file behind it
+    mov ecx, 0x22  # private anonymous memory, no file behind it (4th libc arg)
     mov r8, -1  # no file descriptor for anonymous mmap
     xor r9d, r9d  # offset 0
-    mov eax, 9  # syscall 9 is mmap
-    syscall  # trap to kernel to reserve arena
-    cmp rax, -4095  # check for error return near minus 1
-    jae abort_memory  # abort if mmap failed
+    call mmap  # reserve the arena via libc; -1 (MAP_FAILED) on error
+    cmp rax, -1  # libc signals failure with exactly -1, unlike raw -errno
+    je abort_memory  # abort if mmap failed (noreturn: realigns itself)
     mov [rip + arena_base], rax  # remember arena start
     mov [rip + arena_ptr], rax  # bump pointer starts empty at base
     add rax, 67108864  # compute arena end as base plus size
     mov [rip + arena_end], rax  # remember arena limit
-    call main_main  # run generated straight-line program body
-    mov rdi, 0  # exit status 0 success
-    mov eax, 60  # syscall 60 is exit
-    syscall  # leave, kernel never returns
-    ud2  # crash if exit ever returned
+    pop rbp  # restore the caller's frame base
+    ret  # back to main (or the probe entry) with the arena ready
+.p2align 4  # align entry code
+.globl main  # crt calls here, export it
+.type main, @function  # mark entry as a function
+main:  # libc entry point: rdi = argc, rsi = argv, returns the exit status
+    push rbp  # save crt's frame base (entry rsp % 16 == 8, now aligned)
+    mov rbp, rsp  # frame base for the program body
+    call arena_init  # stash args, mmap the arena (rdi/rsi pass through)
+    call main_main  # run the generated program body
+    xor eax, eax  # return status 0: success, crt exits the process
+    pop rbp  # restore crt's frame base
+    ret  # back to crt, which exits the process
 
 # ---- Slice: floats ---------------------------------------------------------------
 # A float is a 24-byte header (refcnt/type/f64 payload), allocated from the
@@ -9736,7 +9747,7 @@ float_neg:  # entry: rdi holds one borrowed numeric
 # ---- float_floordiv / float_mod (CPython _float_div_mod, exactly) ----------------
 # Both take borrowed numerics in rdi/rsi and return a new owned float. The
 # algorithm mirrors CPython's _float_div_mod op for op: mod = fmod(vx, wx)
-# (exact, via x87 FPREM below, so no libc is needed), then the sign
+# (exact, via x87 FPREM below, so no libm link is needed), then the sign
 # adjustment with the div -= 1.0 compensation for //, then the floor snap
 # with the > 0.5 correction and the signed-zero copysign rules. Every step
 # is the same IEEE op in the same order, so results are bit-identical,

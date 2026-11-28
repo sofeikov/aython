@@ -24,4 +24,4 @@ dict  (48 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len | +24 cap | +32 index:pt
 range (48 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len | +24 start | +32 step | +40 stop
 ```
 
-`_start` mmaps one 64 MiB arena, calls `main_main`, exits. Integer overflow aborts (`OverflowError`); negative or past-the-end indexing aborts (`IndexError`); anything outside the subset never reaches assembly — the frontend refuses it with `aython: unsupported: ...`.
+`main` mmaps one 64 MiB arena via libc, calls `main_main`, returns 0. Integer overflow aborts (`OverflowError`); negative or past-the-end indexing aborts (`IndexError`); anything outside the subset never reaches assembly — the frontend refuses it with `aython: unsupported: ...`.

@@ -1,31 +1,35 @@
 .intel_syntax noprefix  # numbers/names need no % or $ below
 .text  # slice 2 of the self-hosted parser: file bytes to token lines
-.globl _start  # the kernel jumps here, no libc involved
-.type _start, @function  # marks it as code (not data) for the linker
+.globl main  # crt calls here with argc/argv, export it (libc-linked)
+.type main, @function  # marks it as code (not data) for the linker
 .p2align 4  # align the entry to 16 bytes for efficient fetching
-_start:  # entry; stack holds argc, argv[0], argv[1], ... (see below)
-    and rsp, -16  # align the stack: helpers below use call
-    mov rax, [rsp]  # rax = argc (count includes the program name)
-    cmp rax, 2  # at least one file argument?
+main:  # entry: rdi = argc, rsi = argv; returns the exit status to crt
+    push rbp  # save crt's frame base
+    mov rbp, rsp  # frame base for the scan below
+    push rbx  # save rbx: holds the fd across libc calls
+    push r12  # save r12: image end, fixed for the scan
+    push r13  # save r13: scan cursor across libc calls
+    push r14  # save r14: line number across libc calls
+    push r15  # save r15: bracket depth across libc calls
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    cmp rdi, 2  # at least one file argument?
     jl .Lusage  # no file given: spell usage, exit 1
-    mov rdi, [rsp + 16]  # rdi = argv[1] pointer (8 for argc + 8 for argv[0])
+    mov rdi, [rsi + 8]  # rdi = argv[1] pointer
     xor esi, esi  # O_RDONLY = 0: open read-only
     xor edx, edx  # mode unused without O_CREAT
-    mov eax, 2  # syscall 2 is open
-    syscall  # rax = fd, or -errno on failure
-    cmp rax, -4095  # kernel errors live in -4095..-1, like the mmap check
-    jae .Lopen_fail  # open failed: spell it, exit 1
-    mov rbx, rax  # rbx keeps the fd (syscalls clobber only rcx/r11)
-    xor edi, edi  # mmap hint address 0 lets the kernel choose
+    call open  # rax = fd, or -1 on failure (libc sets errno)
+    cmp rax, -1  # libc errors return exactly -1, unlike raw -errno
+    je .Lopen_fail  # open failed: spell it, exit 1
+    mov rbx, rax  # rbx keeps the fd (callee-saved, survives libc calls)
+    xor edi, edi  # mmap hint address 0 lets libc choose
     mov rsi, 67108864  # ask for a 64 MiB arena, same size as the runtime
     mov edx, 3  # prot read plus write
-    mov r10d, 0x22  # private anonymous memory, no file behind it
+    mov ecx, 0x22  # private anonymous memory, no file behind it (4th libc arg)
     mov r8, -1  # no file descriptor for anonymous mmap
     xor r9d, r9d  # offset 0
-    mov eax, 9  # syscall 9 is mmap
-    syscall  # trap to the kernel to reserve the arena
-    cmp rax, -4095  # check for error return near minus 1
-    jae .Lno_memory  # mmap failed: spell it, exit 1
+    call mmap  # trap to libc to reserve the arena; -1 (MAP_FAILED) on error
+    cmp rax, -1  # libc signals failure with exactly -1
+    je .Lno_memory  # mmap failed: spell it, exit 1
     mov [rip + arena_base], rax  # remember the arena start
     mov [rip + arena_ptr], rax  # bump pointer starts empty at base
     add rax, 67108864  # compute the arena end as base plus size
@@ -42,18 +46,16 @@ _start:  # entry; stack holds argc, argv[0], argv[1], ... (see below)
 .Lhave_len:  # rcx = bytes to ask for this pass
     mov rdx, rcx  # rdx = read length
     mov rdi, rbx  # rdi = fd to read from
-    xor eax, eax  # syscall 0 is read
-    syscall  # rax = byte count, 0 means EOF, -errno on failure
-    cmp rax, -4095  # kernel error?
-    jae .Lread_fail  # read failed: spell it, exit 1
+    call read  # rax = byte count, 0 means EOF, -1 on failure (libc errno)
+    cmp rax, -1  # libc error?
+    je .Lread_fail  # read failed: spell it, exit 1
     test rax, rax  # EOF?
     jz .Lread_done  # zero bytes: image complete, tokenize it
     add [rip + arena_ptr], rax  # image grows by what landed
     jmp .Lread_loop  # keep draining the file
 .Lread_done:  # whole file sits in [arena_base, arena_ptr)
     mov rdi, rbx  # fd to close (exit would close it, but be tidy)
-    mov eax, 3  # syscall 3 is close
-    syscall  # errors ignored: the bytes already landed
+    call close  # errors ignored: the bytes already landed
     mov rax, [rip + arena_ptr]  # rax = end of the file image
     mov [rip + file_end], rax  # remember where the bytes stop
     add rax, 7  # align the token array start up to 8
@@ -533,21 +535,19 @@ _start:  # entry; stack holds argc, argv[0], argv[1], ... (see below)
     add rbx, 32  # past this token
     jmp .Ldump  # next token (falls out: EOF is last)
 .Ldone:  # every token printed
-    xor edi, edi  # exit status 0: success
-    mov eax, 60  # syscall 60 is exit
-    syscall  # leave, kernel never returns
-    ud2  # crash if exit ever returned
+    xor eax, eax  # return status 0: success
+    jmp .Lmain_ret  # restore and return to crt
 .Lusage:  # no file argument: spell usage on stderr, exit 1
     lea rsi, [rip + msg_usage]  # pointer to usage bytes
     mov rdx, msg_usage_end - msg_usage  # usage byte count
     call write_stderr  # tell the user, errors ignored here
     jmp .Ldie_one  # exit 1 below
-.Lopen_fail:  # open(2) returned -errno: spell it, exit 1
+.Lopen_fail:  # open returned -1: spell it, exit 1
     lea rsi, [rip + msg_open]  # pointer to open-failure bytes
     mov rdx, msg_open_end - msg_open  # byte count
     call write_stderr  # tell the user, errors ignored here
     jmp .Ldie_one  # exit 1 below
-.Lread_fail:  # read(2) returned -errno: spell it, exit 1
+.Lread_fail:  # read returned -1: spell it, exit 1
     lea rsi, [rip + msg_read]  # pointer to read-failure bytes
     mov rdx, msg_read_end - msg_read  # byte count
     call write_stderr  # tell the user, errors ignored here
@@ -632,11 +632,19 @@ _start:  # entry; stack holds argc, argv[0], argv[1], ... (see below)
     mov edx, suf_line_end - suf_line  # suffix byte count
     call write_stderr  # spell the suffix, errors ignored here
     jmp .Ldie_one  # exit 1 below
-.Ldie_one:  # shared failure exit
+.Ldie_one:  # shared failure exit (reached via jmp from any depth: noreturn)
     mov edi, 1  # exit status 1: failure
-    mov eax, 60  # syscall 60 is exit
-    syscall  # leave, kernel never returns
-    ud2  # crash if exit ever returned
+    call _exit  # leave via libc, never returns (no flush needed: stdio unused)
+    ud2  # crash if _exit ever returned
+.Lmain_ret:  # success return: restores the callee-saved regs for crt
+    add rsp, 8  # drop the alignment pad
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore crt's frame base
+    ret  # back to crt with the status in eax, which exits the process
 emit_token:  # append one 32-byte token: rdi kind, rsi ptr, rdx len
     mov rax, [rip + arena_ptr]  # rax = free slot for the token
     lea rcx, [rax + 32]  # rcx = cursor past the slot
@@ -665,17 +673,17 @@ write_all:  # looped write: rdi fd, rsi buf, rdx len; rax 0 = full
     push r13  # save r13, holds the remaining count
     push r14  # save r14, keeps the caller's line number intact
     push r15  # save r15, keeps the caller's bracket depth intact
-    mov rbx, rdi  # rbx keeps the fd across syscalls
+    sub rsp, 8  # align for the libc call below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps the fd across the libc call (callee-saved)
     mov r12, rsi  # r12 keeps the current buffer position
     mov r13, rdx  # r13 keeps the bytes still to write
 .Lw_loop:  # top of the write retry loop
     test r13, r13  # any bytes left?
     jz .Lw_full  # none: the write is complete
-    mov rdi, rbx  # rdi gets the fd for the syscall
+    mov rdi, rbx  # rdi gets the fd for the write call
     mov rsi, r12  # rsi gets the current buffer address
     mov rdx, r13  # rdx gets the remaining length
-    mov eax, 1  # syscall 1 is write
-    syscall  # rax = bytes written, or -errno on failure
+    call write  # rax = bytes written, or -1 on failure (libc errno)
     cmp rax, 0  # error or zero progress?
     jle .Lw_short  # yes: report the shortfall to the caller
     add r12, rax  # advance the buffer past what landed
@@ -687,6 +695,7 @@ write_all:  # looped write: rdi fd, rsi buf, rdx len; rax 0 = full
 .Lw_short:  # error or stall: the caller spells cannot-write
     mov rax, r13  # rax = nonzero remainder means short
 .Lw_out:  # restore path for both outcomes
+    add rsp, 8  # drop the alignment pad before restoring
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -695,11 +704,13 @@ write_all:  # looped write: rdi fd, rsi buf, rdx len; rax 0 = full
     pop rbp  # restore rbp
     ret  # back to the dumper (rax = 0 full, else short)
 write_stderr:  # one-shot write: rsi buf, rdx len; errors ignored
+    sub rsp, 8  # align for the libc call (entry rsp % 16 == 8)
     mov rdi, 2  # rdi gets the stderr fd
-    mov eax, 1  # syscall 1 is write
-    syscall  # ignored: errors already exit, nothing left to say
-    ret  # back to the error stub (only rax/rcx/r11 clobbered)
-write_u64:  # decimal of rax to stderr (no calls: safe inside errors)
+    call write  # ignored: errors already exit, nothing left to say
+    add rsp, 8  # drop the alignment pad
+    ret  # back to the error stub
+write_u64:  # decimal of rax to stderr (one libc call: aligned inside)
+    sub rsp, 8  # align for the write call below (entry rsp % 16 == 8)
     lea rsi, [rip + numbuf + 32]  # rsi = scratch end, digits grow down
     mov rcx, 10  # rcx = decimal divisor
     test rax, rax  # value zero?
@@ -719,8 +730,8 @@ write_u64:  # decimal of rax to stderr (no calls: safe inside errors)
     lea rdx, [rip + numbuf + 32]  # rdx = scratch end
     sub rdx, rsi  # rdx = digit count
     mov rdi, 2  # rdi gets the stderr fd
-    mov eax, 1  # syscall 1 is write
-    syscall  # ignored: errors already exit, nothing left to say
+    call write  # ignored: errors already exit, nothing left to say
+    add rsp, 8  # drop the alignment pad
     ret  # back to the error stub
 .section .rodata  # read-only message and marker bytes
 msg_usage:  # printed when argv has no file

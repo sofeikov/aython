@@ -26,12 +26,12 @@ that dumps `ast` the same way.
 
 ## Slices
 
-1. **Reader (done).** `parser/dump.s` opens `argv[1]` with raw
-   `open`/`read`/`write`/`close`/`exit` and copies it to stdout.
+1. **Reader (done).** `parser/dump.s` opens `argv[1]` with libc
+   `open`/`read`/`write`/`close` and copies it to stdout.
    No arena, no parsing — it proves the syscall half (fd handling,
    chunk loop, partial writes, error exits) in project style.
 2. **Tokenizer (done).** `parser/tok.s` reads the file into the tail
-   of a fresh 64 MiB `mmap` arena, scans bytes to a bump-allocated
+   of a fresh 64 MiB `mmap` arena (via libc, same size as the runtime), scans bytes to a bump-allocated
    array of 32-byte tokens (`NAME`, `INT`, `STR`, punctuation,
    `NEWLINE`/`INDENT`/`DEDENT`, `EOF`), then replays the array one
    line per token. Tested by dumping tokens for every corpus file and
@@ -66,7 +66,7 @@ and indentation are suppressed inside `([{` brackets, like CPython.
 
 ## Why this order
 
-The reader is pure syscalls with no decisions in it, so it cannot
+The reader is libc calls with no decisions in it, so it cannot
 miscompile anything — it either copies bytes or fails loudly. The
 tokenizer needs only the reader plus the arena. The parser needs only
 tokens. Each slice is verifiable by diffing bytes, the same oracle

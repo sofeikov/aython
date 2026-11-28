@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import codegen, frontend
-from .judge import ENTRY_SYMBOL, build_program, find_runtime, run_cpython, run_elf
+from .judge import build_program, find_runtime, run_cpython, run_elf
 
 log = logging.getLogger(__name__)
 
