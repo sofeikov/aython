@@ -40,6 +40,10 @@ OWN_LIST = 2
 OWN_TUPLE = 2
 OWN_UNPACK = 4
 OWN_APPEND = 2
+OWN_METHOD_1 = 2
+OWN_METHOD_2 = 3
+OWN_METHOD_3 = 4
+OWN_METHOD_4 = 5
 OWN_ASSIGN = 1
 OWN_IF_TEST = 2
 
@@ -106,8 +110,11 @@ def _str_label(value: str) -> str:
 def _rodata_lines() -> list[str]:
     """Emit the pooled string literals as one read-only section.
 
-    Non-printable bytes use hex escapes so the assembler reproduces the
-    exact UTF-8 (ASCII-only by validation) byte sequence.
+    Non-printable bytes use ``\\xNN`` escapes in their own quoted
+    chunk: GAS ``\\x`` escapes swallow every following hex digit, so an
+    escape glued to a literal ``b`` (as in ``"\\x09b"``) would decode
+    to one wrong byte (``0x9b``). Adjacent quoted chunks concatenate,
+    keeping every escape exactly two digits.
 
     Returns:
         The ``.section .rodata`` lines, or nothing when unused.
@@ -117,12 +124,21 @@ def _rodata_lines() -> list[str]:
     lines = [".section .rodata  # pooled string literal bytes"]
     for value, label in sorted(_str_pool.items(), key=lambda kv: kv[1]):
         raw = value.encode("utf-8")
-        escaped = "".join(
-            chr(b) if 32 <= b < 127 and chr(b) not in '"\\' else f"\\x{b:02x}"
-            for b in raw
-        )
+        chunks: list[str] = []
+        cur: list[str] = []
+        for byte in raw:
+            if 32 <= byte < 127 and chr(byte) not in '"\\':
+                cur.append(chr(byte))
+            else:
+                if cur:
+                    chunks.append('"' + "".join(cur) + '"')
+                    cur = []
+                chunks.append(f'"\\x{byte:02x}"')
+        if cur:
+            chunks.append('"' + "".join(cur) + '"')
+        data = " ".join(chunks) if chunks else '""'
         lines.append(f"{label}:  # {len(raw)}-byte literal {value!r}")
-        lines.append(f'    .ascii "{escaped}"  # exact bytes, no terminator')
+        lines.append(f'    .ascii {data}  # exact bytes, no terminator')
     return lines
 
 # Runtime helpers: arithmetic, all borrowed in, new owned reference out.
@@ -153,6 +169,23 @@ RUNTIME_LIST_NEW = "list_new"
 RUNTIME_LIST_APPEND = "list_append"
 RUNTIME_TUPLE_NEW = "tuple_new"
 RUNTIME_TUPLE_APPEND = "tuple_append"
+RUNTIME_LIST_EXTEND = "list_extend"
+RUNTIME_LIST_POP_LAST = "list_pop_last"
+RUNTIME_LIST_REMOVE = "list_remove"
+RUNTIME_OBJ_POP = "obj_pop"
+RUNTIME_DICT_POP_DEFAULT = "dict_pop_default"
+RUNTIME_DICT_GET = "dict_get"
+RUNTIME_DICT_KEYS = "dict_keys"
+RUNTIME_DICT_VALUES = "dict_values"
+RUNTIME_DICT_ITEMS = "dict_items"
+RUNTIME_DICT_UPDATE = "dict_update"
+RUNTIME_DICT_SETDEFAULT = "dict_setdefault"
+RUNTIME_STR_SPLIT = "str_split"
+RUNTIME_STR_JOIN = "str_join"
+RUNTIME_STR_FIND = "str_find"
+RUNTIME_STR_REPLACE = "str_replace"
+RUNTIME_STR_STRIP = "str_strip"
+RUNTIME_OBJ_DELITEM = "obj_delitem"
 RUNTIME_OBJ_GETITEM = "obj_getitem"
 RUNTIME_UNPACK_GETITEM = "unpack_getitem"
 RUNTIME_OBJ_SETITEM = "obj_setitem"
@@ -497,6 +530,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
             return _emit_assign_unpack(names, node.value, node, frame, depth)
         if isinstance(target, ast.Subscript):
             return _emit_assign_subscript(target, node.value, node, frame, depth)
+    elif isinstance(node, ast.Delete):
+        return _emit_delete(node, frame, depth)
     elif isinstance(node, ast.AugAssign):
         return _emit_augassign(node, frame, depth)
     elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
@@ -649,6 +684,44 @@ def _emit_assign_unpack(names: list[str], value: ast.expr, node: ast.stmt, frame
     lines += [
         f"mov rdi, {t_rhs}  # release the parked right side",
         f"call {RUNTIME_DECREF}  # (every element was increfed out of it already)",
+    ]
+    return lines
+
+
+def _emit_delete(node: ast.Delete, frame: Frame, depth: int) -> list[str]:
+    """Emit ``del a[i]`` / ``del d[k]`` via the ``obj_delitem`` helper.
+
+    Lists bounds-check and shift the tail down, dicts hash and remove
+    the entry (missing aborts ``KeyError``); anything else aborts
+    ``TypeError``, like CPython deleting from an immutable.
+
+    Args:
+        node: Validated ``Delete`` with one ``Name``-based subscript.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for this statement (two slots: base, index).
+
+    Returns:
+        Assembly lines performing the element removal.
+    """
+    target = node.targets[0]
+    assert isinstance(target, ast.Subscript)
+    base = target.value
+    assert isinstance(base, ast.Name)
+    t_base, t_idx = _temp(frame, depth), _temp(frame, depth + 1)
+    sub = depth + OWN_SUBSCRIPT
+    lines = [f"# line {_line_no(node)}: del {base.id}[i] (eval base, index, then remove)"]
+    lines += _emit_expr(base, frame, sub)
+    lines.append(f"mov {t_base}, rax  # park the borrowed-then-owned container pointer")
+    lines += _emit_expr(target.slice, frame, sub)
+    lines.append(f"mov {t_idx}, rax  # park the owned index/key object")
+    lines += [
+        f"mov rdi, {t_base}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index/key (helper borrows it)",
+        f"call {RUNTIME_OBJ_DELITEM}  # remove it; missing aborts KeyError/IndexError",
+        f"mov rdi, {t_base}  # release our reference to the container",
+        f"call {RUNTIME_DECREF}  # (list itself is untouched; only our temp ref dies)",
+        f"mov rdi, {t_idx}  # release our reference to the index object",
+        f"call {RUNTIME_DECREF}  # index was single-use; usually freed here",
     ]
     return lines
 
@@ -1892,9 +1965,10 @@ def _emit_range_call(args: list[ast.expr], frame: Frame, depth: int) -> list[str
 def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
     """Emit a call used in value position.
 
-    ``print``/``append`` in value position evaluate their effects and
-    then produce an owned ``None``, matching CPython's return value.
-    User functions return whatever they parked in the return slot.
+    ``print``/``append``/``extend``/``remove``/``update`` in value
+    position evaluate their effects and then produce an owned ``None``,
+    matching CPython's return value. User functions return whatever
+    they parked in the return slot.
 
     Args:
         node: Validated ``print``/``len``/``append``/user-function call.
@@ -1953,4 +2027,198 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
             f"call {RUNTIME_INCREF}  # own the returned None for our caller",
         ]
         return lines
+    if isinstance(func, ast.Attribute):
+        return _emit_method_call(func.attr, func.value, node.args, frame, depth)
     raise CodegenError("unexpected call in codegen")
+
+
+def _owned_none_lines() -> list[str]:
+    """Emit code leaving a new owned reference to ``None`` in rax.
+
+    Used for omitted optional arguments whose default is ``None``
+    (``split``/``strip`` separator, ``get``/``setdefault`` fallback).
+
+    Returns:
+        Assembly lines leaving the owned ``None`` in rax.
+    """
+    return [
+        f"lea rax, {SINGLETON_NONE}[rip]  # omitted argument defaults to None",
+        "mov rdi, rax  # arg = None singleton (helper borrows it)",
+        f"call {RUNTIME_INCREF}  # own the default None",
+    ]
+
+
+def _owned_int_lines(value: int) -> list[str]:
+    """Emit code leaving a new owned int box for ``value`` in rax.
+
+    Used for omitted numeric defaults (``find`` start 0, ``replace``
+    count -1 meaning all).
+
+    Args:
+        value: Raw integer to box.
+
+    Returns:
+        Assembly lines leaving the owned int in rax.
+    """
+    return [
+        f"movabs rdi, {value}  # default bound value (not a pointer yet)",
+        f"call {RUNTIME_INT_NEW}  # rax = new owned int box",
+    ]
+
+
+def _emit_method_value(helper: str, operands: list, frame: Frame, depth: int) -> list[str]:
+    """Emit a value-returning method call with explicit operand cleanup.
+
+    Each operand (receiver first, then arguments left to right) is
+    evaluated to an owned temporary and borrowed by the helper; the
+    helper's new owned result ends in rax. Operands are either
+    expressions or prebuilt line fragments that leave rax owned
+    (boxed defaults), evaluated in order.
+
+    Args:
+        helper: Runtime symbol, e.g. ``str_find``.
+        operands: Receiver plus arguments, each an ``ast.expr`` or a
+            list of lines leaving rax owned.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; one spill slot per operand plus one result.
+
+    Returns:
+        Assembly lines leaving the owned result in rax.
+    """
+    count = len(operands)
+    sub = depth + count + 1
+    arg_regs = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+    lines: list[str] = []
+    for i, operand in enumerate(operands):
+        if isinstance(operand, list):
+            lines += operand
+        else:
+            lines += _emit_expr(operand, frame, sub)
+        lines.append(f"mov {_temp(frame, depth + i)}, rax  # park owned operand {i}")
+    for i in range(count):
+        lines.append(f"mov {arg_regs[i]}, {_temp(frame, depth + i)}  # arg{i} (helper borrows it)")
+    lines += [
+        f"call {helper}  # rax = new owned result (or aborts TypeError/...)",
+        f"mov {_temp(frame, depth + count)}, rax  # park the result across the cleanup calls",
+    ]
+    for i in range(count):
+        lines += [
+            f"mov rdi, {_temp(frame, depth + i)}  # release operand {i}",
+            f"call {RUNTIME_DECREF}  # (single-use temporaries usually freed here)",
+        ]
+    lines.append(f"mov rax, {_temp(frame, depth + count)}  # rax = owned result for our caller")
+    return lines
+
+
+def _emit_method_void(helper: str, operands: list, frame: Frame, depth: int) -> list[str]:
+    """Emit a mutating method call returning ``None``, like ``append``.
+
+    Operand handling matches ``_emit_method_value``; the helper itself
+    returns nothing, so an owned ``None`` is boxed afterwards (CPython
+    returns ``None`` from ``extend``/``remove``/``update`` too).
+
+    Args:
+        helper: Runtime symbol, e.g. ``list_extend``.
+        operands: Receiver plus arguments, as in ``_emit_method_value``.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; one spill slot per operand.
+
+    Returns:
+        Assembly lines leaving an owned ``None`` in rax.
+    """
+    count = len(operands)
+    sub = depth + count + 1
+    arg_regs = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+    lines: list[str] = []
+    for i, operand in enumerate(operands):
+        if isinstance(operand, list):
+            lines += operand
+        else:
+            lines += _emit_expr(operand, frame, sub)
+        lines.append(f"mov {_temp(frame, depth + i)}, rax  # park owned operand {i}")
+    for i in range(count):
+        lines.append(f"mov {arg_regs[i]}, {_temp(frame, depth + i)}  # arg{i} (helper borrows it)")
+    lines.append(f"call {helper}  # perform the mutation (no result)")
+    for i in range(count):
+        lines += [
+            f"mov rdi, {_temp(frame, depth + i)}  # release operand {i}",
+            f"call {RUNTIME_DECREF}  # (the container lives on in its slot)",
+        ]
+    lines += [
+        f"lea rax, {SINGLETON_NONE}[rip]  # mutation methods return None in CPython too",
+        "mov rdi, rax  # arg = None singleton",
+        f"call {RUNTIME_INCREF}  # own the returned None for our caller",
+    ]
+    return lines
+
+
+def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit one validated method call in value position.
+
+    Arity was checked by the frontend; optional arguments the caller
+    omitted are filled with their CPython defaults here (``None`` for
+    ``split``/``strip``/``get``/``setdefault``, ``0``/``len`` for
+    ``find`` bounds, ``-1`` for ``replace`` count). ``pop`` dispatches
+    on arity: no argument pops the last list element, one argument
+    pops a list index or dict key, two arguments pop a dict key with a
+    fallback.
+
+    Args:
+        attr: Validated method name.
+        receiver: Object the method is called on.
+        args: Already-validated positional argument expressions.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for operand spills.
+
+    Returns:
+        Assembly lines leaving the owned result in rax.
+
+    Raises:
+        CodegenError: On any other method name (frontend bug).
+    """
+    if attr == "extend":
+        return _emit_method_void(RUNTIME_LIST_EXTEND, [receiver, args[0]], frame, depth)
+    if attr == "remove":
+        return _emit_method_void(RUNTIME_LIST_REMOVE, [receiver, args[0]], frame, depth)
+    if attr == "update":
+        return _emit_method_void(RUNTIME_DICT_UPDATE, [receiver, args[0]], frame, depth)
+    if attr == "pop":
+        if len(args) == 0:
+            return _emit_method_value(RUNTIME_LIST_POP_LAST, [receiver], frame, depth)
+        if len(args) == 1:
+            return _emit_method_value(RUNTIME_OBJ_POP, [receiver, args[0]], frame, depth)
+        return _emit_method_value(RUNTIME_DICT_POP_DEFAULT, [receiver, args[0], args[1]], frame, depth)
+    if attr == "split":
+        sep: list | ast.expr = args[0] if args else _owned_none_lines()
+        return _emit_method_value(RUNTIME_STR_SPLIT, [receiver, sep], frame, depth)
+    if attr == "join":
+        return _emit_method_value(RUNTIME_STR_JOIN, [receiver, args[0]], frame, depth)
+    if attr == "find":
+        start: list | ast.expr = args[1] if len(args) > 1 else _owned_int_lines(0)
+        if len(args) > 2:
+            end: list | ast.expr = args[2]
+        else:
+            end = [
+                f"mov rdi, {_temp(frame, depth)}  # arg = receiver (helper borrows it)",
+                f"call {RUNTIME_OBJ_LEN}  # rax = new owned length: omitted end means len(s)",
+            ]
+        return _emit_method_value(RUNTIME_STR_FIND, [receiver, args[0], start, end], frame, depth)
+    if attr == "replace":
+        count: list | ast.expr = args[2] if len(args) > 2 else _owned_int_lines(-1)
+        return _emit_method_value(RUNTIME_STR_REPLACE, [receiver, args[0], args[1], count], frame, depth)
+    if attr == "strip":
+        chars: list | ast.expr = args[0] if args else _owned_none_lines()
+        return _emit_method_value(RUNTIME_STR_STRIP, [receiver, chars], frame, depth)
+    if attr == "get":
+        default: list | ast.expr = args[1] if len(args) > 1 else _owned_none_lines()
+        return _emit_method_value(RUNTIME_DICT_GET, [receiver, args[0], default], frame, depth)
+    if attr == "setdefault":
+        default = args[1] if len(args) > 1 else _owned_none_lines()
+        return _emit_method_value(RUNTIME_DICT_SETDEFAULT, [receiver, args[0], default], frame, depth)
+    if attr == "keys":
+        return _emit_method_value(RUNTIME_DICT_KEYS, [receiver], frame, depth)
+    if attr == "values":
+        return _emit_method_value(RUNTIME_DICT_VALUES, [receiver], frame, depth)
+    if attr == "items":
+        return _emit_method_value(RUNTIME_DICT_ITEMS, [receiver], frame, depth)
+    raise CodegenError(f"unexpected method {attr}")

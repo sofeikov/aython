@@ -16,7 +16,7 @@ uv sync
 
 ## Write a program
 
-Straight lines plus branches, loops, calls, iteration, unpacking, and exceptions: assignment (including `a, b = ...` unpacking, `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, tuples, strings, dicts (keys), and `range(...)` (targets may unpack: `for k, v in pairs:`), `try`/`except` (named kinds, bare, or `Exception`; no `else`, `finally`, or `as`), `raise <Kind>` (or `Kind(...)`), top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, tuples, dicts (`{"k": v}`), `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons (ordering, equality, `is`/`is not`, `in`/`not in`), `a[i]`, `a[lo:hi:step]` slices, `len(...)`, `range(...)`, `x and y` / `x or y` chains (short-circuiting, deciding operand), calls. No imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
+Straight lines plus branches, loops, calls, iteration, unpacking, exceptions, and deletion: assignment (including `a, b = ...` unpacking, `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, tuples, strings, dicts (keys), and `range(...)` (targets may unpack: `for k, v in pairs:`), `try`/`except` (named kinds, bare, or `Exception`; no `else`, `finally`, or `as`), `raise <Kind>` (or `Kind(...)`), `del d[k]` / `del a[i]`, top-level `def` with positional args and `return`, `print`, `len`, methods (`str`: `split`/`join`/`find`/`replace`/`strip`; `list`: `append`/`extend`/`pop`/`remove`; `dict`: `get`/`pop`/`keys`/`values`/`items`/`update`/`setdefault`). Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, tuples, dicts (`{"k": v}`), `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons (ordering, equality, `is`/`is not`, `in`/`not in`), `a[i]`, `a[lo:hi:step]` slices, `len(...)`, `range(...)`, `x and y` / `x or y` chains (short-circuiting, deciding operand), calls. No imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
 
 ```python
 # demo.py
@@ -86,7 +86,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 42 runnable programs, 20 runtime-failure cases (17 `error`, 3 `abort`), 23 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
+`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 44 runnable programs, 23 runtime-failure cases (19 `error`, 4 `abort`), 22 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
 
 ## Time it against CPython
 
@@ -116,7 +116,7 @@ $ uv run aython run oops.py   # where oops.py is: x = 1 // 0
 
 ## Limits (MVP)
 
-No first-class functions, no slice stores. Integers never exceed 64 bits. Strings are ASCII-only. Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
+No first-class functions, no slice stores. Integers never exceed 64 bits. Strings are ASCII-only. Methods on the wrong receiver abort `TypeError` (CPython raises `AttributeError` there); Explicit `pop`/`del` indices count from the end like loads. Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
 
 ## Layout
 
