@@ -73,6 +73,17 @@ pass), and the wall is now precise: missing C-extension/stdlib
 modules (`_abc`, `sys`, `_io`, `_ast`, `_types`), relative imports
 (24), dotted imports (7), in-function imports (6). `class`
 definition (13) is the next wall after imports.
+
+## 2026-11-28: relative imports (+0, floor holds 25)
+
+`from . import m` / `from .m import f [as g]` (level 1 same-dir,
+level 2 walk-up, level 3+ refused) reuse the flattening machinery
+with per-module `__name__` and mixed absolute/relative cycle
+detection. Accepted stays 25/637 (3.9%): the 24-file relative
+blocker dissolved into missing-module/dotted/in-function walls.
+No new heap object kinds; bare module names and global subscript
+stores in functions are refused at compile time (the latter closed
+a runtime-abort hole the imports slice exposed).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
