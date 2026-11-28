@@ -1541,7 +1541,11 @@ obj_lt:  # entry: rdi/rsi hold borrowed left/right operands
     je obj_lt_seq  # lists order lexicographically below
     lea rcx, [rip + type_tuple]  # tuple tag?
     cmp rax, rcx  # compare left tag against tuple
-    jne obj_lt_numeric  # neither: numeric path below
+    je obj_lt_seq  # tuples share the sequence path below
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare left tag against str
+    je obj_lt_str  # strings order lexicographically by bytes below
+    jmp obj_lt_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_lt_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
     mov rcx, [r12 + 8]  # rcx = right tag at offset 8
@@ -1552,6 +1556,17 @@ obj_lt_seq:  # left is a list or tuple: both sides must share the tag
     call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jl cmp_return_true  # negative means left is less
+    jmp cmp_return_false  # zero or positive means not less
+obj_lt_str:  # left is a str: both sides must be strs, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare right tag against str
+    jne abort_type  # str vs non-str is a TypeError in CPython too
+    mov rdi, rbx  # arg1 = borrowed left str
+    mov rsi, r12  # arg2 = borrowed right str
+    call str_compare  # rax = -1/0/+1 with memcmp-style byte order
+    cmp rax, 0  # test the sign of the comparison
+    jl cmp_return_true  # negative means left sorts before right
     jmp cmp_return_false  # zero or positive means not less
 obj_lt_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
@@ -1602,7 +1617,11 @@ obj_le:  # entry: rdi/rsi hold borrowed left/right operands
     je obj_le_seq  # lists order lexicographically below
     lea rcx, [rip + type_tuple]  # tuple tag?
     cmp rax, rcx  # compare tag against tuple
-    jne obj_le_numeric  # neither: numeric path below
+    je obj_le_seq  # tuples share the sequence path below
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare tag against str
+    je obj_le_str  # strings order lexicographically by bytes below
+    jmp obj_le_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_le_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
     mov rcx, [r12 + 8]  # rcx = right tag at offset 8
@@ -1613,6 +1632,17 @@ obj_le_seq:  # left is a list or tuple: both sides must share the tag
     call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jle cmp_return_true  # non-positive means left is less or equal
+    jmp cmp_return_false  # positive means not less-or-equal
+obj_le_str:  # left is a str: both sides must be strs, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare right tag against str
+    jne abort_type  # str vs non-str is a TypeError in CPython too
+    mov rdi, rbx  # arg1 = borrowed left str
+    mov rsi, r12  # arg2 = borrowed right str
+    call str_compare  # rax = -1/0/+1 with memcmp-style byte order
+    cmp rax, 0  # test the sign of the comparison
+    jle cmp_return_true  # non-positive means left sorts before or equal
     jmp cmp_return_false  # positive means not less-or-equal
 obj_le_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
@@ -1663,7 +1693,11 @@ obj_gt:  # entry: rdi/rsi hold borrowed left/right operands
     je obj_gt_seq  # lists order lexicographically below
     lea rcx, [rip + type_tuple]  # tuple tag?
     cmp rax, rcx  # compare tag against tuple
-    jne obj_gt_numeric  # neither: numeric path below
+    je obj_gt_seq  # tuples share the sequence path below
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare tag against str
+    je obj_gt_str  # strings order lexicographically by bytes below
+    jmp obj_gt_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_gt_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
     mov rcx, [r12 + 8]  # rcx = right tag at offset 8
@@ -1674,6 +1708,17 @@ obj_gt_seq:  # left is a list or tuple: both sides must share the tag
     call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jg cmp_return_true  # positive means left is greater
+    jmp cmp_return_false  # zero or negative means not greater
+obj_gt_str:  # left is a str: both sides must be strs, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare right tag against str
+    jne abort_type  # str vs non-str is a TypeError in CPython too
+    mov rdi, rbx  # arg1 = borrowed left str
+    mov rsi, r12  # arg2 = borrowed right str
+    call str_compare  # rax = -1/0/+1 with memcmp-style byte order
+    cmp rax, 0  # test the sign of the comparison
+    jg cmp_return_true  # positive means left sorts after right
     jmp cmp_return_false  # zero or negative means not greater
 obj_gt_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
@@ -1724,7 +1769,11 @@ obj_ge:  # entry: rdi/rsi hold borrowed left/right operands
     je obj_ge_seq  # lists order lexicographically below
     lea rcx, [rip + type_tuple]  # tuple tag?
     cmp rax, rcx  # compare tag against tuple
-    jne obj_ge_numeric  # neither: numeric path below
+    je obj_ge_seq  # tuples share the sequence path below
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare tag against str
+    je obj_ge_str  # strings order lexicographically by bytes below
+    jmp obj_ge_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_ge_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
     mov rcx, [r12 + 8]  # rcx = right tag at offset 8
@@ -1735,6 +1784,17 @@ obj_ge_seq:  # left is a list or tuple: both sides must share the tag
     call seq_compare  # rax = -1/0/+1 with CPython lexicographic order
     cmp rax, 0  # test the sign of the comparison
     jge cmp_return_true  # non-negative means left is greater or equal
+    jmp cmp_return_false  # negative means not greater-or-equal
+obj_ge_str:  # left is a str: both sides must be strs, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare right tag against str
+    jne abort_type  # str vs non-str is a TypeError in CPython too
+    mov rdi, rbx  # arg1 = borrowed left str
+    mov rsi, r12  # arg2 = borrowed right str
+    call str_compare  # rax = -1/0/+1 with memcmp-style byte order
+    cmp rax, 0  # test the sign of the comparison
+    jge cmp_return_true  # non-negative means left sorts after or equal
     jmp cmp_return_false  # negative means not greater-or-equal
 obj_ge_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
@@ -1836,6 +1896,60 @@ seq_compare_less:  # prefix equal and left is shorter
 seq_compare_greater_len:  # prefix equal and left is longer
     mov eax, 1  # return +1: left sorts after right
 seq_compare_ret:  # rax holds -1, 0 or +1
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return the ordering in rax (no allocation involved)
+
+# ---- str_compare: lexicographic ordering for strings (internal) ----------------
+# rdi/rsi = borrowed strs (caller verified both are strs). Returns rax = -1/0/+1.
+# Bytes compare unsigned (memcmp-style, ASCII-only so bytes == chars); the
+# first differing byte decides, otherwise the shorter string is smaller.
+# Empty strings share no buffer math: a zero shared length skips the loop
+# and the length compare decides. Never allocates.
+str_compare:  # rdi = a, rsi = b (both borrowed strs)
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed left str
+    mov r12, rsi  # r12 keeps borrowed right str
+    mov r13, [rbx + 16]  # r13 = left length
+    mov rax, [r12 + 16]  # rax = right length
+    cmp r13, rax  # which run is shorter?
+    cmova r13, rax  # r13 = shared prefix length to compare
+    mov r14, [rbx + 24]  # r14 = left data pointer (NULL when empty, unused)
+    mov r15, [r12 + 24]  # r15 = right data pointer (NULL when empty, unused)
+    xor r10d, r10d  # r10d zeroes byte index i (caller-saved: no calls in loop)
+    jmp str_compare_test  # enter the byte loop
+str_compare_loop:  # compare byte i unsigned
+    mov al, [r14 + r10]  # al loads left byte i
+    mov r11b, [r15 + r10]  # r11b loads right byte i (caller-saved: no calls)
+    cmp al, r11b  # unsigned byte compare
+    jb str_compare_less  # left byte smaller means less
+    ja str_compare_greater  # left byte larger means greater
+    inc r10  # advance to the next byte
+str_compare_test:  # loop while i < shared length
+    cmp r10, r13  # compare index against shared length
+    jl str_compare_loop  # compare the next byte
+    mov rax, [rbx + 16]  # rax reloads left length (stable, kept simple)
+    cmp rax, [r12 + 16]  # compare left length against right length
+    jb str_compare_less  # shorter left means less
+    ja str_compare_greater  # longer left means greater
+    xor eax, eax  # equal lengths with an equal prefix: identical
+    jmp str_compare_ret  # done, no more comparisons
+str_compare_less:  # prefix equal and left is shorter, or a smaller byte
+    mov rax, -1  # return -1: left sorts before right
+    jmp str_compare_ret  # done, no more comparisons
+str_compare_greater:  # prefix equal and left is longer, or a larger byte
+    mov eax, 1  # return +1: left sorts after right
+str_compare_ret:  # rax holds -1, 0 or +1
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -7174,6 +7288,7 @@ obj_delitem_ret:  # removal complete, nothing returned
     pop rbp  # restore caller frame pointer
     ret  # return to caller (void)
 
+# ---- Goal 2: program I/O (merged side: kept in place) ----
 # ---- file_read_all -------------------------------------------------------
 # Input: rdi = borrowed str path. Output: rax = new owned str holding the
 # whole file's bytes. Opens O_RDONLY and reads to EOF into a growing arena
@@ -7379,6 +7494,677 @@ aython_exit_have:  # status is int-like
     mov eax, 60  # syscall 60 is exit
     syscall  # leave, kernel never returns
     ud2  # trap if exit ever returns
+# ---- Goal 3: everyday builtins + value-to-str ------------------------------------
+# New helpers borrow their inputs and return new owned references, like the
+# rest of the runtime. Iteration uses the generic protocol the for-loop
+# relies on: obj_len for the bound (aborts TypeError on non-iterables) plus
+# unpack_getitem for positional access (dicts yield keys, strs yield
+# one-char slices, ranges compute). Sorting and min/max reuse obj_lt/obj_gt,
+# so mixed-type errors abort TypeError there, like CPython. Empty min/max
+# abort ValueError; sum accumulates with int_add (TypeError/OverflowError).
+# enumerate/zip/reversed materialize fresh lists (not iterators): printing
+# them shows list contents, unlike CPython's <enumerate object ...> spelling.
+# str_of_value spells int/bool/None/str in str() mode (bare strs, decimal
+# ints, True/False/None words) and aborts TypeError otherwise; containers
+# are refused on purpose (documented divergence from CPython str()).
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl str_of_value
+.type str_of_value, @function
+str_of_value:  # rdi = borrowed value -> new owned str, or TypeError
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed value
+    lea rcx, [rip + aython_none]  # None singleton?
+    cmp rbx, rcx  # compare pointer against None
+    je str_of_none  # None spells as words below
+    lea rcx, [rip + aython_true]  # True singleton?
+    cmp rbx, rcx  # compare pointer against True
+    je str_of_true  # True spells as words below
+    lea rcx, [rip + aython_false]  # False singleton?
+    cmp rbx, rcx  # compare pointer against False
+    je str_of_false  # False spells as words below
+    mov rax, [rbx + 8]  # rax = value tag at offset 8
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare tag against str
+    je str_of_str  # strs return an owned ref to themselves
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare tag against int
+    je str_of_int  # ints spell decimal below
+    jmp abort_type  # lists/dicts/tuples/ranges abort TypeError here
+str_of_none:  # None -> "None"
+    lea rdi, [rip + word_none]  # source bytes for None
+    mov rsi, 4  # four bytes
+    call str_new  # copy into a fresh str
+    jmp str_of_ret  # join the exit
+str_of_true:  # True -> "True"
+    lea rdi, [rip + word_true]  # source bytes for True
+    mov rsi, 4  # four bytes
+    call str_new  # copy into a fresh str
+    jmp str_of_ret  # join the exit
+str_of_false:  # False -> "False"
+    lea rdi, [rip + word_false]  # source bytes for False
+    mov rsi, 5  # five bytes
+    call str_new  # copy into a fresh str
+    jmp str_of_ret  # join the exit
+str_of_str:  # str input: share it with one more owner
+    mov rdi, rbx  # arg = borrowed str
+    call aython_incref  # owned copy returns in rax
+    jmp str_of_ret  # join the exit
+str_of_int:  # int input: decimal spelling into a fresh str
+    mov rax, [rbx + 16]  # rax = raw int value
+    movabs rcx, 0x8000000000000000  # INT64_MIN cannot be negated
+    cmp rax, rcx  # check for that edge case
+    je str_of_intmin  # fixed spelling below
+    test rax, rax  # check for zero
+    jz str_of_zero  # single "0" below
+    xor r13d, r13d  # r13d = negative flag 0
+    test rax, rax  # check sign of value
+    jns str_of_digits_setup  # non-negative needs no negation
+    mov r13d, 1  # remember the minus sign
+    neg rax  # rax = absolute value (safe: not INT64_MIN)
+str_of_digits_setup:  # rax = absolute value, r13d = negative flag
+    sub rsp, 32  # scratch digit buffer (keeps 16-aligned: 48+32=80)
+    lea r12, [rsp + 32]  # r12 = buffer end, moves backwards
+str_of_digits_loop:  # one digit per trip, backwards
+    xor edx, edx  # clear high half for divide
+    mov ecx, 10  # divisor 10 for decimal
+    div rcx  # rax quotient, rdx remainder digit
+    add dl, 48  # turn 0-9 remainder into ASCII
+    dec r12  # step buffer pointer backwards
+    mov [r12], dl  # store newest digit
+    test rax, rax  # check if quotient is done
+    jnz str_of_digits_loop  # loop until no digits left
+    cmp r13d, 0  # negative?
+    je str_of_digits_finish  # no sign to add
+    dec r12  # make room for the minus sign
+    mov byte ptr [r12], 45  # 45 is ASCII dash
+str_of_digits_finish:  # r12 = spelling start, [rsp+32] = end
+    lea rax, [rsp + 32]  # rax = buffer end
+    sub rax, r12  # rax = spelling length
+    mov rsi, rax  # arg2 = length
+    mov rdi, r12  # arg1 = spelling start
+    call str_new  # copy into a fresh str
+    add rsp, 32  # drop the scratch buffer
+    jmp str_of_ret  # join the exit
+str_of_intmin:  # INT64_MIN has no negation: fixed spelling
+    lea rdi, [rip + str_int64min]  # source bytes for -9223372036854775808
+    mov rsi, 20  # twenty bytes
+    call str_new  # copy into a fresh str
+    jmp str_of_ret  # join the exit
+str_of_zero:  # zero spells as one byte
+    sub rsp, 16  # scratch slot for the "0" byte
+    mov byte ptr [rsp], 48  # 48 is ASCII 0
+    mov rdi, rsp  # arg1 = scratch byte
+    mov rsi, 1  # arg2 = length 1
+    call str_new  # copy into a fresh str
+    add rsp, 16  # drop the scratch slot
+str_of_ret:  # rax holds the new owned str
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl int_abs
+.type int_abs, @function
+int_abs:  # rdi = borrowed int-like -> new owned int abs, or TypeError
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed value
+    lea rcx, [rip + aython_true]  # True counts as 1
+    cmp rbx, rcx  # compare pointer against True
+    je int_abs_one  # abs(True) is int 1, not bool
+    lea rcx, [rip + aython_false]  # False counts as 0
+    cmp rbx, rcx  # compare pointer against False
+    je int_abs_zero  # abs(False) is int 0, not bool
+    mov rax, [rbx + 8]  # rax = value tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare tag against int
+    jne abort_type  # non-ints abort TypeError, like CPython
+    mov rax, [rbx + 16]  # rax = raw int value
+    test rax, rax  # check sign
+    jns int_abs_pos  # non-negative boxes directly
+    movabs rcx, 0x8000000000000000  # INT64_MIN has no negation
+    cmp rax, rcx  # check for that edge case
+    je abort_overflow  # abs(INT64_MIN) overflows, like int_neg
+    neg rax  # rax = absolute value
+int_abs_pos:  # rax = non-negative absolute value
+    mov rdi, rax  # arg = raw value for boxing
+    call int_new  # rax = new owned int (small values hit the cache)
+    jmp int_abs_ret  # join the exit
+int_abs_one:  # abs(True) is int 1
+    mov rdi, 1  # arg = raw value 1
+    call int_new  # box as int, not bool
+    jmp int_abs_ret  # join the exit
+int_abs_zero:  # abs(False) is int 0
+    xor edi, edi  # arg = raw value 0
+    call int_new  # box as int, not bool
+int_abs_ret:  # rax holds the new owned int
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned int in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl sum_of
+.type sum_of, @function
+sum_of:  # rdi = borrowed iterable, rsi = borrowed start -> new owned int sum
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] index, [rsp+8] element
+    mov rbx, rdi  # rbx keeps borrowed iterable
+    mov r12, rsi  # r12 keeps borrowed start
+    mov rdi, r12  # arg = start (helper borrows it)
+    call aython_incref  # own the accumulator seed
+    mov r13, rax  # r13 = owned accumulator (starts as start)
+    mov rdi, rbx  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r12, rax  # r12 = owned length object
+    mov r14, [r12 + 16]  # r14 = raw element count
+    mov rdi, r12  # arg = length object, to release
+    call aython_decref  # released; the count lives in r14 now
+    xor r15d, r15d  # r15d zeroes raw index i
+    jmp sum_of_test  # enter the accumulation loop
+sum_of_loop:  # accumulate element i
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned index box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element i (keys for dicts)
+    mov [rsp + 8], rax  # park owned element
+    mov rdi, r13  # arg1 = accumulator (helper borrows it)
+    mov rsi, [rsp + 8]  # arg2 = element (helper borrows it)
+    call int_add  # rax = new owned sum (aborts TypeError/OverflowError)
+    mov r12, rax  # r12 = new accumulator
+    mov rdi, r13  # arg = old accumulator, to release
+    call aython_decref  # released; the sum lives in r12 now
+    mov rdi, [rsp + 8]  # arg = owned element, to release
+    call aython_decref  # released; the sum keeps its own value
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    mov r13, r12  # accumulator advances to the new sum
+    inc r15  # advance raw index
+sum_of_test:  # loop while i < count
+    cmp r15, r14  # compare index against count
+    jl sum_of_loop  # accumulate the next element
+    mov rax, r13  # rax = owned total (start when empty)
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned int in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl min_of
+.type min_of, @function
+min_of:  # rdi = borrowed iterable -> new owned smallest element, or ValueError
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] index, [rsp+8] element
+    mov rbx, rdi  # rbx keeps borrowed iterable
+    mov rdi, rbx  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r12, rax  # r12 = owned length object
+    mov r14, [r12 + 16]  # r14 = raw element count
+    mov rdi, r12  # arg = length object, to release
+    call aython_decref  # released; the count lives in r14 now
+    test r14, r14  # empty iterable?
+    jz abort_value  # min() of empty aborts ValueError, like CPython
+    xor edi, edi  # arg = raw index 0 for the seed element
+    call int_new  # rax = new owned zero box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element 0 (the seed best)
+    mov r13, rax  # r13 = owned best so far
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    mov r15, 1  # r15 = raw index 1 (next challenger)
+    jmp min_of_test  # enter the comparison loop
+min_of_loop:  # test element i against the best
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned index box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element i
+    mov [rsp + 8], rax  # park owned challenger
+    mov rdi, [rsp + 8]  # arg1 = challenger (helper borrows it)
+    mov rsi, r13  # arg2 = best so far (helper borrows it)
+    call obj_lt  # rax = owned True iff challenger < best
+    lea rcx, [rip + aython_true]  # True address for the test
+    cmp rax, rcx  # check whether the challenger wins
+    mov rdi, rax  # arg = owned bool, to release either way
+    jne min_of_keep  # not smaller: keep the old best
+    call aython_decref  # release owned True from the winning compare
+    mov rdi, r13  # arg = old best, to release
+    call aython_decref  # released; the challenger takes its place
+    mov rax, [rsp + 8]  # rax = owned challenger
+    mov r13, rax  # best advances to the challenger (no extra incref)
+    jmp min_of_next  # join the index cleanup
+min_of_keep:  # challenger loses: drop it, keep the best
+    call aython_decref  # release owned False from the losing compare
+    mov rdi, [rsp + 8]  # arg = owned challenger, to release
+    call aython_decref  # released; the best survives
+min_of_next:  # index cleanup shared by both paths
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    inc r15  # advance raw index
+min_of_test:  # loop while i < count
+    cmp r15, r14  # compare index against count
+    jl min_of_loop  # test the next challenger
+    mov rax, r13  # rax = owned smallest element
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned element in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl max_of
+.type max_of, @function
+max_of:  # rdi = borrowed iterable -> new owned largest element, or ValueError
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] index, [rsp+8] element
+    mov rbx, rdi  # rbx keeps borrowed iterable
+    mov rdi, rbx  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r12, rax  # r12 = owned length object
+    mov r14, [r12 + 16]  # r14 = raw element count
+    mov rdi, r12  # arg = length object, to release
+    call aython_decref  # released; the count lives in r14 now
+    test r14, r14  # empty iterable?
+    jz abort_value  # max() of empty aborts ValueError, like CPython
+    xor edi, edi  # arg = raw index 0 for the seed element
+    call int_new  # rax = new owned zero box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element 0 (the seed best)
+    mov r13, rax  # r13 = owned best so far
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    mov r15, 1  # r15 = raw index 1 (next challenger)
+    jmp max_of_test  # enter the comparison loop
+max_of_loop:  # test element i against the best
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned index box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element i
+    mov [rsp + 8], rax  # park owned challenger
+    mov rdi, [rsp + 8]  # arg1 = challenger (helper borrows it)
+    mov rsi, r13  # arg2 = best so far (helper borrows it)
+    call obj_gt  # rax = owned True iff challenger > best
+    lea rcx, [rip + aython_true]  # True address for the test
+    cmp rax, rcx  # check whether the challenger wins
+    mov rdi, rax  # arg = owned bool, to release either way
+    jne max_of_keep  # not greater: keep the old best
+    call aython_decref  # release owned True from the winning compare
+    mov rdi, r13  # arg = old best, to release
+    call aython_decref  # released; the challenger takes its place
+    mov rax, [rsp + 8]  # rax = owned challenger
+    mov r13, rax  # best advances to the challenger (no extra incref)
+    jmp max_of_next  # join the index cleanup
+max_of_keep:  # challenger loses: drop it, keep the best
+    call aython_decref  # release owned False from the losing compare
+    mov rdi, [rsp + 8]  # arg = owned challenger, to release
+    call aython_decref  # released; the best survives
+max_of_next:  # index cleanup shared by both paths
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    inc r15  # advance raw index
+max_of_test:  # loop while i < count
+    cmp r15, r14  # compare index against count
+    jl max_of_loop  # test the next challenger
+    mov rax, r13  # rax = owned largest element
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned element in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl sorted_new
+.type sorted_new, @function
+sorted_new:  # rdi = borrowed iterable -> new owned sorted list
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] index, [rsp+8] element (copy phase only)
+    mov rbx, rdi  # rbx keeps borrowed iterable
+    mov rdi, rbx  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r12, rax  # r12 = owned length object
+    mov r14, [r12 + 16]  # r14 = raw element count
+    mov rdi, r12  # arg = length object, to release
+    call aython_decref  # released; the count lives in r14 now
+    call list_new  # rax = new owned empty result list
+    mov r13, rax  # r13 = owned result list
+    xor r15d, r15d  # r15d zeroes raw index i for the copy
+    jmp sorted_copy_test  # enter the copy loop
+sorted_copy_loop:  # copy element i into the result
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned index box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element i (keys for dicts)
+    mov [rsp + 8], rax  # park owned element
+    mov rdi, r13  # arg1 = result list (helper borrows it)
+    mov rsi, [rsp + 8]  # arg2 = element (helper takes its own incref)
+    call list_append  # result grows by one
+    mov rdi, [rsp + 8]  # arg = owned element, to release
+    call aython_decref  # released; the result keeps its own incref
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    inc r15  # advance raw index
+sorted_copy_test:  # loop while i < count
+    cmp r15, r14  # compare index against count
+    jl sorted_copy_loop  # copy the next element
+    add rsp, 16  # drop the copy scratch slots (sort needs no boxing)
+    mov r12, 1  # r12 = outer index i, starting at 1
+    jmp sorted_outer_test  # enter the insertion sort
+sorted_outer_loop:  # insert element i into the sorted prefix
+    mov rax, [r13 + 32]  # rax = items buffer base (stable: no appends now)
+    mov rbx, [rax + r12*8]  # rbx = borrowed key at position i
+    mov r15, r12  # r15 = inner index j, starting at i - 1
+    dec r15  # j = i - 1
+    jmp sorted_inner_test  # enter the shift loop
+sorted_inner_loop:  # shift buf[j] right while key < buf[j]
+    mov rax, [r13 + 32]  # rax = items buffer base (stable, kept simple)
+    mov rsi, [rax + r15*8]  # rsi = borrowed buf[j]
+    mov rdi, rbx  # arg1 = borrowed key
+    call obj_lt  # rax = owned True iff key < buf[j] (aborts TypeError)
+    lea rcx, [rip + aython_true]  # True address for the test
+    cmp rax, rcx  # check whether the key wins
+    mov rdi, rax  # arg = owned bool, to release either way
+    jne sorted_inner_done_false  # not smaller: stop shifting
+    call aython_decref  # release owned True from the winning compare
+    mov rax, [r13 + 32]  # rax reloads items base (calls clobbered it)
+    mov rcx, [rax + r15*8]  # rcx = buf[j] pointer
+    mov [rax + r15*8 + 8], rcx  # buf[j+1] takes it (no refcount move)
+    dec r15  # move to the next position left
+    jmp sorted_inner_test  # test the next pair
+sorted_inner_done_false:  # key belongs here: stop shifting
+    call aython_decref  # release owned False from the losing compare
+    jmp sorted_inner_done  # join the placement
+sorted_inner_test:  # loop while j >= 0
+    cmp r15, 0  # check inner index against zero
+    jge sorted_inner_loop  # test the next pair leftwards
+sorted_inner_done:  # place the key at j + 1
+    mov rax, [r13 + 32]  # rax = items buffer base
+    lea rcx, [r15 + 1]  # rcx = placement index j + 1
+    mov [rax + rcx*8], rbx  # buf[j+1] takes the key (no refcount move)
+    inc r12  # advance outer index
+sorted_outer_test:  # loop while i < count
+    cmp r12, r14  # compare outer index against count
+    jl sorted_outer_loop  # insert the next element
+    mov rax, r13  # rax = owned sorted result list
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned sorted list in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl enumerate_new
+.type enumerate_new, @function
+enumerate_new:  # rdi = borrowed iterable, rsi = borrowed start -> new owned list of pairs
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 32  # scratch: [rsp] pos index, [rsp+8] elem, [rsp+16] counter, [rsp+24] tuple
+    mov rbx, rdi  # rbx keeps borrowed iterable
+    mov r12, rsi  # r12 keeps borrowed start
+    mov rax, [r12 + 8]  # rax = start tag at offset 8
+    lea rcx, [rip + type_int]  # int starts pass
+    cmp rax, rcx  # compare start tag against int
+    je enumerate_start_have  # plain int start, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like arithmetic
+    cmp rax, rcx  # compare start tag against bool
+    jne abort_type  # non-int starts are a TypeError, like CPython
+enumerate_start_have:  # start is int-like
+    mov r13, [r12 + 16]  # r13 = raw start value
+    mov rdi, rbx  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r12, rax  # r12 = owned length object (start dead: value lives in r13)
+    mov r14, [r12 + 16]  # r14 = raw element count
+    mov rdi, r12  # arg = length object, to release
+    call aython_decref  # released; the count lives in r14 now
+    call list_new  # rax = new owned empty result list
+    mov r12, rax  # r12 = owned result list
+    xor r15d, r15d  # r15d zeroes raw position i
+    jmp enumerate_test  # enter the pairing loop
+enumerate_loop:  # pair position i with its element
+    mov rdi, r15  # arg = raw position value
+    call int_new  # rax = new owned position box
+    mov [rsp], rax  # park owned position index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed position
+    call unpack_getitem  # rax = new owned element i
+    mov [rsp + 8], rax  # park owned element
+    mov rax, r13  # rax = raw start value
+    add rax, r15  # rax = counter = start + i
+    jo abort_overflow  # absurd starts overflow instead of wrapping
+    mov rdi, rax  # arg = raw counter value
+    call int_new  # rax = new owned counter box
+    mov [rsp + 16], rax  # park owned counter
+    call tuple_new  # rax = new owned empty pair
+    mov [rsp + 24], rax  # park owned pair
+    mov rdi, [rsp + 24]  # arg1 = pair (helper borrows it)
+    mov rsi, [rsp + 16]  # arg2 = counter (helper takes its own incref)
+    call tuple_append  # pair grows to [counter]
+    mov rdi, [rsp + 16]  # arg = owned counter, to release
+    call aython_decref  # released; the pair keeps its own incref
+    mov rdi, [rsp + 24]  # arg1 = pair (helper borrows it)
+    mov rsi, [rsp + 8]  # arg2 = element (helper takes its own incref)
+    call tuple_append  # pair grows to [counter, element]
+    mov rdi, [rsp + 8]  # arg = owned element, to release
+    call aython_decref  # released; the pair keeps its own incref
+    mov rdi, r12  # arg1 = result list (helper borrows it)
+    mov rsi, [rsp + 24]  # arg2 = pair (helper takes its own incref)
+    call list_append  # result grows by one pair
+    mov rdi, [rsp + 24]  # arg = owned pair, to release
+    call aython_decref  # released; the result keeps its own incref
+    mov rdi, [rsp]  # arg = owned position index, to release
+    call aython_decref  # single-use index freed here
+    inc r15  # advance raw position
+enumerate_test:  # loop while i < count
+    cmp r15, r14  # compare position against count
+    jl enumerate_loop  # pair the next element
+    mov rax, r12  # rax = owned list of pairs
+    add rsp, 32  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned enumerate list in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl zip_new
+.type zip_new, @function
+zip_new:  # rdi/rsi = borrowed iterables -> new owned list of 2-tuples
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 32  # scratch: [rsp] index, [rsp+8] a-elem, [rsp+16] b-elem, [rsp+24] tuple
+    mov rbx, rdi  # rbx keeps borrowed first iterable
+    mov r12, rsi  # r12 keeps borrowed second iterable
+    mov rdi, rbx  # arg = first iterable (helper borrows it)
+    call obj_len  # rax = new owned first length (aborts TypeError)
+    mov r13, rax  # r13 = owned first length object
+    mov r14, [r13 + 16]  # r14 = raw first count
+    mov rdi, r13  # arg = first length, to release
+    call aython_decref  # released; the count lives in r14 now
+    mov rdi, r12  # arg = second iterable (helper borrows it)
+    call obj_len  # rax = new owned second length (aborts TypeError)
+    mov r13, rax  # r13 = owned second length object
+    mov rax, [r13 + 16]  # rax = raw second count
+    cmp r14, rax  # which run is shorter?
+    cmova r14, rax  # r14 = shared pair count (stops at the shortest)
+    mov rdi, r13  # arg = second length, to release
+    call aython_decref  # released; the count lives in r14 now
+    call list_new  # rax = new owned empty result list
+    mov r13, rax  # r13 = owned result list
+    xor r15d, r15d  # r15d zeroes raw index i
+    jmp zip_test  # enter the pairing loop
+zip_loop:  # pair position i from both sides
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned index box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = first iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element from the first side
+    mov [rsp + 8], rax  # park owned first element
+    mov rdi, r12  # arg1 = second iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element from the second side
+    mov [rsp + 16], rax  # park owned second element
+    call tuple_new  # rax = new owned empty pair
+    mov [rsp + 24], rax  # park owned pair
+    mov rdi, [rsp + 24]  # arg1 = pair (helper borrows it)
+    mov rsi, [rsp + 8]  # arg2 = first element (helper takes its own incref)
+    call tuple_append  # pair grows to [first]
+    mov rdi, [rsp + 8]  # arg = owned first element, to release
+    call aython_decref  # released; the pair keeps its own incref
+    mov rdi, [rsp + 24]  # arg1 = pair (helper borrows it)
+    mov rsi, [rsp + 16]  # arg2 = second element (helper takes its own incref)
+    call tuple_append  # pair grows to [first, second]
+    mov rdi, [rsp + 16]  # arg = owned second element, to release
+    call aython_decref  # released; the pair keeps its own incref
+    mov rdi, r13  # arg1 = result list (helper borrows it)
+    mov rsi, [rsp + 24]  # arg2 = pair (helper takes its own incref)
+    call list_append  # result grows by one pair
+    mov rdi, [rsp + 24]  # arg = owned pair, to release
+    call aython_decref  # released; the result keeps its own incref
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    inc r15  # advance raw index
+zip_test:  # loop while i < shared count
+    cmp r15, r14  # compare index against count
+    jl zip_loop  # pair the next position
+    mov rax, r13  # rax = owned list of pairs
+    add rsp, 32  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned zip list in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl reversed_new
+.type reversed_new, @function
+reversed_new:  # rdi = borrowed iterable -> new owned reversed list
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] index, [rsp+8] element
+    mov rbx, rdi  # rbx keeps borrowed iterable
+    mov rdi, rbx  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r12, rax  # r12 = owned length object
+    mov r14, [r12 + 16]  # r14 = raw element count
+    mov rdi, r12  # arg = length object, to release
+    call aython_decref  # released; the count lives in r14 now
+    call list_new  # rax = new owned empty result list
+    mov r13, rax  # r13 = owned result list
+    mov r15, r14  # r15 = raw cursor starting at count
+    dec r15  # cursor = count - 1 (last valid position)
+    jmp reversed_test  # enter the backwards walk
+reversed_loop:  # copy position cursor into the result
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned index box
+    mov [rsp], rax  # park owned index
+    mov rdi, rbx  # arg1 = iterable (helper borrows it)
+    mov rsi, [rsp]  # arg2 = borrowed index
+    call unpack_getitem  # rax = new owned element at cursor
+    mov [rsp + 8], rax  # park owned element
+    mov rdi, r13  # arg1 = result list (helper borrows it)
+    mov rsi, [rsp + 8]  # arg2 = element (helper takes its own incref)
+    call list_append  # result grows by one (reversed order)
+    mov rdi, [rsp + 8]  # arg = owned element, to release
+    call aython_decref  # released; the result keeps its own incref
+    mov rdi, [rsp]  # arg = owned index, to release
+    call aython_decref  # single-use index freed here
+    dec r15  # move the cursor one step left
+reversed_test:  # loop while cursor >= 0
+    cmp r15, 0  # check cursor against zero
+    jge reversed_loop  # copy the next position leftwards
+    mov rax, r13  # rax = owned reversed result list (empty when input empty)
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned reversed list in rax
 
 # ---- _start -------------------------------------------------------------------------------
 # Kernel entry: mmap the 64 MiB arena, stash the kernel's argc/argv for

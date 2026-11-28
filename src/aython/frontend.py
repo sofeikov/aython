@@ -16,13 +16,21 @@ tuple-of-names unpacked per element), ``try``/``except`` (no ``else`` or
 with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
 int/bool/None constants, ASCII-only ``str`` literals, ``List``,
-``Tuple``, and ``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp``
+``Tuple``, and ``Dict`` displays, list/dict comprehensions with one
+``for`` plus optional ``if`` filters (desugared to ``for`` +
+``append``/setitem), ``f"..."`` strings with plain ``{expr}``
+interpolation over int/str/bool/None (no conversions or format specs),
+``BinOp`` (``+ - * // %``), ``UnaryOp``
 (``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
-``argv``/``exit``/methods
+``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
+``zip``/``reversed``, methods
 (``str``: ``split``/``join``/``find``/``replace``/``strip``;
+``Name`` loads, and calls to ``print``/``len``/``range``/``sorted``/
+``min``/``max``/``sum``/``abs``/``enumerate``/``zip``/``reversed``,
+methods (``str``: ``split``/``join``/``find``/``replace``/``strip``;
 ``list``: ``append``/``extend``/``pop``/``remove``; ``dict``:
 ``get``/``pop``/``keys``/``values``/``items``/``update``/
 ``setdefault``) or to a user-defined function.
@@ -392,8 +400,14 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
         _check_call(node, variables, funcs, scope)
     elif isinstance(node, ast.BoolOp):
         _check_boolop(node, variables, funcs, scope)
-    elif isinstance(node, (ast.Dict, ast.DictComp)):
-        raise _unsupported("dict literal")
+    elif isinstance(node, ast.ListComp):
+        _check_listcomp(node, variables, funcs, scope)
+    elif isinstance(node, ast.DictComp):
+        _check_dictcomp(node, variables, funcs, scope)
+    elif isinstance(node, ast.JoinedStr):
+        _check_joinedstr(node, variables, funcs, scope)
+    elif isinstance(node, ast.FormattedValue):
+        raise _unsupported("f-string placeholder outside f-string")
     elif isinstance(node, ast.Set):
         raise _unsupported("set literal")
     elif isinstance(node, ast.Tuple):
@@ -403,8 +417,8 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
         raise _unsupported("starred expression")
     elif isinstance(node, ast.IfExp):
         raise _unsupported("if expression")
-    elif isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp)):
-        raise _unsupported("comprehension")
+    elif isinstance(node, (ast.GeneratorExp, ast.SetComp)):
+        raise _unsupported("comprehension (only list/dict comprehensions supported)")
     elif isinstance(node, ast.Attribute):
         raise _unsupported("attribute access (only a.append(v) calls allowed)")
     elif isinstance(node, ast.NamedExpr):
@@ -618,13 +632,18 @@ def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict
 
 
 def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a call to ``print``/``len``/``range``/``read_file``/``argv``/``exit``/methods or a user function.
+    """Validate a call to print/len/range/read_file/argv/exit, everyday builtins, methods, or a user function.
 
     Arity is checked at runtime (the callee compares the passed count
     and aborts ``TypeError``), so this only validates that every
     argument is a supported expression. Method calls accept any
     receiver type here; a method on the wrong kind of object aborts
     ``TypeError`` at runtime, like calling ``"s".append`` would.
+    Everyday builtins (``sorted``/``min``/``max``/``sum``/``abs``/
+    ``enumerate``/``zip``/``reversed``) take only positional arguments;
+    keyword forms are refused like all other calls, and multi-arg
+    ``min``/``max`` plus ``sorted`` key/reverse are refused (iterable
+    form only, documented).
 
     Args:
         node: The ``Call`` node; keyword arguments are never admitted.
@@ -668,6 +687,17 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
         return
+    if isinstance(func, ast.Name) and func.id in BUILTIN_ARITIES:
+        low, high = BUILTIN_ARITIES[func.id]
+        if not low <= len(node.args) <= high:
+            if low == high:
+                wanted = f"exactly {low} argument{'s' if low != 1 else ''}"
+            else:
+                wanted = f"{low} to {high} arguments"
+            raise _unsupported(f"{func.id} arity ({wanted})")
+        for argument in node.args:
+            check_expr(argument, variables, funcs, scope)
+        return
     if isinstance(func, ast.Name) and func.id in funcs:
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
@@ -678,6 +708,23 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
     if isinstance(func, ast.Name):
         raise _unsupported(f"call {func.id}")
     raise _unsupported(f"call {type(func).__name__}")
+
+
+# Everyday builtins with their admitted positional-argument counts, as
+# (minimum, maximum) pairs. sorted/min/max/abs/reversed take exactly one
+# iterable; sum/enumerate take an optional second (start); zip takes
+# exactly two iterables (multi-arg min/max, sorted key/reverse, zip 0/1/3+
+# and enumerate/reversed extra args are refused, documented).
+BUILTIN_ARITIES: dict[str, tuple[int, int]] = {
+    "sorted": (1, 1),
+    "min": (1, 1),
+    "max": (1, 1),
+    "sum": (1, 2),
+    "abs": (1, 1),
+    "enumerate": (1, 2),
+    "zip": (2, 2),
+    "reversed": (1, 1),
+}
 
 
 # Method names with their admitted positional-argument counts, as
@@ -735,6 +782,151 @@ def _check_method_call(
     check_expr(func.value, variables, funcs, scope)
     for argument in node.args:
         check_expr(argument, variables, funcs, scope)
+
+
+def _has_nested_comp(node: ast.AST) -> bool:
+    """Decide whether a subtree holds a nested comprehension.
+
+    Args:
+        node: Root of the subtree to inspect (elt, iter, or condition).
+
+    Returns:
+        True when the subtree contains a ``ListComp``, ``DictComp``,
+        ``GeneratorExp``, or ``SetComp`` anywhere inside.
+    """
+    for child in ast.walk(node):
+        if isinstance(child, (ast.ListComp, ast.DictComp, ast.GeneratorExp, ast.SetComp)):
+            return True
+    return False
+
+
+def _check_comp_target(target: ast.expr, variables: list[str]) -> list[str]:
+    """Validate a comprehension target, returning its bound names.
+
+    Args:
+        target: The ``for`` target; a plain ``Name`` or a flat tuple of
+            plain ``Name`` nodes, like the ``for`` statement target.
+        variables: Ordered accumulator of variable names; extended with
+            any new target names.
+
+    Returns:
+        The target names in order.
+
+    Raises:
+        FrontendError: On non-name or nested targets.
+    """
+    if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
+        _remember(variables, target.id)
+        return [target.id]
+    if isinstance(target, ast.Tuple) and isinstance(target.ctx, ast.Store):
+        names = _check_unpack_target(target)
+        for name in names:
+            _remember(variables, name)
+        return names
+    raise _unsupported("comprehension target (plain name or tuple of names only)")
+
+
+def _check_listcomp(node: ast.ListComp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a list comprehension with one ``for`` plus ``if`` filters.
+
+    The single generator desugars to the existing ``for`` plus
+    ``append`` in codegen. Multiple generators, async generators, and
+    nested comprehensions are refused. The target shares the enclosing
+    scope (it leaks, like a ``for`` target), unlike CPython's isolated
+    comprehension scope, which is documented.
+
+    Args:
+        node: The ``ListComp`` node with elt and one generator.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On multiple generators, async loops, nested
+            comprehensions, or bad targets.
+    """
+    if len(node.generators) != 1:
+        raise _unsupported("multiple comprehension generators (single for only)")
+    gen = node.generators[0]
+    if gen.is_async:
+        raise _unsupported("async comprehension")
+    if _has_nested_comp(gen.iter) or _has_nested_comp(node.elt):
+        raise _unsupported("nested comprehension (comprehensions do not nest)")
+    for cond in gen.ifs:
+        if _has_nested_comp(cond):
+            raise _unsupported("nested comprehension (comprehensions do not nest)")
+    check_expr(gen.iter, variables, funcs, scope)
+    _check_comp_target(gen.target, variables)
+    for cond in gen.ifs:
+        check_expr(cond, variables, funcs, scope)
+    check_expr(node.elt, variables, funcs, scope)
+
+
+def _check_dictcomp(node: ast.DictComp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a dict comprehension with one ``for`` plus ``if`` filters.
+
+    The single generator desugars to the existing ``for`` plus
+    setitem in codegen. The same single-``for``, no-nesting, shared-scope
+    rules as list comprehensions apply here.
+
+    Args:
+        node: The ``DictComp`` node with key, value, and one generator.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On multiple generators, async loops, nested
+            comprehensions, or bad targets.
+    """
+    if len(node.generators) != 1:
+        raise _unsupported("multiple comprehension generators (single for only)")
+    gen = node.generators[0]
+    if gen.is_async:
+        raise _unsupported("async comprehension")
+    if _has_nested_comp(gen.iter) or _has_nested_comp(node.key) or _has_nested_comp(node.value):
+        raise _unsupported("nested comprehension (comprehensions do not nest)")
+    for cond in gen.ifs:
+        if _has_nested_comp(cond):
+            raise _unsupported("nested comprehension (comprehensions do not nest)")
+    check_expr(gen.iter, variables, funcs, scope)
+    _check_comp_target(gen.target, variables)
+    for cond in gen.ifs:
+        check_expr(cond, variables, funcs, scope)
+    check_expr(node.key, variables, funcs, scope)
+    check_expr(node.value, variables, funcs, scope)
+
+
+def _check_joinedstr(node: ast.JoinedStr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate an ``f"..."`` string with plain ``{expr}`` interpolation.
+
+    Literal chunks must be ASCII-only, like all string literals.
+    Placeholders admit no conversion (``!r``/``!s``/``!a``) and no format
+    spec (``:.2f``); both are refused. The inner expression may be any
+    supported expression; at runtime only int/str/bool/None spell to a
+    string (other types abort ``TypeError``, a documented divergence
+    from CPython ``str()``).
+
+    Args:
+        node: The ``JoinedStr`` node with literal and placeholder parts.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On conversions, format specs, or bad parts.
+    """
+    for part in node.values:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            _check_constant(part)
+        elif isinstance(part, ast.FormattedValue):
+            if part.conversion != -1:
+                raise _unsupported("f-string conversion (no !r/!s/!a)")
+            if part.format_spec is not None:
+                raise _unsupported("f-string format spec (no :...)")
+            check_expr(part.value, variables, funcs, scope)
+        else:
+            raise _unsupported(f"f-string part {type(part).__name__}")
 
 
 def _check_delete(node: ast.Delete, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -802,7 +994,7 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
             raise _unsupported("def argument annotation")
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
-    if node.name in ("print", "len", "range", "read_file", "argv", "exit"):
+    if node.name in ("print", "len", "range", "read_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
         raise _unsupported(f"def {node.name} (builtin name)")
     funcs[node.name] = [arg.arg for arg in node.args.args]
 
