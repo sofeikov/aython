@@ -204,8 +204,8 @@ expression.
 
 `import` and `from` parse everywhere a simple statement can start
 (top level, indented suites, same-line suites, and — syntactically —
-function bodies, where the frontend later refuses them as
-module-level-only). `.Pimport` and `.Pfrom` share one alias loop over
+function bodies, where the frontend inlines them at the import point
+(from-bindings become locals; nested defs still refuse)). `.Pimport` and `.Pfrom` share one alias loop over
 the temp stack: each alias is a `NAME` leaf or an `AS` node (tag 47)
 wrapping the module and local leaves, collected into an `IMPORT`
 node (tag 48) or a `FROM` node (tag 49, module leaf first). `.Pfrom`
