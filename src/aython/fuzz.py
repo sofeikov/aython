@@ -182,7 +182,7 @@ class Fuzzer:
             if env.ints and r.random() < 0.5:
                 return r.choice(env.ints)
             return str(r.randint(INT_LO, INT_HI))
-        op = r.choice(["+", "-", "*", "//", "%"])
+        op = r.choice(["+", "-", "*", "//", "%", "|", "&", "^"])
         left = self.int_expr(env, depth - 1)
         if op in ("//", "%"):
             right = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))
@@ -1174,8 +1174,11 @@ class Fuzzer:
         ``in``/``==``/subset verdict, length, and pop target is known.
         ``pop`` only fires on singletons (the result is deterministic
         there and the statement form drops it); ``remove`` only fires on
-        present members, while ``discard`` takes anything. Difference
-        assigns a fresh tracked set. Order-observable output (``print``
+        present members, while ``discard`` takes anything. Derived sets
+        (difference, union, intersection, symmetric difference via
+        operators or methods, all with set operands only so tracking
+        stays exact) assign fresh tracked sets; ``update`` mutates in
+        place. Order-observable output (``print``
         of the set itself) only ever covers deterministic-hash members.
 
         Args:
@@ -1198,7 +1201,7 @@ class Fuzzer:
             return [f"{name} = {{{elts}}}" if elts else f"{name} = {{0}} - {{0}}"]
         name = r.choice(sorted(env.sets))
         cur = env.sets[name]
-        choices = ["add", "discard", "remove", "pop", "len", "contains", "eq", "subset", "diff", "print"]
+        choices = ["add", "discard", "remove", "pop", "len", "contains", "eq", "subset", "diff", "unionop", "isectop", "symdiffop", "union", "isect", "sdiff", "ssymdiff", "update", "issub", "issuper", "print"]
         if cur and self._set_ints_only(cur):
             choices += ["sorted", "minmax", "sum"]
         op = r.choice(choices)
@@ -1240,6 +1243,65 @@ class Fuzzer:
             if scope is not None:
                 scope.append(fresh)
             return [f"{fresh} = {name} - {other}"]
+        if op == "unionop" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) | env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name} | {other}"]
+        if op == "isectop" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) & env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name} & {other}"]
+        if op == "symdiffop" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) ^ env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name} ^ {other}"]
+        if op == "union" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) | env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name}.union({other})"]
+        if op == "isect" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) & env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name}.intersection({other})"]
+        if op == "sdiff" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) - env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name}.difference({other})"]
+        if op == "ssymdiff" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) ^ env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name}.symmetric_difference({other})"]
+        if op == "update" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            cur.update(env.sets[other])
+            return [f"{name}.update({other})"]
+        if op == "issub" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            return [f"print(({name}.issubset({other})))"]
+        if op == "issuper" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            return [f"print(({name}.issuperset({other})))"]
         if op == "print":
             return [f"print({name})"]
         if op == "sorted":

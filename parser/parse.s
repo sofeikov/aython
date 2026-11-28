@@ -846,6 +846,12 @@ s_floordiv:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "//"  # floor-divide spelling
 s_pct:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "%"  # percent spelling
+s_pipe:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "|"  # pipe spelling
+s_caret:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "^"  # caret spelling
+s_amp:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "&"  # ampersand spelling
 s_not:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "not"  # not spelling
 s_and:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -1801,7 +1807,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     push r13  # r13d keeps the operator id
     push r14  # r14 keeps the left node
     push r15  # r15 keeps the right node
-    call .Padd  # rax = left, rdx = cursor past it
+    call .Pbor  # rax = left, rdx = cursor past it
     test rax, rax  # left refused?
     jz .Pcmp_fail  # yes: unwind with 0
     mov r14, rax  # r14 = left node
@@ -1815,7 +1821,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov r13d, eax  # r13d = operator id
     add rbx, rdx  # rbx = cursor past the operator
     mov rdi, rbx  # rdi = cursor for the right side
-    call .Padd  # rax = right, rdx = cursor past it
+    call .Pbor  # rax = right, rdx = cursor past it
     test rax, rax  # right refused?
     jz .Pcmp_fail  # yes: unwind with 0
     mov r15, rax  # r15 = right node
@@ -1923,6 +1929,168 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbp  # restore rbp
     ret  # back to the caller with the sum
 .Padd_fail:  # a sub-parse refused: rax = 0, rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back up the chain with 0 (rdx untouched)
+.Pbor:  # parse | chains at rdi (left-associative, looser than ^)
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # r13d keeps the operator id
+    push r14  # r14 keeps the left node
+    push r15  # r15 keeps the right node
+    call .Pbxor  # rax = left, rdx = cursor past it
+    test rax, rax  # left refused?
+    jz .Pbor_fail  # yes: unwind with 0
+    mov r14, rax  # r14 = left node
+    mov rbx, rdx  # rbx = cursor after the left side
+.Pbor_loop:  # check for one more |-term at rbx
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pbor_done  # no: the chain ends here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pbor_done  # no: the chain ends here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x7c  # "|" ?
+    jne .Pbor_done  # no: the chain ends here
+    mov r13d, 7  # r13d = aux id 7 for |
+.Pbor_term:  # r13d holds the aux id: parse the next term
+    lea rdi, [rbx + 32]  # rdi = cursor past the operator
+    call .Pbxor  # rax = right, rdx = cursor past it
+    test rax, rax  # right refused?
+    jz .Pbor_fail  # yes: unwind with 0
+    mov r15, rax  # r15 = right node
+    mov rbx, rdx  # rbx = cursor after the right side
+    mov esi, [r14 + 8]  # esi = left line (low half of info)
+    mov rdi, 20  # rdi = tag BINOP
+    mov edx, r13d  # rdx = aux operator id
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = BINOP node (clobbers rdi/rsi/rdx/rcx only)
+    mov [rax + 24], r14  # child 0 = left
+    mov [rax + 32], r15  # child 1 = right
+    mov r14, rax  # r14 = combined left side
+    jmp .Pbor_loop  # check for one more term
+.Pbor_done:  # chain complete: r14 holds the union, rbx the cursor
+    mov rax, r14  # rax = the union node
+    mov rdx, rbx  # rdx = cursor after the last term
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the union
+.Pbor_fail:  # a sub-parse refused: rax = 0, rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back up the chain with 0 (rdx untouched)
+.Pbxor:  # parse ^ chains at rdi (left-associative, tighter than |)
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # r13d keeps the operator id
+    push r14  # r14 keeps the left node
+    push r15  # r15 keeps the right node
+    call .Pband  # rax = left, rdx = cursor past it
+    test rax, rax  # left refused?
+    jz .Pbxor_fail  # yes: unwind with 0
+    mov r14, rax  # r14 = left node
+    mov rbx, rdx  # rbx = cursor after the left side
+.Pbxor_loop:  # check for one more ^-term at rbx
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pbxor_done  # no: the chain ends here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pbxor_done  # no: the chain ends here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x5e  # "^"?
+    jne .Pbxor_done  # no: the chain ends here
+    mov r13d, 8  # r13d = aux id 8 for ^
+.Pbxor_term:  # r13d holds the aux id: parse the next term
+    lea rdi, [rbx + 32]  # rdi = cursor past the operator
+    call .Pband  # rax = right, rdx = cursor past it
+    test rax, rax  # right refused?
+    jz .Pbxor_fail  # yes: unwind with 0
+    mov r15, rax  # r15 = right node
+    mov rbx, rdx  # rbx = cursor after the right side
+    mov esi, [r14 + 8]  # esi = left line (low half of info)
+    mov rdi, 20  # rdi = tag BINOP
+    mov edx, r13d  # rdx = aux operator id
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = BINOP node (clobbers rdi/rsi/rdx/rcx only)
+    mov [rax + 24], r14  # child 0 = left
+    mov [rax + 32], r15  # child 1 = right
+    mov r14, rax  # r14 = combined left side
+    jmp .Pbxor_loop  # check for one more term
+.Pbxor_done:  # chain complete: r14 holds the node, rbx the cursor
+    mov rax, r14  # rax = the combined node
+    mov rdx, rbx  # rdx = cursor after the last term
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the node
+.Pbxor_fail:  # a sub-parse refused: rax = 0, rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back up the chain with 0 (rdx untouched)
+.Pband:  # parse & chains at rdi (left-associative, tighter than ^)
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # r13d keeps the operator id
+    push r14  # r14 keeps the left node
+    push r15  # r15 keeps the right node
+    call .Padd  # rax = left, rdx = cursor past it
+    test rax, rax  # left refused?
+    jz .Pband_fail  # yes: unwind with 0
+    mov r14, rax  # r14 = left node
+    mov rbx, rdx  # rbx = cursor after the left side
+.Pband_loop:  # check for one more &-term at rbx
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pband_done  # no: the chain ends here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pband_done  # no: the chain ends here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x26  # "&"?
+    jne .Pband_done  # no: the chain ends here
+    mov r13d, 9  # r13d = aux id 9 for &
+.Pband_term:  # r13d holds the aux id: parse the next term
+    lea rdi, [rbx + 32]  # rdi = cursor past the operator
+    call .Padd  # rax = right, rdx = cursor past it
+    test rax, rax  # right refused?
+    jz .Pband_fail  # yes: unwind with 0
+    mov r15, rax  # r15 = right node
+    mov rbx, rdx  # rbx = cursor after the right side
+    mov esi, [r14 + 8]  # esi = left line (low half of info)
+    mov rdi, 20  # rdi = tag BINOP
+    mov edx, r13d  # rdx = aux operator id
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = BINOP node (clobbers rdi/rsi/rdx/rcx only)
+    mov [rax + 24], r14  # child 0 = left
+    mov [rax + 32], r15  # child 1 = right
+    mov r14, rax  # r14 = combined left side
+    jmp .Pband_loop  # check for one more term
+.Pband_done:  # chain complete: r14 holds the node, rbx the cursor
+    mov rax, r14  # rax = the combined node
+    mov rdx, rbx  # rdx = cursor after the last term
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the node
+.Pband_fail:  # a sub-parse refused: rax = 0, rdx = offending token
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -6174,7 +6342,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_binop]  # "(binop" head
     call .Pemit_c  # write the head
     mov rax, [rbx + 8]  # rax = info word
-    shr rax, 32  # rax = aux id (1+ 2- 3* 4/ 5// 6%)
+    shr rax, 32  # rax = aux id (1+ 2- 3* 4/ 5// 6% 7| 8^ 9&)
     cmp rax, 1  # "+"?
     je .Ppr_bplus  # yes: spell " +"
     cmp rax, 2  # "-"?
@@ -6185,7 +6353,13 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_bslash  # yes: spell " /"
     cmp rax, 5  # "//"?
     je .Ppr_bfloordiv  # yes: spell " //"
-    jmp .Ppr_bpct  # otherwise: spell " %"
+    cmp rax, 6  # "%"?
+    je .Ppr_bpct  # yes: spell " %"
+    cmp rax, 7  # "|"?
+    je .Ppr_bpipe  # yes: spell " |"
+    cmp rax, 8  # "^"?
+    je .Ppr_bcaret  # yes: spell " ^"
+    jmp .Ppr_bamp  # otherwise: spell " &"
 .Ppr_bplus:  # spell " +"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
@@ -6220,6 +6394,24 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_pct]  # "%" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_binop_kids  # share the children path
+.Ppr_bpipe:  # spell " |"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_pipe]  # "|" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_binop_kids  # share the children path
+.Ppr_bcaret:  # spell " ^"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_caret]  # "^" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_binop_kids  # share the children path
+.Ppr_bamp:  # spell " &"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_amp]  # "&" spelling
     call .Pemit_c  # write it
     jmp .Ppr_binop_kids  # share the children path
 .Ppr_binop_kids:  # left and right follow the operator

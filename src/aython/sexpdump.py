@@ -70,6 +70,9 @@ BINOP_SPELLING = {
     ast.Div: "/",
     ast.FloorDiv: "//",
     ast.Mod: "%",
+    ast.BitOr: "|",
+    ast.BitAnd: "&",
+    ast.BitXor: "^",
 }
 UNARY_SPELLING = {ast.USub: "-", ast.Not: "not"}
 CMP_SPELLING = {
@@ -706,7 +709,7 @@ class _Dumper:
             The ``(binop ...)`` sexp.
 
         Raises:
-            SexpError: On power, bitwise, or other operators.
+            SexpError: On power, shifts, or other operators.
         """
         line = node.lineno
         if type(node.op) not in BINOP_SPELLING:

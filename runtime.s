@@ -943,6 +943,186 @@ int_sub:  # entry, rdi rsi are borrowed ints
     ret  # return new owned float in rax
 
 .p2align 4  # align function to 16 bytes
+.globl int_or  # make int_or visible to linker
+.type int_or, @function  # declare int_or as function
+int_or:  # entry, rdi rsi are borrowed operands
+    push rbp  # save rbp for frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # save rbx, holds left operand
+    push r12  # save r12, holds right operand
+    push r13  # save r13, scratch saved
+    push r14  # save r14, scratch saved
+    push r15  # save r15, keeps stack aligned
+    mov rbx, rdi  # rbx keeps left borrowed object
+    mov r12, rsi  # r12 keeps right borrowed object
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    jne .Lor_int  # not a set union: int path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against set (rcx still holds set tag)
+    jne .Lor_int  # mixed set/non-set: TypeError below, like CPython
+    mov rdi, rbx  # arg1 = borrowed left set
+    mov rsi, r12  # arg2 = borrowed right set
+    call set_union  # rax = new owned union, left table order
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned set in rax
+.Lor_int:  # int path: both operands must be int-like below
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
+    mov rax, [rbx + 16]  # rax gets left boxed value
+    or rax, [r12 + 16]  # bitwise OR with right value (cannot overflow)
+    lea rcx, [rip + type_bool]  # bool tag for the both-bool test
+    cmp [rbx + 8], rcx  # left a bool?
+    jne .Lor_new  # no: plain int result below
+    cmp [r12 + 8], rcx  # right a bool too?
+    jne .Lor_new  # no: plain int result below
+    test rax, rax  # both bools: which singleton?
+    jz .Lor_false  # zero means False
+    lea rdi, [rip + aython_true]  # rdi = immortal True singleton
+    call aython_incref  # own it for the caller (rax = True)
+    jmp .Lor_join  # share the exit
+.Lor_false:  # both bools with a zero result
+    lea rdi, [rip + aython_false]  # rdi = immortal False singleton
+    call aython_incref  # own it for the caller (rax = False)
+    jmp .Lor_join  # share the exit
+.Lor_new:  # at least one side is an int: box the raw result
+    mov rdi, rax  # rdi gets raw result for int_new
+    call int_new  # box result as new owned int
+.Lor_join:  # rax holds the owned bool/int result
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+
+.p2align 4  # align function to 16 bytes
+.globl int_and  # make int_and visible to linker
+.type int_and, @function  # declare int_and as function
+int_and:  # entry, rdi rsi are borrowed operands
+    push rbp  # save rbp for frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # save rbx, holds left operand
+    push r12  # save r12, holds right operand
+    push r13  # save r13, scratch saved
+    push r14  # save r14, scratch saved
+    push r15  # save r15, keeps stack aligned
+    mov rbx, rdi  # rbx keeps left borrowed object
+    mov r12, rsi  # r12 keeps right borrowed object
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    jne .Land_int  # not a set intersection: int path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against set (rcx still holds set tag)
+    jne .Land_int  # mixed set/non-set: TypeError below, like CPython
+    mov rdi, rbx  # arg1 = borrowed left set
+    mov rsi, r12  # arg2 = borrowed right set
+    call set_intersect  # rax = new owned intersection
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned set in rax
+.Land_int:  # int path: both operands must be int-like below
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
+    mov rax, [rbx + 16]  # rax gets left boxed value
+    and rax, [r12 + 16]  # bitwise AND with right value (cannot overflow)
+    lea rcx, [rip + type_bool]  # bool tag for the both-bool test
+    cmp [rbx + 8], rcx  # left a bool?
+    jne .Land_new  # no: plain int result below
+    cmp [r12 + 8], rcx  # right a bool too?
+    jne .Land_new  # no: plain int result below
+    test rax, rax  # both bools: which singleton?
+    jz .Land_false  # zero means False
+    lea rdi, [rip + aython_true]  # rdi = immortal True singleton
+    call aython_incref  # own it for the caller (rax = True)
+    jmp .Land_join  # share the exit
+.Land_false:  # both bools with a zero result
+    lea rdi, [rip + aython_false]  # rdi = immortal False singleton
+    call aython_incref  # own it for the caller (rax = False)
+    jmp .Land_join  # share the exit
+.Land_new:  # at least one side is an int: box the raw result
+    mov rdi, rax  # rdi gets raw result for int_new
+    call int_new  # box result as new owned int
+.Land_join:  # rax holds the owned bool/int result
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+
+.p2align 4  # align function to 16 bytes
+.globl int_xor  # make int_xor visible to linker
+.type int_xor, @function  # declare int_xor as function
+int_xor:  # entry, rdi rsi are borrowed operands
+    push rbp  # save rbp for frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # save rbx, holds left operand
+    push r12  # save r12, holds right operand
+    push r13  # save r13, scratch saved
+    push r14  # save r14, scratch saved
+    push r15  # save r15, keeps stack aligned
+    mov rbx, rdi  # rbx keeps left borrowed object
+    mov r12, rsi  # r12 keeps right borrowed object
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    jne .Lxor_int  # not a set symmetric difference: int path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against set (rcx still holds set tag)
+    jne .Lxor_int  # mixed set/non-set: TypeError below, like CPython
+    mov rdi, rbx  # arg1 = borrowed left set
+    mov rsi, r12  # arg2 = borrowed right set
+    call set_symdiff  # rax = new owned symmetric difference
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned set in rax
+.Lxor_int:  # int path: both operands must be int-like below
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
+    mov rax, [rbx + 16]  # rax gets left boxed value
+    xor rax, [r12 + 16]  # bitwise XOR with right value (cannot overflow)
+    lea rcx, [rip + type_bool]  # bool tag for the both-bool test
+    cmp [rbx + 8], rcx  # left a bool?
+    jne .Lxor_new  # no: plain int result below
+    cmp [r12 + 8], rcx  # right a bool too?
+    jne .Lxor_new  # no: plain int result below
+    test rax, rax  # both bools: which singleton?
+    jz .Lxor_false  # zero means False
+    lea rdi, [rip + aython_true]  # rdi = immortal True singleton
+    call aython_incref  # own it for the caller (rax = True)
+    jmp .Lxor_join  # share the exit
+.Lxor_false:  # both bools with a zero result
+    lea rdi, [rip + aython_false]  # rdi = immortal False singleton
+    call aython_incref  # own it for the caller (rax = False)
+    jmp .Lxor_join  # share the exit
+.Lxor_new:  # at least one side is an int: box the raw result
+    mov rdi, rax  # rdi gets raw result for int_new
+    call int_new  # box result as new owned int
+.Lxor_join:  # rax holds the owned bool/int result
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+
+.p2align 4  # align function to 16 bytes
 .globl int_mul  # make int_mul visible to linker
 .type int_mul, @function  # declare int_mul as function
 int_mul:  # entry, rdi rsi are borrowed ints
@@ -9479,6 +9659,974 @@ set_diff_test:  # loop while cursor <= left mask
     pop rbx  # restore rbx
     pop rbp  # restore caller frame pointer
     ret  # return new owned set in rax
+
+# ---- set_union / set_intersect / set_symdiff: fresh set combinators --------
+# set_union (``|``) copies left then updates with right, like CPython's
+# set_or; set_intersect (``&``) iterates the smaller set (ties go right)
+# and keeps hits; set_symdiff (``^``) copies right via update then toggles
+# left. All reuse the existing probe/insert/discard/update paths: no new
+# table machinery, just new combinations.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_union  # export for generated BinOp code
+.type set_union, @function  # mark symbol as a function
+set_union:  # rdi/rsi = borrowed left/right sets -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # scratch: [rsp] = right set (survives the new below)
+    mov r12, rdi  # r12 keeps borrowed left (survives: set_new saves r12)
+    mov [rsp], rsi  # park borrowed right across the set_new call
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # rax = left tag at offset 8
+    cmp rax, rcx  # compare left tag against set
+    jne abort_type  # left non-set is a TypeError, like CPython
+    mov rax, [rsp]  # rax = right set pointer
+    mov rax, [rax + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against set (rcx still holds set tag)
+    jne abort_type  # right non-set is a TypeError, like CPython
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result (the copy-then-update target)
+    mov rdi, rbx  # arg1 = result (dst for the copy)
+    mov rsi, r12  # arg2 = left (src for the copy)
+    call set_update  # copy left into result (merge fast paths)
+    mov rdi, rbx  # arg1 = result (dst for the update)
+    mov rsi, [rsp]  # arg2 = right (src for the update)
+    call set_update  # add right's elements (pre-size plus fast paths)
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 8  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_intersect  # export for generated BinOp code
+.type set_intersect, @function  # mark symbol as a function
+set_intersect:  # rdi/rsi = borrowed left/right sets -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 24  # scratch: [rsp] = right, [rsp+8] = large (probe target), [rsp+16] free
+    mov r12, rdi  # r12 keeps borrowed left
+    mov [rsp], rsi  # park borrowed right across the set_new call
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # rax = left tag at offset 8
+    cmp rax, rcx  # compare left tag against set
+    jne abort_type  # left non-set is a TypeError, like CPython
+    mov rax, [rsp]  # rax = right set pointer
+    mov rax, [rax + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against set
+    jne abort_type  # right non-set is a TypeError, like CPython
+    mov rax, [rsp]  # rax = right set pointer
+    cmp rax, r12  # same object both sides?
+    je set_isect_selfcopy  # s & s is a copy, like CPython (avoids rebuild order drift)
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result for the whole walk
+    mov rax, [r12 + 16]  # rax = left used count
+    mov rcx, [rsp]  # rcx = right set pointer
+    mov rcx, [rcx + 16]  # rcx = right used count
+    cmp rcx, rax  # right_used > left_used?
+    ja set_isect_leftsmall  # larger right: iterate left (smaller), probe right
+    mov rax, [rsp]  # rax = right set pointer (smaller-or-equal: iterate right)
+    mov [rsp + 8], r12  # park large = left (probe target)
+    mov r13, [rax + 40]  # r13 keeps small (right) table base
+    mov r14, [rax + 32]  # r14 keeps small (right) mask
+    xor r15d, r15d  # r15d zeroes the table cursor
+    jmp set_isect_test  # enter the scan (large in [rsp+8] below)
+set_isect_leftsmall:  # left smaller: iterate left, probe right
+    mov rax, [rsp]  # rax = right set pointer (large)
+    mov [rsp + 8], rax  # park large = right (probe target)
+    mov r13, [r12 + 40]  # r13 keeps small (left) table base
+    mov r14, [r12 + 32]  # r14 keeps small (left) mask
+    xor r15d, r15d  # r15d zeroes the table cursor
+    jmp set_isect_test  # enter the scan
+set_isect_loop:  # keep the active small entry when the large hits it
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = entry address
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_isect_next  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_isect_next  # dummy: skip
+    mov rsi, [rax]  # rsi = stored hash for the lookup
+    mov rdi, [rsp + 8]  # arg1 = borrowed large set for the lookup
+    mov rdx, rcx  # arg3 = borrowed key for the lookup
+    call set_lookup  # rax = active entry address or NULL on a miss
+    test rax, rax  # hit in large?
+    jz set_isect_next  # missing in large: drop it
+    mov rax, r15  # rax = cursor (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the entry again
+    lea rax, [r13 + rax]  # rax = entry address again (r13 survived: callee-saved)
+    mov rsi, [rax]  # rsi = stored hash for the insert
+    mov rdx, [rax + 8]  # rdx = stored key (borrowed for the insert)
+    mov rdi, rbx  # arg1 = result set for the insert
+    call set_add_entry  # insert; small-side hits are all new here
+set_isect_next:  # advance the cursor
+    inc r15  # next slot
+set_isect_test:  # loop while cursor <= small mask
+    cmp r15, r14  # compare cursor against small mask
+    jbe set_isect_loop  # test the next slot
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+set_isect_selfcopy:  # same object both sides: copy via update (matches set_copy)
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result
+    mov rdi, rbx  # arg1 = result (dst for the copy)
+    mov rsi, r12  # arg2 = self (src for the copy, == right too)
+    call set_update  # copy via merge fast paths (memcpy/clean)
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_symdiff  # export for generated BinOp code
+.type set_symdiff, @function  # mark symbol as a function
+set_symdiff:  # rdi/rsi = borrowed left/right sets -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # scratch: [rsp] = right set (survives the new below)
+    mov r12, rdi  # r12 keeps borrowed left
+    mov [rsp], rsi  # park borrowed right across the set_new call
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # rax = left tag at offset 8
+    cmp rax, rcx  # compare left tag against set
+    jne abort_type  # left non-set is a TypeError, like CPython
+    mov rax, [rsp]  # rax = right set pointer
+    mov rax, [rax + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against set
+    jne abort_type  # right non-set is a TypeError, like CPython
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result (update-then-toggle target)
+    mov rdi, rbx  # arg1 = result (dst for the update)
+    mov rsi, [rsp]  # arg2 = right (src for the update: copy right via merge)
+    call set_update  # result = copy of right (fast paths preserve layout)
+    mov r13, [r12 + 40]  # r13 keeps left table base (toggle source)
+    mov r14, [r12 + 32]  # r14 keeps left mask for the walk end
+    mov qword ptr [rsp], 0  # cursor = 0 (reuse the right slot: right copy done)
+    jmp set_sym_test  # enter the toggle scan
+set_sym_loop:  # toggle the active left entry: discard if present, else add
+    mov rax, [rsp]  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = left entry address
+    mov rcx, [rax + 8]  # rcx = left key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_sym_next  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_sym_next  # dummy: skip
+    mov rsi, [rax]  # rsi = left hash for the lookup
+    mov rdi, rbx  # arg1 = result set for the lookup
+    mov rdx, rcx  # arg3 = borrowed left key for the lookup
+    call set_lookup  # rax = entry address or NULL (read-only probe)
+    test rax, rax  # present in result?
+    jz set_sym_add  # missing: add it below
+    mov rdi, rbx  # arg1 = result set for the discard
+    mov rax, [rsp]  # rax = cursor (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the left entry again
+    lea rax, [r13 + rax]  # rax = left entry address again (r13 survived)
+    mov rsi, [rax + 8]  # arg2 = borrowed left key for the discard
+    call set_discard  # remove it (KeyError impossible: lookup just hit)
+    jmp set_sym_next  # toggled off: advance
+set_sym_add:  # absent: add the left entry to the result
+    mov rax, [rsp]  # rax = cursor (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the left entry again
+    lea rax, [r13 + rax]  # rax = left entry address again (r13 survived)
+    mov rsi, [rax]  # rsi = left hash for the insert
+    mov rdx, [rax + 8]  # rdx = left key (borrowed for the insert)
+    mov rdi, rbx  # arg1 = result set for the insert
+    call set_add_entry  # insert (may reuse the dummy just freed above)
+set_sym_next:  # advance the cursor
+    inc qword ptr [rsp]  # next slot
+set_sym_test:  # loop while cursor <= left mask
+    mov rax, [rsp]  # rax = cursor
+    cmp rax, r14  # compare cursor against left mask
+    jbe set_sym_loop  # toggle the next entry
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 8  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+
+# ---- set_update: dict-or-set update dispatcher target ---------------------
+# set_update takes a borrowed dst set plus a borrowed src (set or any
+# iterable) and adds every element, like CPython's set.update. Set
+# sources use the merge fast paths (big pre-size, memcpy when empty and
+# same-sized with no dummies, insert_clean when empty, add_entry
+# otherwise, all in src table order); generic sources use the
+# list_extend-style iteration (obj_len snapshot plus per-kind positional
+# fetch). Unhashable elements abort TypeError inside obj_hash; a
+# non-iterable argument aborts TypeError inside obj_len; a non-set
+# receiver aborts TypeError up front.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_update  # export for generated method code
+.type set_update, @function  # mark symbol as a function
+set_update:  # rdi = borrowed set, rsi = borrowed iterable -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 24  # scratch: [rsp] = element temp, [rsp+8]/[rsp+16] for set-path state
+    mov rbx, rdi  # rbx keeps borrowed dst set
+    mov r12, rsi  # r12 keeps borrowed src
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [rbx + 8]  # rax = dst tag at offset 8
+    cmp rax, rcx  # compare dst tag against set
+    jne abort_type  # updating a non-set is a TypeError, like CPython
+    mov rax, [r12 + 8]  # rax = src tag at offset 8
+    cmp rax, rcx  # compare src tag against set
+    je set_update_setsrc  # set sources take the merge fast paths below
+    mov rdi, r12  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r13, [rax + 16]  # r13 = element count snapshot
+    mov rdi, rax  # arg = length object, to release
+    call aython_decref  # released; the count lives in r13 now
+    xor r15d, r15d  # r15d zeroes element index i
+    jmp set_update_test  # enter the loop
+set_update_loop:  # add element i of the iterable
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned int index box
+    mov r14, rax  # r14 keeps owned index across the getter call
+    mov rax, [r12 + 8]  # rax = iterable tag at offset 8
+    lea rcx, [rip + type_dict]  # dict tag?
+    cmp rax, rcx  # compare tag against dict
+    je set_update_dict  # dicts yield keys by position
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare tag against set (defensive: set path left early)
+    je set_update_set  # sets yield table-order elements (unreachable here)
+    mov rdi, r12  # arg1 = borrowed iterable
+    mov rsi, r14  # arg2 = borrowed index
+    call obj_getitem  # rax = new owned element (lists/tuples/strs/ranges)
+    jmp set_update_have  # join the shared insert
+set_update_dict:  # dict path: positional key access
+    mov rdi, r12  # arg1 = borrowed dict
+    mov rsi, r14  # arg2 = borrowed index
+    call dict_key_at  # rax = new owned key
+    jmp set_update_have  # join the shared insert
+set_update_set:  # set path: positional table-order access (generic fallback)
+    mov rdi, r12  # arg1 = borrowed set
+    mov rsi, r14  # arg2 = borrowed index
+    call set_at  # rax = new owned element
+set_update_have:  # rax = owned element, r14 = owned index
+    mov [rsp], rax  # park owned element (calls below clobber rax)
+    mov rdi, r14  # arg = owned index, to release
+    call aython_decref  # release the index (single-use)
+    mov rdi, [rsp]  # arg = borrowed element for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the insert
+    mov rdi, rbx  # arg1 = borrowed dst set for the insert
+    mov rdx, [rsp]  # arg3 = borrowed element (insert takes its own incref)
+    call set_add_entry  # insert; present keys return quietly
+    mov rdi, [rsp]  # arg = owned element, to release
+    call aython_decref  # release ours (the set keeps its own incref)
+    inc r15  # advance index
+set_update_test:  # loop while i < snapshot count
+    cmp r15, r13  # compare index against count
+    jl set_update_loop  # add the next element
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+set_update_setsrc:  # src is a set: merge fast paths in src table order
+    mov rax, [r12 + 8]  # rax reloads src tag (defensive: we branched on it)
+    lea rcx, [rip + type_set]  # set tag (rcx clobbered by nothing yet)
+    cmp rax, rcx  # re-check src tag (paranoia: same branch condition)
+    jne abort_type  # unreachable: set path only
+    mov rax, [r12 + 16]  # rax = src used count
+    test rax, rax  # empty source?
+    jz set_update_setsrc_done  # nothing to do (matches CPython's early-out)
+    mov rcx, [rbx + 24]  # rcx = dst fill
+    add rcx, rax  # rcx = fill + src_used (wraps mod 2^64, like C size_t)
+    imul rcx, rcx, 5  # rcx = (fill + src_used) * 5 (wraps, like C)
+    mov rdx, [rbx + 32]  # rdx = dst mask (stable: no calls yet)
+    imul rdx, rdx, 3  # rdx = mask * 3 (wraps, like C)
+    cmp rcx, rdx  # big pre-size check, like CPython's merge
+    jb set_update_setsrc_nogrow  # room left: skip the pre-size
+    mov rax, [rbx + 16]  # rax = dst used
+    mov rsi, [r12 + 16]  # rsi = src used
+    add rax, rsi  # rax = used + src_used (wraps, like C)
+    shl rax, 1  # rax = minused = (used + src_used) * 2
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rsi, rax  # arg2 = minused for the resize
+    mov rdi, rbx  # arg1 = borrowed dst to regrow
+    call set_table_resize  # double capacity, rehash in place
+set_update_setsrc_nogrow:  # capacity settled: pick the copy strategy
+    cmp qword ptr [rbx + 24], 0  # dst fill == 0?
+    jne set_update_setsrc_addloop  # non-empty dst: normal insertions below
+    mov rax, [rbx + 32]  # rax = dst mask (fresh after any resize)
+    cmp rax, [r12 + 32]  # same mask as src?
+    jne set_update_setsrc_clean  # different size: insert_clean path below
+    mov rax, [r12 + 24]  # rax = src fill
+    cmp rax, [r12 + 16]  # src fill == src used (no dummies)?
+    jne set_update_setsrc_clean  # dummies present: insert_clean purges them
+    mov r13, [r12 + 40]  # r13 keeps src table base
+    mov r14, [rbx + 40]  # r14 keeps dst table base (virgin, same size)
+    mov rax, [r12 + 32]  # rax = mask for the copy loop
+    mov [rsp + 8], rax  # park mask (cursor lives in [rsp+16] below)
+    mov qword ptr [rsp + 16], 0  # cursor = 0 (memory: survives incref calls)
+    jmp set_update_setsrc_copytest  # enter the memcpy loop
+set_update_setsrc_copyloop:  # copy the active src entry position-for-position
+    mov rax, [rsp + 16]  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = src entry address
+    mov rcx, [rax + 8]  # rcx = src key (borrowed, never a dummy here)
+    test rcx, rcx  # virgin?
+    jz set_update_setsrc_copynext  # NULL key: dst slot already virgin, skip
+    mov rdx, [rax]  # rdx = src hash for the copy
+    mov rax, [rsp + 16]  # rax = cursor for the dst offset math
+    shl rax, 4  # rax = byte offset of the dst entry
+    lea rax, [r14 + rax]  # rax = dst entry address
+    mov [rax], rdx  # hash travels with its entry
+    mov [rax + 8], rcx  # key pointer stored (ownership taken below)
+    mov rdi, rcx  # arg = key for ownership
+    call aython_incref  # dst owns one reference to the key
+set_update_setsrc_copynext:  # advance the cursor
+    inc qword ptr [rsp + 16]  # next slot
+set_update_setsrc_copytest:  # loop while cursor <= mask
+    mov rax, [rsp + 16]  # rax = cursor
+    cmp rax, [rsp + 8]  # compare cursor against mask
+    jbe set_update_setsrc_copyloop  # copy the next slot
+    mov rax, [r12 + 16]  # rax = src used (every entry copied over)
+    mov [rbx + 16], rax  # dst used = src used
+    mov [rbx + 24], rax  # dst fill = src used (no dummies survived)
+    jmp set_update_setsrc_done  # copy complete: join the exit
+set_update_setsrc_clean:  # dst empty: insert_clean path (purges dummies)
+    mov rax, [r12 + 16]  # rax = src used (only actives move over)
+    mov [rbx + 16], rax  # dst used = src used
+    mov [rbx + 24], rax  # dst fill = src used (no dummies survive)
+    mov r13, [r12 + 40]  # r13 keeps src table base
+    mov r14, [rbx + 40]  # r14 keeps dst table base (fresh after any resize)
+    mov r15, [rbx + 32]  # r15 keeps dst mask for the clean inserts
+    mov rax, [r12 + 32]  # rax = src mask for the walk end
+    mov [rsp + 8], rax  # park src mask
+    mov qword ptr [rsp + 16], 0  # cursor = 0
+    jmp set_update_setsrc_cleantest  # enter the walk
+set_update_setsrc_cleanloop:  # move the active src entry via the no-check probe
+    mov rax, [rsp + 16]  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the src entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = src entry address
+    mov rcx, [rax + 8]  # rcx = src key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_update_setsrc_cleannext  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_update_setsrc_cleannext  # dummy: stays behind (fill already purged)
+    mov rdx, [rax]  # rdx = src hash for the clean insert
+    mov rsi, r15  # arg2 = dst mask for the clean insert
+    mov rdi, r14  # arg1 = dst table base for the clean insert
+    mov rcx, rcx  # rcx = src key (borrowed for the clean store below)
+    call set_insert_clean  # store; known absent in the virgin table (leaf: no calls inside)
+    mov rax, [rsp + 16]  # rax = cursor (insert_clean clobbered caller-saved regs)
+    shl rax, 4  # rax = byte offset of the src entry again
+    lea rax, [r13 + rax]  # rax = src entry address again (r13 survived: callee-saved)
+    mov rdi, [rax + 8]  # arg = key for ownership (reloaded: calls clobbered rcx)
+    call aython_incref  # dst owns one reference (store already published the pointer)
+set_update_setsrc_cleannext:  # advance the cursor
+    inc qword ptr [rsp + 16]  # next slot
+set_update_setsrc_cleantest:  # loop while cursor <= src mask
+    mov rax, [rsp + 16]  # rax = cursor
+    cmp rax, [rsp + 8]  # compare cursor against src mask
+    jbe set_update_setsrc_cleanloop  # move the next entry
+    jmp set_update_setsrc_done  # clean copy complete: join the exit
+set_update_setsrc_addloop:  # dst non-empty: normal insertions in src table order
+    mov r13, [r12 + 40]  # r13 keeps src table base
+    mov rax, [r12 + 32]  # rax = src mask for the walk end
+    mov [rsp + 8], rax  # park src mask
+    mov qword ptr [rsp + 16], 0  # cursor = 0
+    jmp set_update_setsrc_addtest  # enter the walk
+set_update_setsrc_addloop2:  # add the active src entry under the cursor
+    mov rax, [rsp + 16]  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = src entry address
+    mov rcx, [rax + 8]  # rcx = src key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_update_setsrc_addnext  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_update_setsrc_addnext  # dummy: skip
+    mov rsi, [rax]  # rsi = src hash for the insert
+    mov rdx, [rax + 8]  # rdx = src key (borrowed for the insert)
+    mov rdi, rbx  # arg1 = dst set for the insert
+    call set_add_entry  # insert; dupes return quietly
+set_update_setsrc_addnext:  # advance the cursor
+    inc qword ptr [rsp + 16]  # next slot
+set_update_setsrc_addtest:  # loop while cursor <= src mask
+    mov rax, [rsp + 16]  # rax = cursor
+    cmp rax, [rsp + 8]  # compare cursor against src mask
+    jbe set_update_setsrc_addloop2  # add the next entry
+set_update_setsrc_done:  # merge complete
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_union_iter  # export for generated method code
+.type set_union_iter, @function  # mark symbol as a function
+set_union_iter:  # rdi = borrowed set, rsi = borrowed iterable -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # scratch: [rsp] = iterable (survives the new/copy below)
+    mov r12, rdi  # r12 keeps borrowed self set
+    mov [rsp], rsi  # park borrowed iterable across the set_new call
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # rax = self tag at offset 8
+    cmp rax, rcx  # compare self tag against set
+    jne abort_type  # union on a non-set is a TypeError, like CPython
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result (copy-then-update target)
+    mov rdi, rbx  # arg1 = result (dst for the copy)
+    mov rsi, r12  # arg2 = self (src for the copy)
+    call set_update  # copy self into result (merge fast paths)
+    mov rdi, rbx  # arg1 = result (dst for the update)
+    mov rsi, [rsp]  # arg2 = iterable (src for the update, any kind)
+    call set_update  # add iterable's elements (set fast paths or generic loop)
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 8  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_intersection_iter  # export for generated method code
+.type set_intersection_iter, @function  # mark symbol as a function
+set_intersection_iter:  # rdi = borrowed set, rsi = borrowed iterable -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 40  # scratch: [rsp] = self, [rsp+8] = other, [rsp+16] = bool/element, [rsp+24] = count, [rsp+32] free
+    mov r12, rdi  # r12 keeps borrowed self set
+    mov r13, rsi  # r13 keeps borrowed other (any iterable)
+    mov [rsp], r12  # park self (stable across new/len)
+    mov [rsp + 8], r13  # park other (stable across new/len)
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # rax = self tag at offset 8
+    cmp rax, rcx  # compare self tag against set
+    jne abort_type  # intersection on a non-set is a TypeError, like CPython
+    cmp r12, r13  # same object both sides?
+    je set_intersection_iter_selfcopy  # s.intersection(s) is a copy, like CPython
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result
+    mov rdi, [rsp + 8]  # arg = other (helper borrows it)
+    call obj_len  # rax = new owned other length (aborts TypeError when unsized)
+    mov rcx, [rax + 16]  # rcx = other count
+    mov [rsp + 24], rcx  # park other count
+    mov rdi, rax  # arg = length object, to release
+    call aython_decref  # released; count lives on stack now
+    mov rax, [r12 + 16]  # rax = self used count
+    mov rcx, [rsp + 24]  # rcx = other count
+    cmp rcx, rax  # other_count > self_used?
+    ja set_intersection_iter_selfsmall  # self smaller: iterate self, probe other
+    jmp set_intersection_iter_othersmall  # other smaller-or-equal: iterate other, probe self
+set_intersection_iter_selfcopy:  # same object: copy via update (matches set_copy)
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result
+    mov rdi, rbx  # arg1 = result (dst for the copy)
+    mov rsi, r12  # arg2 = self (src for the copy)
+    call set_update  # copy via merge fast paths
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 40  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+set_intersection_iter_selfsmall:  # iterate self table, probe other via contains
+    mov r14, [r12 + 40]  # r14 keeps self table base
+    mov r15, [r12 + 32]  # r15 keeps self mask (callee-saved, stable)
+    mov qword ptr [rsp + 16], 0  # cursor = 0 (bool temp reused below? use [rsp+32]? keep simple: cursor in [rsp+16], bool in [rsp+32])
+    mov qword ptr [rsp + 32], 0  # cursor = 0 (use [rsp+32] for cursor, [rsp+16] for bool)
+    jmp set_intersection_iter_selftest  # enter the scan
+set_intersection_iter_selfloop:  # keep self entry when other contains it
+    mov rax, [rsp + 32]  # rax = cursor
+    shl rax, 4  # byte offset
+    lea rax, [r14 + rax]  # entry address
+    mov rcx, [rax + 8]  # key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_intersection_iter_selfnext  # skip
+    lea rdx, [rip + set_dummy]  # dummy?
+    cmp rcx, rdx  # tombstone?
+    je set_intersection_iter_selfnext  # skip
+    mov rdi, rcx  # needle = self key
+    mov rsi, [rsp + 8]  # container = other
+    call obj_contains  # owned bool
+    mov [rsp + 16], rax  # park bool
+    mov rdi, rax  # release bool
+    call aython_decref  # no-op on immortals
+    mov rax, [rsp + 16]  # reload bool
+    lea rcx, [rip + aython_true]  # True?
+    cmp rax, rcx  # contained?
+    jne set_intersection_iter_selfnext  # miss: drop
+    mov rax, [rsp + 32]  # cursor (calls clobbered)
+    shl rax, 4  # offset
+    lea rax, [r14 + rax]  # entry (r14 survived)
+    mov rsi, [rax]  # hash? No: obj_contains path needs rehash via obj_hash below (generic other may be non-set; cached hash only valid for set probe, but obj_contains rehashes anyway). Use obj_hash for uniformity.
+    jmp set_intersection_iter_selfadd  # add via hash below
+set_intersection_iter_selfadd:  # add self entry via hash (reload key first)
+    mov rax, [rsp + 32]  # cursor
+    shl rax, 4  # offset
+    lea rax, [r14 + rax]  # entry
+    mov rcx, [rax + 8]  # key (borrowed)
+    mov rdi, rcx  # hash it
+    call obj_hash  # hash (aborts if unhashable; self keys always hashable)
+    mov rsi, rax  # hash
+    mov rdi, rbx  # result
+    mov rax, [rsp + 32]  # cursor
+    shl rax, 4  # offset
+    lea rax, [r14 + rax]  # entry
+    mov rdx, [rax + 8]  # key
+    call set_add_entry  # add
+set_intersection_iter_selfnext:  # advance
+    inc qword ptr [rsp + 32]  # next
+set_intersection_iter_selftest:  # loop while cursor <= mask
+    mov rax, [rsp + 32]  # cursor
+    cmp rax, r15  # vs mask
+    jbe set_intersection_iter_selfloop  # next
+    jmp set_intersection_iter_done  # done
+set_intersection_iter_othersmall:  # iterate other generically, probe self
+    mov r12, [rsp + 8]  # r12 = other (generic iterable)
+    mov rax, [rsp + 24]  # rax = other count
+    mov r13, rax  # r13 = count (callee-saved)
+    xor r15d, r15d  # r15 = index cursor
+    jmp set_intersection_iter_othertest  # enter loop
+set_intersection_iter_otherloop:  # test other[i] in self, add on hit
+    mov rdi, r15  # raw index
+    call int_new  # index box
+    mov r14, rax  # r14 = index (callee-saved)
+    mov rax, [r12 + 8]  # other tag
+    lea rcx, [rip + type_dict]  # dict?
+    cmp rax, rcx  # dict?
+    je set_intersection_iter_otherdict  # keys
+    lea rcx, [rip + type_set]  # set?
+    cmp rax, rcx  # set?
+    je set_intersection_iter_otherset  # table order
+    mov rdi, r12  # other
+    mov rsi, r14  # index
+    call obj_getitem  # element (lists/tuples/strs/ranges)
+    jmp set_intersection_iter_otherhave  # test it
+set_intersection_iter_otherdict:  # dict keys
+    mov rdi, r12  # other
+    mov rsi, r14  # index
+    call dict_key_at  # key
+    jmp set_intersection_iter_otherhave  # test it
+set_intersection_iter_otherset:  # set elements
+    mov rdi, r12  # other
+    mov rsi, r14  # index
+    call set_at  # element
+set_intersection_iter_otherhave:  # rax = owned element, r14 = index
+    mov [rsp + 16], rax  # park element
+    mov rdi, r14  # release index
+    call aython_decref  # free index
+    mov rdi, [rsp + 16]  # needle = element
+    mov rsi, [rsp]  # container = self
+    call obj_contains  # owned bool (aborts if element unhashable and self is set? contains hashes; correct TypeError)
+    mov [rsp + 32], rax  # park bool (reuse cursor slot: cursor in r15 now, safe)
+    mov rdi, rax  # release bool
+    call aython_decref  # no-op
+    mov rax, [rsp + 32]  # reload bool
+    lea rcx, [rip + aython_true]  # True?
+    cmp rax, rcx  # hit?
+    jne set_intersection_iter_otherdrop  # miss: release element, continue
+    mov rdi, [rsp + 16]  # hash the element
+    call obj_hash  # hash (already hashed in contains, but recompute: same value)
+    mov rsi, rax  # hash
+    mov rdi, rbx  # result
+    mov rdx, [rsp + 16]  # element
+    call set_add_entry  # add (dupes from other quiet: e.g. list with dupes)
+set_intersection_iter_otherdrop:  # release element, advance
+    mov rdi, [rsp + 16]  # element
+    call aython_decref  # free ours (result keeps its own on hit)
+    inc r15  # next index
+set_intersection_iter_othertest:  # loop while index < count
+    cmp r15, r13  # index vs count
+    jl set_intersection_iter_otherloop  # next
+set_intersection_iter_done:  # build complete
+    mov rax, rbx  # owned result
+    add rsp, 40  # drop scratch
+    pop r15  # restore
+    pop r14  # restore
+    pop r13  # restore
+    pop r12  # restore
+    pop rbx  # restore
+    pop rbp  # restore
+    ret  # return
+.globl set_difference_iter  # export for generated method code
+.type set_difference_iter, @function  # mark symbol as a function
+set_difference_iter:  # rdi = borrowed set, rsi = borrowed iterable -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 24  # scratch: [rsp] = iterable, [rsp+8] = bool temp
+    mov r12, rdi  # r12 keeps borrowed self set
+    mov [rsp], rsi  # park borrowed iterable across the set_new call
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # rax = self tag at offset 8
+    cmp rax, rcx  # compare self tag against set
+    jne abort_type  # difference on a non-set is a TypeError, like CPython
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result for the whole walk
+    mov r13, [r12 + 40]  # r13 keeps self table base
+    mov r14, [r12 + 32]  # r14 keeps self mask
+    xor r15d, r15d  # r15d zeroes the table cursor
+    jmp set_diff_iter_test  # enter the scan
+set_diff_iter_loop:  # keep the active self entry when the iterable lacks it
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = entry address
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_diff_iter_next  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_diff_iter_next  # dummy: skip
+    mov rdi, rcx  # arg1 = borrowed self key (needle for the test)
+    mov rsi, [rsp]  # arg2 = borrowed iterable (container for the test)
+    call obj_contains  # rax = new owned immortal bool
+    mov [rsp + 8], rax  # park the bool across the decref call
+    mov rdi, rax  # arg = owned bool, to release
+    call aython_decref  # release it (no-op on immortals, kept uniform)
+    mov rax, [rsp + 8]  # rax reloads the bool (untouched: immortal)
+    lea rcx, [rip + aython_true]  # rcx = immortal True address
+    cmp rax, rcx  # did the iterable contain this key?
+    je set_diff_iter_next  # present: drop it
+    mov rax, r15  # rax = cursor (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the entry again
+    lea rax, [r13 + rax]  # rax = entry address again (r13 survived: callee-saved)
+    mov rsi, [rax]  # rsi = stored hash for the insert
+    mov rdx, [rax + 8]  # rdx = stored key (borrowed for the insert)
+    mov rdi, rbx  # arg1 = result set for the insert
+    call set_add_entry  # insert; self-only here so always fresh
+set_diff_iter_next:  # advance the cursor
+    inc r15  # next slot
+set_diff_iter_test:  # loop while cursor <= self mask
+    cmp r15, r14  # compare cursor against self mask
+    jbe set_diff_iter_loop  # test the next slot
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_symdiff_iter  # export for generated method code
+.type set_symdiff_iter, @function  # mark symbol as a function
+set_symdiff_iter:  # rdi = borrowed set, rsi = borrowed iterable -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 40  # scratch: [rsp] = self, [rsp+8] = other, [rsp+16] = cursor, [rsp+24] free, [rsp+32] free
+    mov r12, rdi  # r12 keeps borrowed self set
+    mov rax, rsi  # rax = borrowed other pointer
+    mov [rsp], r12  # park self
+    mov [rsp + 8], rax  # park other
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # self tag
+    cmp rax, rcx  # set?
+    jne abort_type  # symdiff on non-set is TypeError
+    call set_new  # empty result
+    mov rbx, rax  # rbx = result
+    mov rdi, rbx  # dst = result
+    mov rsi, [rsp + 8]  # src = other (any iterable)
+    call set_update  # result = copy of other (fast paths or generic)
+    mov r13, [r12 + 40]  # r13 = self table base (toggle source)
+    mov r14, [r12 + 32]  # r14 = self mask
+    mov qword ptr [rsp + 16], 0  # cursor = 0
+    jmp set_symdiff_iter_test  # enter toggle scan
+set_symdiff_iter_loop:  # toggle self entry: discard if present else add
+    mov rax, [rsp + 16]  # cursor
+    shl rax, 4  # offset
+    lea rax, [r13 + rax]  # left entry
+    mov rcx, [rax + 8]  # key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_symdiff_iter_next  # skip
+    lea rdx, [rip + set_dummy]  # dummy?
+    cmp rcx, rdx  # tombstone?
+    je set_symdiff_iter_next  # skip
+    mov rsi, [rax]  # hash for lookup
+    mov rdi, rbx  # result for lookup
+    mov rdx, rcx  # key
+    call set_lookup  # probe result
+    test rax, rax  # present?
+    jz set_symdiff_iter_add  # missing: add below
+    mov rdi, rbx  # result for discard
+    mov rax, [rsp + 16]  # cursor (clobbered)
+    shl rax, 4  # offset
+    lea rax, [r13 + rax]  # entry (r13 survived)
+    mov rsi, [rax + 8]  # key for discard
+    call set_discard  # remove (must hit: lookup just hit)
+    jmp set_symdiff_iter_next  # toggled off
+set_symdiff_iter_add:  # absent: add self entry
+    mov rax, [rsp + 16]  # cursor
+    shl rax, 4  # offset
+    lea rax, [r13 + rax]  # entry
+    mov rsi, [rax]  # hash
+    mov rdx, [rax + 8]  # key
+    mov rdi, rbx  # result
+    call set_add_entry  # add (may reuse dummy)
+set_symdiff_iter_next:  # advance
+    inc qword ptr [rsp + 16]  # next
+set_symdiff_iter_test:  # loop while cursor <= mask
+    mov rax, [rsp + 16]  # cursor
+    cmp rax, r14  # vs mask
+    jbe set_symdiff_iter_loop  # next
+    mov rax, rbx  # owned result
+    add rsp, 40  # drop scratch
+    pop r15  # restore
+    pop r14  # restore
+    pop r13  # restore
+    pop r12  # restore
+    pop rbx  # restore
+    pop rbp  # restore
+    ret  # return
+.globl set_issubset_iter  # export for generated method code
+.type set_issubset_iter, @function  # mark symbol as a function
+set_issubset_iter:  # rdi = borrowed set, rsi = borrowed iterable -> owned bool
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 24  # scratch: [rsp] = iterable, [rsp+8] = bool temp
+    mov r12, rdi  # r12 keeps borrowed self set
+    mov [rsp], rsi  # park borrowed iterable (stable across the walk)
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [r12 + 8]  # rax = self tag at offset 8
+    cmp rax, rcx  # compare self tag against set
+    jne abort_type  # issubset on a non-set is a TypeError, like CPython
+    mov r13, [r12 + 40]  # r13 keeps self table base
+    mov r14, [r12 + 32]  # r14 keeps self mask
+    xor r15d, r15d  # r15d zeroes the table cursor
+    jmp set_issubset_iter_test  # enter the scan
+set_issubset_iter_loop:  # every active self entry must be in the iterable
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = entry address
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_issubset_iter_next  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_issubset_iter_next  # dummy: skip
+    mov rdi, rcx  # arg1 = borrowed self key (needle for the test)
+    mov rsi, [rsp]  # arg2 = borrowed iterable (container for the test)
+    call obj_contains  # rax = new owned immortal bool (aborts TypeError on bad container)
+    mov [rsp + 8], rax  # park the bool across the decref call
+    mov rdi, rax  # arg = owned bool, to release
+    call aython_decref  # release it (no-op on immortals, kept uniform)
+    mov rax, [rsp + 8]  # rax reloads the bool (untouched: immortal)
+    lea rcx, [rip + aython_true]  # rcx = immortal True address
+    cmp rax, rcx  # is this self key in the iterable?
+    jne set_issubset_iter_false  # missing: the answer is False
+set_issubset_iter_next:  # advance the cursor
+    inc r15  # next slot
+set_issubset_iter_test:  # loop while cursor <= self mask
+    cmp r15, r14  # compare cursor against self mask
+    jbe set_issubset_iter_loop  # test the next slot
+    lea rdi, [rip + aython_true]  # every entry hit: the answer is True
+    call aython_incref  # own the immortal True for the caller
+    jmp set_issubset_iter_ret  # join the exit
+set_issubset_iter_false:  # one entry missed: the answer is False
+    lea rdi, [rip + aython_false]  # rdi = immortal False singleton
+    call aython_incref  # own the immortal False for the caller
+set_issubset_iter_ret:  # rax holds the owned immortal bool result
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned bool in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_issuperset_iter  # export for generated method code
+.type set_issuperset_iter, @function  # mark symbol as a function
+set_issuperset_iter:  # rdi = borrowed set, rsi = borrowed iterable -> owned bool
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 24  # scratch: [rsp] = self, [rsp+8] = element, [rsp+16] = bool
+    mov rbx, rdi  # rbx keeps borrowed self set
+    mov [rsp], rbx  # park self (stable across the len and loop)
+    mov r12, rsi  # r12 keeps borrowed iterable
+    lea rcx, [rip + type_set]  # set tag
+    mov rax, [rbx + 8]  # rax = self tag at offset 8
+    cmp rax, rcx  # compare self tag against set
+    jne abort_type  # issuperset on a non-set is a TypeError, like CPython
+    mov rdi, r12  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r13, [rax + 16]  # r13 = element count snapshot
+    mov rdi, rax  # arg = length object, to release
+    call aython_decref  # released; the count lives in r13 now
+    xor r15d, r15d  # r15d zeroes element index i
+    jmp set_issuperset_iter_test  # enter the loop
+set_issuperset_iter_loop:  # every iterable element must be in self
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned int index box
+    mov r14, rax  # r14 keeps owned index across the getter call
+    mov rax, [r12 + 8]  # rax = iterable tag at offset 8
+    lea rcx, [rip + type_dict]  # dict tag?
+    cmp rax, rcx  # compare tag against dict
+    je set_issuperset_iter_dict  # dicts yield keys by position
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare tag against set
+    je set_issuperset_iter_set  # sets yield table-order elements
+    mov rdi, r12  # arg1 = borrowed iterable
+    mov rsi, r14  # arg2 = borrowed index
+    call obj_getitem  # rax = new owned element (lists/tuples/strs/ranges)
+    jmp set_issuperset_iter_have  # join the shared test
+set_issuperset_iter_dict:  # dict path: positional key access
+    mov rdi, r12  # arg1 = borrowed dict
+    mov rsi, r14  # arg2 = borrowed index
+    call dict_key_at  # rax = new owned key
+    jmp set_issuperset_iter_have  # join the shared test
+set_issuperset_iter_set:  # set path: positional table-order access
+    mov rdi, r12  # arg1 = borrowed set
+    mov rsi, r14  # arg2 = borrowed index
+    call set_at  # rax = new owned element
+set_issuperset_iter_have:  # rax = owned element, r14 = owned index
+    mov [rsp + 8], rax  # park owned element (self stays in [rsp])
+    mov rdi, r14  # arg = owned index, to release
+    call aython_decref  # release the index (single-use)
+    mov rdi, [rsp + 8]  # arg1 = borrowed element (needle for the test)
+    mov rsi, [rsp]  # arg2 = borrowed self set (container for the test)
+    call obj_contains  # rax = new owned immortal bool (aborts TypeError if unhashable)
+    mov [rsp + 16], rax  # park the bool across the decref call
+    mov rdi, rax  # arg = owned bool, to release
+    call aython_decref  # release it (no-op on immortals, kept uniform)
+    mov rax, [rsp + 16]  # rax reloads the bool (untouched: immortal)
+    lea rcx, [rip + aython_true]  # rcx = immortal True address
+    cmp rax, rcx  # is this iterable element in self?
+    jne set_issuperset_iter_false  # missing: the answer is False (element still parked)
+    mov rdi, [rsp + 8]  # arg = owned element, to release (hit path)
+    call aython_decref  # release it and continue
+    inc r15  # advance index
+    jmp set_issuperset_iter_testb  # test the next element
+set_issuperset_iter_false:  # one element missed: the answer is False
+    mov rdi, [rsp + 8]  # arg = owned element, to release (miss path)
+    call aython_decref  # release it before answering
+    lea rdi, [rip + aython_false]  # rdi = immortal False singleton
+    call aython_incref  # own the immortal False for the caller
+    jmp set_issuperset_iter_ret  # join the exit
+set_issuperset_iter_test:  # loop while i < snapshot count (first entry)
+    cmp r15, r13  # compare index against count
+    jl set_issuperset_iter_loop  # test the next element
+    lea rdi, [rip + aython_true]  # every element hit: the answer is True
+    call aython_incref  # own the immortal True for the caller
+    jmp set_issuperset_iter_ret  # join the exit
+set_issuperset_iter_testb:  # loop while i < snapshot count (later entries)
+    cmp r15, r13  # compare index against count
+    jl set_issuperset_iter_loop  # test the next element
+    lea rdi, [rip + aython_true]  # every element hit: the answer is True
+    call aython_incref  # own the immortal True for the caller
+set_issuperset_iter_ret:  # rax holds the owned immortal bool result
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned bool in rax
+
+# ---- obj_update: dict-or-set update dispatcher --------------------------------
+# Inputs: rdi = borrowed dst, rsi = borrowed src. Dict dst tail-calls
+# dict_update (src must be a dict, like before); set dst tail-calls
+# set_update (src may be any iterable, like CPython's set.update); anything
+# else aborts TypeError. No frame: the jmp hands our return address to the
+# helper, so the helper returns straight to our caller.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_update  # export for generated method code
+.type obj_update, @function  # mark symbol as a function
+obj_update:  # rdi = dst, rsi = src (both borrowed) -> void
+    mov rax, [rdi + 8]  # rax = dst tag at offset 8
+    lea rcx, [rip + type_dict]  # dict tag?
+    cmp rax, rcx  # compare dst tag against dict
+    je dict_update  # dict dst: existing dict-to-dict copy path
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare dst tag against set
+    je set_update  # set dst: generic iterable add path above
+    jmp abort_type  # anything else is a TypeError, like CPython
 
 # ---- Goal 2: program I/O (merged side: kept in place) ----
 # ---- file_read_all -------------------------------------------------------

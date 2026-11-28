@@ -23,7 +23,9 @@ to nested ``for`` loops plus ``append``/setitem/``add``; generator
 expressions refused; every target is flat and shares the enclosing
 scope), ``f"..."`` strings with plain ``{expr}``
 interpolation over int/str/bool/None (no conversions or format specs),
-``BinOp`` (``+ - * / // %``; ``-`` on two sets is the difference),
+``BinOp`` (``+ - * / // %``; ``-`` on two sets is the difference,
+``|``/``&``/``^`` on two sets are union/intersection/symmetric difference
+and bitwise on two ints/bools),
 ``UnaryOp``
 (``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
@@ -35,7 +37,9 @@ single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``rstrip``/``upper``/``lower``/``startswith``/``endswith``/``splitlines``/
 ``count``;
 ``list``: ``append``/``extend``/``pop``/``remove``;
-``set``: ``add``/``remove``/``discard``/``pop``; ``dict``:
+``set``: ``add``/``remove``/``discard``/``pop``/``update``/
+``intersection``/``union``/``difference``/``symmetric_difference``/
+``issubset``/``issuperset``; ``dict``:
 ``get``/``pop``/``keys``/``values``/``items``/``update``/
 ``setdefault``) or to a user-defined function.
 """
@@ -490,11 +494,13 @@ def _check_name_load(node: ast.Name, variables: list[str], scope: list[str] | No
 
 
 def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a binary operation (``+ - * / // %`` only).
+    """Validate a binary operation (``+ - * / // %`` plus set ``| & ^``).
 
     True division (``/``) always yields a float, like CPython (``7 / 2``
     is ``3.5``); the runtime promotes mixed int/float operands and aborts
-    ``ZeroDivisionError`` on a zero divisor.
+    ``ZeroDivisionError`` on a zero divisor. Set ``-``/``|``/``&``/``^``
+    dispatch in the runtime (bitwise on two ints/bools, ``TypeError``
+    on other mixes, like CPython).
 
     Args:
         node: The ``BinOp`` node whose operands are checked recursively.
@@ -502,9 +508,9 @@ def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[st
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On power, bitwise, or other operators.
+        FrontendError: On power, shifts, or other operators.
     """
-    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BitOr, ast.BitAnd, ast.BitXor)):
         raise _unsupported(f"binary operator {type(node.op).__name__}")
     check_expr(node.left, variables, funcs, scope)
     check_expr(node.right, variables, funcs, scope)
@@ -656,8 +662,8 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
     ``TypeError`` at runtime, like calling ``"s".append`` would.
     Set operators ``|``/``&``/``^`` never reach this check: they parse
     as ``BinOp`` with ``BitOr``/``BitAnd``/``BitXor``, which
-    ``_check_binop`` refuses, so set union/intersection stay refused
-    with a message naming the operator. Set difference reuses ``-``,
+    ``_check_binop`` admits and the runtime dispatches (non-set operands
+    abort ``TypeError``, like CPython). Set difference reuses ``-``,
     which ``_check_binop`` already admits and the runtime dispatches.
 
     Args:
@@ -760,7 +766,9 @@ BUILTIN_ARITIES: dict[str, tuple[int, int]] = {
 # receiver, matching the existing ``append`` behavior. Set ``pop`` takes
 # no arguments while list/dict ``pop`` takes up to two: the frontend
 # admits the union (0-2) and the runtime aborts a set pop with arguments,
-# like CPython.
+# like CPython. ``update`` covers both dicts (one dict arg) and sets (one
+# iterable arg); the runtime dispatches on the receiver tag. The set
+# query/builders below all take exactly one iterable-or-set argument.
 METHOD_ARITIES: dict[str, tuple[int, int]] = {
     "append": (1, 1),
     "extend": (1, 1),
@@ -768,6 +776,12 @@ METHOD_ARITIES: dict[str, tuple[int, int]] = {
     "remove": (1, 1),
     "add": (1, 1),
     "discard": (1, 1),
+    "intersection": (1, 1),
+    "union": (1, 1),
+    "difference": (1, 1),
+    "symmetric_difference": (1, 1),
+    "issubset": (1, 1),
+    "issuperset": (1, 1),
     "split": (0, 1),
     "join": (1, 1),
     "find": (1, 3),
