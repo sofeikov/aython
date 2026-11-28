@@ -621,6 +621,9 @@ class Fuzzer:
 
         Loop bodies skip ``if`` (the increment must stay unconditional)
         and function bodies are validated against their own scope.
+        Classes are out of scope for generation: no ``class`` statement,
+        instantiation, or attribute access is ever emitted (only builtin
+        method calls on plain containers).
 
         Args:
             env: Tracked names; updated in place for assignments.

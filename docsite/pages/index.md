@@ -1,6 +1,6 @@
 # aython
 
-A tiny Python subset that runs as hand-written x86-64 assembly on Linux. Branches, loops, functions, iteration, and exceptions: `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts, and `range(...)`, `try`/`except`/`finally`, `and`/`or` chains, top-level `def`. No CPython at runtime — the executable is yours, down to the `mmap` and the `write` syscalls.
+A tiny Python subset that runs as hand-written x86-64 assembly on Linux. Branches, loops, functions, minimal classes, iteration, and exceptions: `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts, and `range(...)`, `try`/`except`/`finally`, `and`/`or` chains, top-level `def`, minimal `class`. No CPython at runtime — the executable is yours, down to the `mmap` and the `write` syscalls.
 
 This site is the learning companion: [get started](start/) with the toolchain, then [read the assembly](reader/) pane by pane — Python on the left, generated assembly in the middle, runtime helpers on the right, all built from the repository itself at site-build time.
 

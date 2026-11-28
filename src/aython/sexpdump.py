@@ -36,6 +36,7 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (augassign <op> (name x) <expr>)   op: one of + - * **
     (expr <call>)
     (doc "<escaped>")             a bare str literal (docstring), skipped by codegen
+    (class <name> (block ...))    methods spell as plain (def ...) inside
     (if <test> (block ...) (block ...))
     (while <test> (block ...))
     (for <target> <iter> (block ...))
@@ -305,12 +306,16 @@ class _Dumper:
                 return idx + 1
         return after_lineno
 
-    def statement(self, node: ast.stmt, depth: int) -> str | None:
+    def statement(self, node: ast.stmt, depth: int, in_class: bool = False) -> str | None:
         """Render one statement node as a sexp string.
 
         Args:
             node: The statement to render.
-            depth: Function-nesting depth (``def`` only at zero).
+            depth: Function-nesting depth (``def`` only at zero,
+                methods at one inside a class body).
+            in_class: True while rendering a class body, where
+                ``def`` spells a method (depth one) instead of
+                refusing as nested.
 
         Returns:
             The canonical sexp for the statement, or None for a bare
@@ -329,17 +334,19 @@ class _Dumper:
         if isinstance(node, ast.Expr):
             return self._expr_statement(node)
         if isinstance(node, ast.If):
-            return self._if(node, depth)
+            return self._if(node, depth, in_class)
         if isinstance(node, ast.While):
             if node.orelse:
                 raise _unsupported(self._clause_line("else", node.orelse[0].lineno))
             test = self.expr(node.test)
-            body = self._block(node.body, depth)
+            body = self._block(node.body, depth, in_class)
             return f"(while {test} {body})"
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            return self._for(node, depth)
+            return self._for(node, depth, in_class)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return self._def(node, depth)
+            return self._def(node, depth, in_class)
+        if isinstance(node, ast.ClassDef):
+            return self._class(node, depth)
         if isinstance(node, ast.Import):
             return self._import(node)
         if isinstance(node, ast.ImportFrom):
@@ -353,23 +360,25 @@ class _Dumper:
         if isinstance(node, ast.Delete):
             return self._delete(node)
         if isinstance(node, ast.Try):
-            return self._try(node, depth)
+            return self._try(node, depth, in_class)
         if isinstance(node, ast.Raise):
             return self._raise(node)
         raise _unsupported(line)
 
-    def _block(self, stmts: list[ast.stmt], depth: int) -> str:
+    def _block(self, stmts: list[ast.stmt], depth: int, in_class: bool = False) -> str:
         """Render a statement list as an inline ``(block ...)`` sexp.
 
         Args:
             stmts: Statements of the block (never empty in the subset).
             depth: Function-nesting depth for the statements.
+            in_class: True while rendering a class body (methods
+                allowed at depth one).
 
         Returns:
             The inline block sexp (bare ``x: T`` lines contribute
             nothing; an all-annotation block spells ``(block)``).
         """
-        inner = " ".join(s for s in (self.statement(stmt, depth) for stmt in stmts) if s is not None)
+        inner = " ".join(s for s in (self.statement(stmt, depth, in_class) for stmt in stmts) if s is not None)
         if inner:
             return f"(block {inner})"
         return "(block)"
@@ -397,8 +406,9 @@ class _Dumper:
         """Render an assignment target.
 
         Args:
-            node: Target in ``Store`` context: a plain name, a
-                subscript with a name base, or a flat tuple of names.
+            node: Target in ``Store`` context: a plain name, an
+                instance attribute, a subscript with a name base,
+                or a flat tuple of names.
 
         Returns:
             The target sexp.
@@ -411,6 +421,8 @@ class _Dumper:
             return f"(name {node.id})"
         if isinstance(node, ast.Subscript):
             return self._subscript(node, store=True)
+        if isinstance(node, ast.Attribute):
+            return f"(attr {self.expr(node.value)} {node.attr})"
         if isinstance(node, ast.Tuple):
             names: list[str] = []
             for element in node.elts:
@@ -493,28 +505,30 @@ class _Dumper:
             return "(doc \"" + leaf[len('(str "'):]
         raise _unsupported(line)
 
-    def _if(self, node: ast.If, depth: int) -> str:
+    def _if(self, node: ast.If, depth: int, in_class: bool = False) -> str:
         """Render an ``if``/``elif``/``else`` statement.
 
         Args:
             node: The ``If`` node; ``elif`` arrives nested in orelse.
             depth: Function-nesting depth for the branches.
+            in_class: True while rendering a class body.
 
         Returns:
             The ``(if ...)`` sexp with both branch blocks spelled.
         """
         test = self.expr(node.test)
-        then = self._block(node.body, depth)
-        otherwise = self._block(node.orelse, depth)
+        then = self._block(node.body, depth, in_class)
+        otherwise = self._block(node.orelse, depth, in_class)
         return f"(if {test} {then} {otherwise})"
 
-    def _for(self, node: ast.For | ast.AsyncFor, depth: int) -> str:
+    def _for(self, node: ast.For | ast.AsyncFor, depth: int, in_class: bool = False) -> str:
         """Render a ``for x in ...`` loop.
 
         Args:
             node: The ``For`` node; the target is a plain name or a
                 flat tuple of names.
             depth: Function-nesting depth for the body.
+            in_class: True while rendering a class body.
 
         Returns:
             The ``(for ...)`` sexp.
@@ -540,10 +554,10 @@ class _Dumper:
         else:
             raise _unsupported(line)
         walked = self.expr(node.iter)
-        body = self._block(node.body, depth)
+        body = self._block(node.body, depth, in_class)
         return f"(for {rendered_target} {walked} {body})"
 
-    def _def(self, node: ast.FunctionDef | ast.AsyncFunctionDef, depth: int) -> str:
+    def _def(self, node: ast.FunctionDef | ast.AsyncFunctionDef, depth: int, in_class: bool = False) -> str:
         """Render a top-level function definition with flexible params.
 
         Plain positionals stay bare names (``(def f (a b) ...)``), so
@@ -557,7 +571,10 @@ class _Dumper:
 
         Args:
             node: The ``def`` node with a flexible signature.
-            depth: Function-nesting depth; definitions only at zero.
+            depth: Function-nesting depth; definitions only at zero
+                (methods at one inside a class body).
+            in_class: True while rendering a class body, where
+                ``def`` spells a method instead of refusing.
 
         Returns:
             The ``(def ...)`` sexp.
@@ -568,7 +585,7 @@ class _Dumper:
                 annotations are parsed and ignored (never evaluated).
         """
         line = node.lineno
-        if depth != 0:
+        if depth != 0 and not (in_class and depth == 1):
             raise _unsupported(line)
         if isinstance(node, ast.AsyncFunctionDef):
             raise _unsupported(line)
@@ -611,6 +628,38 @@ class _Dumper:
             params.append(f"(kwarg (name {node.args.kwarg.arg}))")
         body = self._block(node.body, depth + 1)
         return f"(def {node.name} ({' '.join(params)}) {body})"
+
+    def _class(self, node: ast.ClassDef, depth: int) -> str:
+        """Render a minimal class definition.
+
+        The sexp is syntactic: any body statement prints (methods as
+        plain ``(def ...)`` nodes — the reference never renames them),
+        and only the header shape is checked here. Base classes,
+        keywords (``metaclass=...``), and decorators are
+        recognized-but-refused; nesting (a class inside a function or
+        another class) is refused too. Semantic checks (methods-only
+        bodies, name uniqueness) stay in ``frontend.py``.
+
+        Args:
+            node: The ``ClassDef`` node with a bare name.
+            depth: Nesting depth; classes only at zero.
+
+        Returns:
+            The ``(class <name> <body>)`` sexp.
+
+        Raises:
+            SexpError: On nested classes, decorators, bases, or
+                keywords.
+        """
+        line = node.lineno
+        if depth != 0:
+            raise _unsupported(line)
+        if node.decorator_list:
+            raise _unsupported(line)
+        if node.bases or node.keywords:
+            raise _unsupported(line)
+        body = self._block(node.body, 1, True)
+        return f"(class {node.name} {body})"
 
     def _import(self, node: ast.Import) -> str:
         """Render an ``import m [, n [as l]]`` statement.
@@ -703,12 +752,13 @@ class _Dumper:
         index = self.expr(target.slice)
         return f"(del {base} {index})"
 
-    def _try(self, node: ast.Try, depth: int) -> str:
+    def _try(self, node: ast.Try, depth: int, in_class: bool = False) -> str:
         """Render a ``try``/``except`` block.
 
         Args:
             node: The ``Try`` node with body and handler list.
             depth: Function-nesting depth for the bodies.
+            in_class: True while rendering a class body.
 
         Returns:
             The ``(try ...)`` sexp.
@@ -725,7 +775,7 @@ class _Dumper:
             raise _unsupported(self._clause_line("finally", node.finalbody[0].lineno))
         if not node.handlers:
             raise _unsupported(line)
-        body = self._block(node.body, depth)
+        body = self._block(node.body, depth, in_class)
         handlers: list[str] = []
         for handler in node.handlers:
             if handler.name is not None:
@@ -744,7 +794,7 @@ class _Dumper:
                 kind = "(tuple)" if not kinds else f"(tuple {' '.join(kinds)})"
             else:
                 raise _unsupported(handler.lineno or line)
-            handlers.append(f"(handler {kind} {self._block(handler.body, depth)})")
+            handlers.append(f"(handler {kind} {self._block(handler.body, depth, in_class)})")
         return f"(try {body} {' '.join(handlers)})"
 
     def _raise(self, node: ast.Raise) -> str:
@@ -830,7 +880,7 @@ class _Dumper:
         if isinstance(node, ast.Starred):
             raise _unsupported(line)
         if isinstance(node, ast.Attribute):
-            raise _unsupported(line)
+            return f"(attr {self.expr(node.value)} {node.attr})"
         if isinstance(node, ast.NamedExpr):
             raise _unsupported(line)
         raise _unsupported(line)

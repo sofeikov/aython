@@ -74,6 +74,16 @@ modules (`_abc`, `sys`, `_io`, `_ast`, `_types`), relative imports
 (24), dotted imports (7), in-function imports (6). `class`
 definition (13) is the next wall after imports.
 
+## 2026-11-28: minimal classes (+0, floor holds 25)
+
+Top-level classes with methods, `__init__` at construction, and
+instance attribute reads/writes over plain-dict instances (no new
+heap object). 25/637 files accepted (3.9%): the count holds while the
+wall sharpens — `class definition in imported module` (45) is now the
+top blocker (cross-module classes refused by design), then `class`
+bases (7, inheritance refused), dotted imports (7), and missing
+C-extension modules.
+
 ## 2026-11-28: relative imports (+0, floor holds 25)
 
 `from . import m` / `from .m import f [as g]` (level 1 same-dir,

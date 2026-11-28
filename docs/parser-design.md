@@ -232,6 +232,27 @@ moved together, keeping the gate at zero mismatch) and the frontend
 refuses only what packages would need (level 3+ as above the
 top-level package, dotted parts after the dots).
 
+## Classes (done)
+
+Minimal classes parse in `parse.s` (new `.Pclass` after `.Pdef`,
+new node tag 50 `CLASS`) and print as `(class <name> (block ...))`
+with methods as plain `(def ...)` nodes inside — the reference
+(`sexpdump._class`) never renames them, so both sides agree
+byte-for-byte. Only the header shape is checked at this layer:
+`class Name:` or `class Name():` (the empty parens are admitted and
+discarded); any base class, keyword, or decorator refuses
+`unsupported`, nested classes refuse `unsupported` (tracked with a
+new `class_depth` counter beside `func_depth`, so `def` methods still
+parse inside the body while `class` inside a function or class does
+not), and malformed headers refuse `bad token`. Bare attribute reads
+(`c.x`) parse now too: `.Ppost_attr` builds the `ATTR` node and chains
+back into `.Ppost_loop` when no `(` follows, and `.Pae_assign`
+accepts `ATTR` targets — so `(attr ...)` spells loads, stores, and
+call receivers with one shape on both sides. Slice-5 subset files
+never contain either shape, and the emitter refuses `(class ...)`
+like every other non-straight-line head (`parser: unsupported`),
+so `emitdiff.sh` still passes unmodified.
+
 ## Conventions (track-wide)
 
 - Same assembly standards as `runtime.s`: `.intel_syntax noprefix`,
