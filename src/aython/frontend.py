@@ -22,8 +22,12 @@ package paths, so ``.m`` reads ``m``), so ``if __name__ == "__main__":`` guards
 behave like CPython. Resolution is sibling-only (``m`` means ``m.py``
 beside the importing file, level 1; ``..`` means beside its parent, level 2);
 dotted modules (including dotted parts after relative dots), ``from m
-import *``, in-function imports, unknown from-names, and ``del
-mod.attr`` are refused.
+import *``, unknown from-names, and ``del
+mod.attr`` are refused. In-function ``import``/``from`` inline at the
+import point inside the function body with no new machinery: defs would
+be nested (refused as nested ``def``), bare ``m.attr`` reads
+module-level flattened names invisible in functions (refused as
+unassigned globals), while from-imports bind true locals and work.
 
 Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
 unpacking, ``a[i]`` target, or ``c.x`` instance-attribute target,
@@ -1847,7 +1851,7 @@ def _expand_imports(tree: ast.Module, filename: str) -> ast.Module:
     Raises:
         FrontendError: On missing modules, circular imports, dotted
             modules, above-top-level relative imports, star imports,
-            unknown from-names, in-function imports, ``__name__``
+            unknown from-names, ``__name__``
             stores, or ``del mod.attr``.
     """
     entry_dir = os.path.dirname(os.path.abspath(filename or ""))
@@ -2122,9 +2126,9 @@ class _ImportScope:
         Args:
             job: Shared loader holding every module's name sets.
             modname: Module whose statements are being rewritten.
-            in_function: True inside a function body (imports refused,
-                only locals, call targets, module attributes, and
-                ``__name__`` still rewrite).
+            in_function: True inside a function body (only locals,
+                call targets, module attributes, and ``__name__``
+                still rewrite; imports inline at the import point).
 
         Returns:
             Nothing.
@@ -2135,14 +2139,15 @@ class _ImportScope:
         self.mod_alias: dict[str, str] = {}
         self.func_alias: dict[str, str] = {}
         self.class_alias: dict[str, str] = {}
-        self.func_locals: frozenset[str] = frozenset()
+        self.func_locals: set[str] = set()
 
     def child_function(self, func_locals: frozenset[str]) -> "_ImportScope":
         """Derive the scope for one function body.
 
         Args:
             func_locals: Parameter plus assigned-local names of the
-                function (reads of these stay unprefixed function slots).
+                function (reads of these stay unprefixed function slots;
+                from-imported variable copies join on binding).
 
         Returns:
             A function-body scope with copied alias maps, so a local
@@ -2152,7 +2157,7 @@ class _ImportScope:
         child.mod_alias = dict(self.mod_alias)
         child.func_alias = dict(self.func_alias)
         child.class_alias = dict(self.class_alias)
-        child.func_locals = func_locals
+        child.func_locals = set(func_locals)
         return child
 
     def prefix(self) -> str:
@@ -2192,7 +2197,7 @@ class _ImportScope:
             Replacement statements for the merged tree.
 
         Raises:
-            FrontendError: On in-function imports or refused shapes.
+            FrontendError: On refused shapes.
         """
         if isinstance(stmt, ast.Import):
             return self.do_import(stmt)
@@ -2214,7 +2219,10 @@ class _ImportScope:
         The first import of a module emits its statements; later imports
         of the same module only record the alias (CPython's module
         cache). The statement itself emits nothing: module names are
-        not runtime values.
+        not runtime values. Inside a function body the module statements
+        inline at that point like any other statements (defs would nest
+        and refuse as nested ``def``; later ``m.attr`` reads are
+        module-level names invisible to function slots).
 
         Args:
             stmt: The ``Import`` node with one or more aliases.
@@ -2223,11 +2231,9 @@ class _ImportScope:
             Inlined helper statements, possibly empty.
 
         Raises:
-            FrontendError: On in-function, dotted, missing, circular,
+            FrontendError: On dotted, missing, circular,
                 or colliding imports.
         """
-        if self.in_function:
-            raise _unsupported("import statement inside function (imports are module-level only)")
         out: list[ast.stmt] = []
         for alias in stmt.names:
             modname = alias.name
@@ -2251,7 +2257,10 @@ class _ImportScope:
         then binds locally: a variable becomes a plain copy assignment
         (``g = m__f``), so rebinding never touches the module, while a
         function records a call-site alias (functions are not values).
-        ``from . import m`` binds each named submodule like a plain
+        Inside a function body the same binding happens in the function
+        scope: variable copies are true locals (visible to later reads
+        and added to the function locals), call aliases resolve later
+        calls in that function. ``from . import m`` binds each named submodule like a plain
         import (``m.attr`` access, no copy); ``from .m import f`` and
         ``from ..m import f`` resolve the module against the walked-up
         base directory and bind like the absolute form. Everything else
@@ -2267,12 +2276,10 @@ class _ImportScope:
             assignment per imported variable.
 
         Raises:
-            FrontendError: On in-function, above-top-level (level 3+),
+            FrontendError: On above-top-level (level 3+),
                 dotted, star, missing, circular, or unknown-name
                 imports.
         """
-        if self.in_function:
-            raise _unsupported("import statement inside function (imports are module-level only)")
         level = stmt.level
         if level > MAX_RELATIVE_LEVEL:
             raise _unsupported(
@@ -2335,17 +2342,24 @@ class _ImportScope:
                 self.func_alias.pop(local, None)
                 self.class_alias.pop(local, None)
                 self.func_alias[local] = prefix + alias.name
-                self.job.defined(self.modname).discard(local)
+                if not self.in_function:
+                    self.job.defined(self.modname).discard(local)
             elif alias.name in self.job.classnames(modname):
                 self.func_alias.pop(local, None)
                 self.class_alias.pop(local, None)
                 self.class_alias[local] = prefix + alias.name
-                self.job.defined(self.modname).discard(local)
+                if not self.in_function:
+                    self.job.defined(self.modname).discard(local)
             elif alias.name in self.job.defined(modname):
                 self.func_alias.pop(local, None)
                 self.class_alias.pop(local, None)
-                self.job.defined(self.modname).add(local)
-                target = ast.Name(id=self.prefix() + local, ctx=ast.Store())
+                if self.in_function:
+                    self.func_locals.add(local)
+                    target_id = local
+                else:
+                    self.job.defined(self.modname).add(local)
+                    target_id = self.prefix() + local
+                target = ast.Name(id=target_id, ctx=ast.Store())
                 value = ast.Name(id=prefix + alias.name, ctx=ast.Load())
                 copy = ast.Assign(targets=[target], value=value)
                 ast.copy_location(copy, stmt)

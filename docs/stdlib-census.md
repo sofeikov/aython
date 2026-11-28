@@ -102,6 +102,16 @@ a runtime-abort hole the imports slice exposed).
 guarantee). Accepted stays 25/637 (3.9%): the `class definition in
 imported module` wall (45) dissolved into the usual missing-module,
 dotted, and in-function blockers.
+
+## 2026-11-28: in-function imports (+0, floor holds 25)
+
+`import m` / `from m import ...` inside function bodies inline at the
+import point like any other statements: from-imports bind true
+locals, while defs would nest (refused as nested `def`) and bare
+`m.attr` reads stay module-level names (refused as unassigned
+globals). Accepted stays 25/637 (3.9%): the 9-file in-function wall
+dissolved, leaving missing C-extension modules, dotted imports (7),
+and `class` bases (7) on top.
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
