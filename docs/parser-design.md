@@ -251,7 +251,11 @@ accepts `ATTR` targets — so `(attr ...)` spells loads, stores, and
 call receivers with one shape on both sides. Slice-5 subset files
 never contain either shape, and the emitter refuses `(class ...)`
 like every other non-straight-line head (`parser: unsupported`),
-so `emitdiff.sh` still passes unmodified.
+so `emitdiff.sh` still passes unmodified. Cross-module classes need
+no parser change: the sexp is per-file and syntactic (each file still
+spells its own `(class ...)`), while module flattening and
+`m__`-prefixed method names live entirely in the host frontend —
+the sexp gate stays at zero mismatch with both sides unchanged.
 
 ## Conventions (track-wide)
 

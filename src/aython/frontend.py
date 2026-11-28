@@ -1886,6 +1886,7 @@ class _ImportJob:
         self._modaliases: dict[str, dict[str, str]] = {}
         self._defined: dict[str, set[str]] = {}
         self._defnames: dict[str, set[str]] = {}
+        self._classnames: dict[str, set[str]] = {}
         self._done: set[str] = set()
         self._stack: list[str] = []
 
@@ -1904,9 +1905,10 @@ class _ImportJob:
         self._trees[modname] = tree
         self._dirs[modname] = directory
         self._labels[modname] = label
-        defined, defnames = _module_defined_names(tree)
+        defined, defnames, classnames = _module_defined_names(tree)
         self._defined[modname] = defined
         self._defnames[modname] = defnames
+        self._classnames[modname] = classnames
 
     def load_module(self, modname: str, importer_dir: str, importer_label: str) -> str:
         """Parse and register a sibling module, refusing bad shapes.
@@ -2064,6 +2066,17 @@ class _ImportJob:
         """
         return self._defnames[modname]
 
+    def classnames(self, modname: str) -> set[str]:
+        """Top-level class names defined by a module.
+
+        Args:
+            modname: Module whose classes are queried.
+
+        Returns:
+            Original (unprefixed) class names for from-import checks.
+        """
+        return self._classnames[modname]
+
     def importer_dir(self, modname: str) -> str:
         """Directory a module's own sibling imports resolve against.
 
@@ -2112,12 +2125,16 @@ class _ImportScope:
             in_function: True inside a function body (imports refused,
                 only locals, call targets, module attributes, and
                 ``__name__`` still rewrite).
+
+        Returns:
+            Nothing.
         """
         self.job = job
         self.modname = modname
         self.in_function = in_function
         self.mod_alias: dict[str, str] = {}
         self.func_alias: dict[str, str] = {}
+        self.class_alias: dict[str, str] = {}
         self.func_locals: frozenset[str] = frozenset()
 
     def child_function(self, func_locals: frozenset[str]) -> "_ImportScope":
@@ -2134,6 +2151,7 @@ class _ImportScope:
         child = _ImportScope(self.job, self.modname, in_function=True)
         child.mod_alias = dict(self.mod_alias)
         child.func_alias = dict(self.func_alias)
+        child.class_alias = dict(self.class_alias)
         child.func_locals = func_locals
         return child
 
@@ -2220,6 +2238,7 @@ class _ImportScope:
                 raise _unsupported(f"import statement: circular import ({self.job.cycle_chain(modname)})")
             self.job.load_module(modname, self.job.importer_dir(self.modname), self.job.importer_label(self.modname))
             self.func_alias.pop(local, None)
+            self.class_alias.pop(local, None)
             self.mod_alias[local] = modname
             if not self.job.is_done(modname):
                 out.extend(self.job.expand_module(modname))
@@ -2308,16 +2327,23 @@ class _ImportScope:
             if alias.name not in defined and self.job.submodule(modname, alias.name) is None:
                 raise _unsupported(
                     f"import statement: unknown name {alias.name!r} in from {display!r} import "
-                    f"(no such def or assignment in {modname + MODULE_SUFFIX})"
+                    f"(no such def, class, or assignment in {modname + MODULE_SUFFIX})"
                 )
             local = alias.asname or alias.name
             self.mod_alias.pop(local, None)
             if alias.name in self.job.defnames(modname):
                 self.func_alias.pop(local, None)
+                self.class_alias.pop(local, None)
                 self.func_alias[local] = prefix + alias.name
+                self.job.defined(self.modname).discard(local)
+            elif alias.name in self.job.classnames(modname):
+                self.func_alias.pop(local, None)
+                self.class_alias.pop(local, None)
+                self.class_alias[local] = prefix + alias.name
                 self.job.defined(self.modname).discard(local)
             elif alias.name in self.job.defined(modname):
                 self.func_alias.pop(local, None)
+                self.class_alias.pop(local, None)
                 self.job.defined(self.modname).add(local)
                 target = ast.Name(id=self.prefix() + local, ctx=ast.Store())
                 value = ast.Name(id=prefix + alias.name, ctx=ast.Load())
@@ -2331,9 +2357,10 @@ class _ImportScope:
                 if sub is None:
                     raise _unsupported(
                         f"import statement: unknown name {alias.name!r} in from {display!r} import "
-                        f"(no such def or assignment in {modname + MODULE_SUFFIX})"
+                        f"(no such def, class, or assignment in {modname + MODULE_SUFFIX})"
                     )
                 self.func_alias.pop(local, None)
+                self.class_alias.pop(local, None)
                 self.mod_alias[local] = sub
         return out
 
@@ -2371,6 +2398,7 @@ class _ImportScope:
                 raise _unsupported(f"import statement: circular import ({self.job.cycle_chain(modname)})")
             self.job.load_module(modname, base_dir, self.job.importer_label(self.modname))
             self.func_alias.pop(local, None)
+            self.class_alias.pop(local, None)
             self.mod_alias[local] = modname
             if not self.job.is_done(modname):
                 out.extend(self.job.expand_module(modname))
@@ -2407,39 +2435,40 @@ class _ImportScope:
             Nothing; alias maps lose ``name`` when present.
         """
         self.func_alias.pop(name, None)
+        self.class_alias.pop(name, None)
         self.mod_alias.pop(name, None)
 
     def transform_class(self, node: ast.ClassDef) -> ast.stmt:
-        """Rewrite one entry-module class and its method bodies.
+        """Rewrite one class and its method bodies with module prefix.
 
-        Classes live in the entry module only (imported helpers
-        defining one are refused: cross-module classes are out of the
-        minimal slice). The class name keeps the entry prefix (empty)
-        and shadows any alias, like a rebinding; each method keeps its
-        short name (flattening to ``<Class>__<method>`` happens at
-        registration) while its defaults and body rewrite with a
-        method-locals child scope, so ``mod.attr`` uses inside methods
-        resolve exactly like top-level function bodies.
+        Entry-module classes keep their name (empty prefix); helper-module
+        classes gain the module prefix (``C`` in ``m.py`` becomes
+        ``m__C``), so methods flatten to ``m__C__<method>`` with no new
+        heap kind. The class name shadows any alias, like a rebinding;
+        each method keeps its short name (flattening to
+        ``<Class>__<method>`` happens at registration) while its defaults
+        and body rewrite with a method-locals child scope, so
+        ``mod.attr`` uses inside methods resolve exactly like top-level
+        function bodies.
 
         Args:
             node: The ``ClassDef`` node to rewrite in place.
 
         Returns:
-            The same node, with method bodies rewritten.
+            The same node, with name prefixed and method bodies rewritten.
 
         Raises:
-            FrontendError: On a class in an imported module (in-function
-                classes pass through: validation refuses them as
-                nested).
+            FrontendError: Never here (in-function classes pass
+                through: validation refuses them as nested; unsupported
+                shapes refuse later during validation, naming the
+                feature).
         """
         if self.in_function:
             return node
+        original = node.name
+        self.drop_binding(original)
         if self.modname != ENTRY_MODULE:
-            raise _unsupported(
-                "class definition in imported module "
-                "(define classes in the entry file only)"
-            )
-        self.drop_binding(node.name)
+            node.name = self.prefix() + original
         for method in node.body:
             if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -2677,7 +2706,8 @@ class _ImportScope:
         Args:
             node: The ``Name`` node to rewrite.
             call_func: True in call-function position (resolves
-                from-imported function aliases and own-module defs).
+                from-imported function and class aliases plus
+                own-module defs).
 
         Returns:
             A ``Constant`` for ``__name__`` loads, the renamed node for
@@ -2704,17 +2734,43 @@ class _ImportScope:
         if call_func and not self.in_function and node.id in self.func_alias:
             node.id = self.func_alias[node.id]
             return node
+        if call_func and not self.in_function and node.id in self.class_alias:
+            node.id = self.class_alias[node.id]
+            return node
         if call_func and self.in_function and node.id in self.job.defnames(self.modname):
             node.id = self.prefix() + node.id
+            return node
+        if call_func and self.in_function and node.id in self.job.classnames(self.modname):
+            if node.id not in self.func_locals:
+                node.id = self.prefix() + node.id
+                return node
+            return node
+        if call_func and self.in_function and node.id in self.func_alias:
+            if node.id not in self.func_locals:
+                node.id = self.func_alias[node.id]
+                return node
+            return node
+        if call_func and self.in_function and node.id in self.class_alias:
+            if node.id not in self.func_locals:
+                node.id = self.class_alias[node.id]
+                return node
+            return node
+        if not call_func and node.id in self.class_alias:
+            if self.in_function and node.id in self.func_locals:
+                return node
+            node.id = self.class_alias[node.id]
             return node
         if self.in_function:
             if node.id in self.func_locals:
                 return node
             if node.id in BUILTIN_CALLABLES:
                 return node
-            if node.id in self.mod_alias or node.id in self.func_alias:
+            if node.id in self.mod_alias or node.id in self.func_alias or node.id in self.class_alias:
                 return node
             if node.id in self.job.defnames(self.modname):
+                node.id = self.prefix() + node.id
+                return node
+            if node.id in self.job.classnames(self.modname):
                 node.id = self.prefix() + node.id
                 return node
             if self.modname != ENTRY_MODULE and node.id in self.job.defined(self.modname):
@@ -2820,12 +2876,12 @@ def _function_local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> froze
         local.add(node.args.vararg.arg)
     if node.args.kwarg is not None:
         local.add(node.args.kwarg.arg)
-    _collect_module_names(list(node.body), local, set())
+    _collect_module_names(list(node.body), local, set(), set())
     return frozenset(local)
 
 
-def _module_defined_names(tree: ast.Module) -> tuple[set[str], set[str]]:
-    """Collect one module's static top-level bound names and def names.
+def _module_defined_names(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
+    """Collect one module's static top-level bound names, defs, and classes.
 
     Module-level compounds (``if``/``while``/``for``/``try`` bodies)
     share the module scope, so their targets count; function bodies have
@@ -2837,24 +2893,28 @@ def _module_defined_names(tree: ast.Module) -> tuple[set[str], set[str]]:
         tree: Parsed module to scan.
 
     Returns:
-        A ``(defined, defnames)`` pair of original (unprefixed) names.
+        A ``(defined, defnames, classnames)`` triple of original
+        (unprefixed) names.
     """
     defined: set[str] = set()
     defnames: set[str] = set()
-    _collect_module_names(list(tree.body), defined, defnames)
-    return defined, defnames
+    classnames: set[str] = set()
+    _collect_module_names(list(tree.body), defined, defnames, classnames)
+    return defined, defnames, classnames
 
 
-def _collect_module_names(stmts: list[ast.stmt], defined: set[str], defnames: set[str]) -> None:
+def _collect_module_names(stmts: list[ast.stmt], defined: set[str], defnames: set[str], classnames: set[str]) -> None:
     """Accumulate top-level bound names from one statement list.
 
     Args:
         stmts: Statements to scan (never a function body).
         defined: Accumulator of bound names, extended in place.
         defnames: Accumulator of top-level def names, extended in place.
+        classnames: Accumulator of top-level class names, extended in
+            place.
 
     Returns:
-        Nothing; both accumulators gain the newly bound names.
+        Nothing; all three accumulators gain the newly bound names.
     """
     for stmt in stmts:
         if isinstance(stmt, ast.Assign):
@@ -2868,22 +2928,25 @@ def _collect_module_names(stmts: list[ast.stmt], defined: set[str], defnames: se
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             defined.add(stmt.name)
             defnames.add(stmt.name)
+        elif isinstance(stmt, ast.ClassDef):
+            defined.add(stmt.name)
+            classnames.add(stmt.name)
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
             _collect_target_names(stmt.target, defined)
-            _collect_module_names(list(stmt.body), defined, defnames)
-            _collect_module_names(list(stmt.orelse), defined, defnames)
+            _collect_module_names(list(stmt.body), defined, defnames, classnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames, classnames)
         elif isinstance(stmt, ast.If):
-            _collect_module_names(list(stmt.body), defined, defnames)
-            _collect_module_names(list(stmt.orelse), defined, defnames)
+            _collect_module_names(list(stmt.body), defined, defnames, classnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames, classnames)
         elif isinstance(stmt, ast.While):
-            _collect_module_names(list(stmt.body), defined, defnames)
-            _collect_module_names(list(stmt.orelse), defined, defnames)
+            _collect_module_names(list(stmt.body), defined, defnames, classnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames, classnames)
         elif isinstance(stmt, ast.Try):
-            _collect_module_names(list(stmt.body), defined, defnames)
+            _collect_module_names(list(stmt.body), defined, defnames, classnames)
             for handler in stmt.handlers:
-                _collect_module_names(list(handler.body), defined, defnames)
-            _collect_module_names(list(stmt.orelse), defined, defnames)
-            _collect_module_names(list(stmt.finalbody), defined, defnames)
+                _collect_module_names(list(handler.body), defined, defnames, classnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames, classnames)
+            _collect_module_names(list(stmt.finalbody), defined, defnames, classnames)
         elif isinstance(stmt, (ast.Expr,)):
             for child in ast.walk(stmt):
                 if isinstance(child, (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
