@@ -31,28 +31,4 @@ except ZeroDivisionError:
     print("caught")
 ```
 
-Allowed: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts (keys), and `range(...)`, `try`/`except` (no `else`, `finally`, or `as`), `raise <Kind>`, `and`/`or` chains, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`; ints, `True`/`False`/`None`, ASCII strings, lists, dicts, ranges; `+ - * // %` with Python floor semantics, unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi:step]` slices. Refused with `aython: unsupported: ...`: imports, and anything outside that list.
-
-Integers are boxed signed 64-bit (small ints from -5 to 256 are shared singletons, like CPython's cache). Overflow aborts (`aython: OverflowError`) instead of growing a bigint. A runtime failure with no matching `except` prints one line to stderr and exits 1 — no tracebacks.
-
-## Run it
-
-From the repo root:
-
-```bash
-uv run aython run demo.py
-```
-
-This writes `demo.s.gen`, `demo.o`, `demo.elf` next to the source, then executes the ELF.
-
-## Check it against CPython
-
-```bash
-uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
-```
-
-Each corpus file in `tests/mvp/` carries its expectation in a `# mvp:` marker: `pass`, `error:<Kind>`, `abort:<Kind>`, or `reject:<substr>`.
-
-## Next
-
-[Read the assembly](reader/) to see what the frontend emits for these programs and what each runtime helper does — the page is generated from the same sources you just ran.
+Allowed: assignment (including `a, b = ...` unpacking, `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, tuples, strings, dicts (keys), and `range(...)` (targets may unpack: `for k, v in pairs:`), `try`/`except` (no `else`, `finally`, or `as`), `raise <Kind>`, `and`/`or` chains, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`; ints, `True`/`False`/`None`, ASCII strings, lists, tuples, dicts, ranges; `+ - * // %` with Python floor semantics, unary `-`, `not`, single comparisons (ordering, equality, `is`/`is not`, `in`/`not in`), `a[i]`, `a[lo:hi:step]` slices. Refused with `aython: unsupported: ...`: imports, and anything outside that list.

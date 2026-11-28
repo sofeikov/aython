@@ -4,18 +4,21 @@ Parses a source file with :mod:`ast` and rejects anything outside the
 subset with ``aython: unsupported: <feature>``. On success returns the
 variable names in order of first appearance plus the function table.
 
-Supported statements: ``Assign`` (``Name`` or ``a[i]`` target, single
-target only), ``AugAssign`` (``+=``/``-=``/``*=`` on a ``Name``),
-``If``/``elif``/``else`` with any supported test expression, ``while``
-loops (no ``else`` clause), ``for`` loops over lists, strings, dicts,
-and ranges (no ``else`` clause), ``try``/``except`` (no ``else`` or
+Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
+unpacking, or ``a[i]`` target, single target only), ``AugAssign``
+(``+=``/``-=``/``*=`` on a ``Name``), ``If``/``elif``/``else`` with any
+supported test expression, ``while`` loops (no ``else`` clause),
+``for`` loops over lists, tuples, strings, dicts, and ranges (no
+``else`` clause; the target may be a plain name or a flat
+tuple-of-names unpacked per element), ``try``/``except`` (no ``else`` or
 ``finally``, no ``as`` bindings), ``raise <Kind>`` (or ``Kind(...)``),
 top-level ``def`` with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
-int/bool/None constants, ASCII-only ``str`` literals, ``List`` and
-``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
-``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
-single-operator comparisons, ``Subscript`` loads and slices,
+int/bool/None constants, ASCII-only ``str`` literals, ``List``,
+``Tuple``, and ``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp``
+(``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
+single-operator comparisons (ordering, equality, ``is``/``is not``,
+``in``/``not in``), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``*.append``
 or to a user-defined function.
 """
@@ -203,9 +206,39 @@ def _check_assign(node: ast.Assign, variables: list[str], funcs: dict[str, list[
         return
     elif isinstance(target, ast.Subscript) and isinstance(target.ctx, ast.Store):
         _check_subscript_store_target(target, variables, funcs, scope)
+    elif isinstance(target, ast.Tuple) and isinstance(target.ctx, ast.Store):
+        names = _check_unpack_target(target)
+        check_expr(node.value, variables, funcs, scope)
+        for name in names:
+            _remember(variables, name)
+        return
     else:
         raise _unsupported(f"assignment target {type(target).__name__}")
     check_expr(node.value, variables, funcs, scope)
+
+
+def _check_unpack_target(node: ast.Tuple) -> list[str]:
+    """Validate a flat tuple unpacking target, returning its names.
+
+    Only one level of plain ``Name`` elements is admitted (``a, b = ...``,
+    including the parenthesized spelling, which parses identically);
+    nested tuples, subscripts, and starred elements are refused.
+
+    Args:
+        node: The ``Tuple`` node in ``Store`` context.
+
+    Returns:
+        The target names in order.
+
+    Raises:
+        FrontendError: On any non-name or nested element.
+    """
+    names: list[str] = []
+    for element in node.elts:
+        if not isinstance(element, ast.Name) or not isinstance(element.ctx, ast.Store):
+            raise _unsupported("unpacking target (flat tuple of names only)")
+        names.append(element.id)
+    return names
 
 
 def _check_subscript_store_target(node: ast.Subscript, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -357,7 +390,8 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
     elif isinstance(node, ast.Set):
         raise _unsupported("set literal")
     elif isinstance(node, ast.Tuple):
-        raise _unsupported("tuple literal")
+        for element in node.elts:
+            check_expr(element, variables, funcs, scope)
     elif isinstance(node, ast.Starred):
         raise _unsupported("starred expression")
     elif isinstance(node, ast.IfExp):
@@ -496,6 +530,10 @@ def _check_boolop(node: ast.BoolOp, variables: list[str], funcs: dict[str, list[
 def _check_compare(node: ast.Compare, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a comparison (exactly one operator).
 
+    Ordering, equality, identity (``is``/``is not``, a pointer compare),
+    and membership (``in``/``not in`` over lists, tuples, strings, dicts,
+    and ranges) are admitted.
+
     Args:
         node: The ``Compare`` node; chained comparisons are rejected
             because each leg would need its own branch-free lowering.
@@ -503,12 +541,12 @@ def _check_compare(node: ast.Compare, variables: list[str], funcs: dict[str, lis
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On chained comparisons or ``is``/``in`` tests.
+        FrontendError: On chained comparisons or other operators.
     """
     if len(node.ops) != 1 or len(node.comparators) != 1:
         raise _unsupported("chained comparison")
     if not isinstance(
-        node.ops[0], (ast.Lt, ast.LtE, ast.Eq, ast.NotEq, ast.Gt, ast.GtE)
+        node.ops[0], (ast.Lt, ast.LtE, ast.Eq, ast.NotEq, ast.Gt, ast.GtE, ast.Is, ast.IsNot, ast.In, ast.NotIn)
     ):
         raise _unsupported(f"comparison {type(node.ops[0]).__name__}")
     check_expr(node.left, variables, funcs, scope)
@@ -546,7 +584,11 @@ def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str
             check_expr(node.step, variables, funcs, scope)
         return
     if isinstance(node, ast.Tuple):
-        raise _unsupported("multiple indices")
+        # A comma-separated subscript is a tuple key (``d[1, 2]`` means
+        # ``d[(1, 2)]``, like CPython); non-dict containers abort
+        # TypeError at runtime when the helper checks the key type.
+        check_expr(node, variables, funcs, scope)
+        return
     check_expr(node, variables, funcs, scope)
 
 
@@ -677,13 +719,15 @@ def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, li
 
 
 def _check_for(node: ast.For | ast.AsyncFor, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a ``for x in ...`` loop over a list, str, dict, or range.
+    """Validate a ``for x in ...`` loop over a list, tuple, str, dict, or range.
 
-    The target must be a plain name (it is rebound every iteration).
-    The iterable may be any supported expression; un-iterables abort
-    ``TypeError`` at runtime, like CPython. ``for``-``else`` is refused,
-    like ``while``-``else``: it runs only when the loop exhausts, which
-    needs completion tracking the MVP does not have.
+    The target is a plain name (rebound every iteration) or a flat
+    tuple of plain names unpacked from each element (``for k, v in
+    pairs:``); an element of the wrong arity aborts ``ValueError`` at
+    runtime, like CPython. The iterable may be any supported expression;
+    un-iterables abort ``TypeError`` at runtime, like CPython. ``for``-``else``
+    is refused, like ``while``-``else``: it runs only when the loop
+    exhausts, which needs completion tracking the MVP does not have.
 
     Args:
         node: The ``For`` node with target, iterable, and body.
@@ -699,10 +743,16 @@ def _check_for(node: ast.For | ast.AsyncFor, variables: list[str], funcs: dict[s
     if node.orelse:
         raise _unsupported("for-else clause")
     target = node.target
-    if not isinstance(target, ast.Name) or not isinstance(target.ctx, ast.Store):
-        raise _unsupported("for target (plain name only)")
-    check_expr(node.iter, variables, funcs, scope)
-    _remember(variables, target.id)
+    if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
+        check_expr(node.iter, variables, funcs, scope)
+        _remember(variables, target.id)
+    elif isinstance(target, ast.Tuple) and isinstance(target.ctx, ast.Store):
+        names = _check_unpack_target(target)
+        check_expr(node.iter, variables, funcs, scope)
+        for name in names:
+            _remember(variables, name)
+    else:
+        raise _unsupported("for target (plain name or tuple of names only)")
     for stmt in node.body:
         check_statement(stmt, variables, funcs, scope)
 
