@@ -10,6 +10,10 @@ Each corpus file carries a marker in a ``# mvp: ...`` comment:
   CPython: i64 overflow.
 - ``reject:<substr>`` — the frontend must refuse with a message
   containing ``<substr>``; nothing is assembled or run.
+- ``skip`` — helper module, not a standalone program (``inc_*.py``
+  files imported by multi-file tests): reported ok-skip without
+  building, so ``check tests/mvp/*.py`` stays green and corpus recounts
+  exclude them.
 
 A file may also carry ``# mvp-argv: ...`` with shell-like extra
 arguments, passed to both sides (to the ELF as process argv, to CPython
@@ -41,6 +45,9 @@ EXPECT_PASS = "pass"
 EXPECT_ERROR = "error"
 EXPECT_ABORT = "abort"
 EXPECT_REJECT = "reject"
+# Helper modules (``inc_*.py``) carry this marker: they are imported by
+# multi-file tests, never built or run standalone.
+EXPECT_SKIP = "skip"
 # External tools and process policy.
 CPYTHON_CMD = "python3"
 ASSEMBLER_CMD = "as"
@@ -290,6 +297,8 @@ def check_file(path: Path, runtime_src: Path) -> CheckResult:
     kind, payload = parse_expectation(path)
     if kind == EXPECT_REJECT:
         return _check_reject(path, payload)
+    if kind == EXPECT_SKIP:
+        return CheckResult(path.name, EXPECT_SKIP, True, "helper module: not a standalone program (ok-skip)")
     try:
         elf_path = build_program(path, runtime_src)
     except frontend.FrontendError as exc:

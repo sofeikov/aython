@@ -4,9 +4,25 @@ Parses a source file with :mod:`ast` and rejects anything outside the
 subset with ``aython: unsupported: <feature>``. On success returns the
 variable names in order of first appearance plus the function table.
 
+Multi-file programs flatten at compile time: ``import m`` compiles the
+sibling ``m.py`` once (top-level ``def`` names gain an ``m__`` prefix,
+module-level statements execute at the import point in order),
+``from m import f [as g]`` binds locals (a plain ``x = m__x`` copy for
+variables, so rebinding never touches ``m.x``; a call-site rewrite for
+functions, which are not first-class values), and ``mod.attr`` reads
+and calls resolve statically to the prefixed names. No new heap object
+kind exists: modules never materialize at runtime. ``__name__`` is a
+per-module compile-time constant (``"__main__"`` for the entry file,
+the module name for imports), so ``if __name__ == "__main__":`` guards
+behave like CPython. Resolution is sibling-only (``m`` means ``m.py``
+beside the importing file); dotted and relative imports, ``from m
+import *``, in-function imports, unknown from-names, and ``del
+mod.attr`` are refused.
+
 Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
 unpacking, or ``a[i]`` target, single target only), ``AugAssign``
-(``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``If``/``elif``/``else`` with any
+(``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``import``/``from``-``import``
+(module level only, flattened as above), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
@@ -53,6 +69,7 @@ like CPython ``set([1, 2])``), methods
 
 import ast
 import logging
+import os
 
 log = logging.getLogger(__name__)
 
@@ -105,6 +122,11 @@ def parse_source(source: str, filename: str) -> ast.Module:
 def compile_source(source: str, filename: str) -> tuple[ast.Module, list[str], dict[str, list[str]]]:
     """Parse and validate source, collecting frame variables and functions.
 
+    Sibling-module imports are flattened before validation (see
+    :func:`_expand_imports`), so the returned tree is a single merged
+    module: imported statements are inlined at their import point with
+    prefixed names, and no ``Import``/``ImportFrom`` node survives.
+
     Args:
         source: Full text of the candidate program.
         filename: Name used in syntax-error messages only.
@@ -118,8 +140,9 @@ def compile_source(source: str, filename: str) -> tuple[ast.Module, list[str], d
         FrontendError: On syntax errors or subset violations.
     """
     tree = parse_source(source, filename)
-    variables, funcs = check_program(tree)
-    return tree, variables, funcs
+    merged = _expand_imports(tree, filename)
+    variables, funcs = check_program(merged)
+    return merged, variables, funcs
 
 
 def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
@@ -365,6 +388,8 @@ def _check_subscript_store_target(node: ast.Subscript, variables: list[str], fun
     base = node.value
     if not isinstance(base, ast.Name):
         raise _unsupported("subscript store on non-name")
+    if scope is not None and base.id not in scope:
+        raise _unsupported(f"name {base.id!r} is not assigned in this function (no globals or closures in MVP)")
     _remember(variables, base.id)
 
 
@@ -1437,3 +1462,1003 @@ def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[st
             check_expr(argument, variables, funcs, scope)
         return
     raise _unsupported("raise expression (Kind or Kind(... ) only)")
+
+
+# Separator between a module name and its flattened top-level names, so
+# ``def fib`` in ``utils.py`` becomes ``utils__fib`` in the merged tree.
+MODULE_PREFIX_SEP = "__"
+# Entry module name: its own names stay unprefixed and its ``__name__``
+# reads ``"__main__"``, matching CPython.
+ENTRY_MODULE = "__main__"
+ENTRY_MAIN_NAME = "__main__"
+# Sibling source suffix resolved per import (``m`` means ``m.py`` beside
+# the importing file, the same rule the CPython oracle gets via the
+# script directory on ``sys.path``).
+MODULE_SUFFIX = ".py"
+# Bare-name builtins callable from any module scope. Module-attribute
+# calls (``m.f(...)``) rewrite before this check, and methods ride on
+# ``Attribute`` callees, so only plain names need listing here: the
+# print/len/range/file/argv/exit builtins plus every ``BUILTIN_ARITIES``
+# entry. Any other bare callee in a helper module is a cross-module
+# reference (CPython raises ``NameError`` for those: module globals are
+# per-module), so the transformer prefixes it into an unresolvable name
+# and validation refuses it like any other unassigned name.
+BUILTIN_CALLABLES = frozenset(
+    {
+        "print",
+        "len",
+        "range",
+        "read_file",
+        "write_file",
+        "append_file",
+        "argv",
+        "exit",
+        "set",
+        "sorted",
+        "min",
+        "max",
+        "sum",
+        "abs",
+        "enumerate",
+        "zip",
+        "reversed",
+    }
+)
+
+
+def _expand_imports(tree: ast.Module, filename: str) -> ast.Module:
+    """Inline sibling-module imports into one merged module.
+
+    Every ``import``/``from``-``import`` statement is replaced by the
+    imported module's top-level statements (prefixed, executed in order
+    at the import point) plus plain copy assignments for from-imported
+    variables. Function from-imports and module aliases resolve
+    statically during the rewrite, so no ``Import`` node, module
+    attribute, or ``__name__`` read survives into validation.
+
+    Args:
+        tree: Parsed entry module, already known to be an ``ast.Module``.
+        filename: Entry path; sibling modules resolve beside it (a bare
+            name without a directory falls back to the process cwd).
+
+    Returns:
+        A new ``ast.Module`` holding the merged, prefixed statements.
+
+    Raises:
+        FrontendError: On missing modules, circular imports, dotted or
+            relative imports, star imports, unknown from-names,
+            in-function imports, ``__name__`` stores, or ``del mod.attr``.
+    """
+    entry_dir = os.path.dirname(os.path.abspath(filename or ""))
+    if not os.path.isdir(entry_dir):
+        entry_dir = os.getcwd()
+    entry_label = os.path.basename(filename) or filename
+    job = _ImportJob(entry_dir, entry_label)
+    job.add_module(ENTRY_MODULE, tree, entry_dir, entry_label)
+    body = job.expand_module(ENTRY_MODULE)
+    merged = ast.Module(body=body, type_ignores=[])
+    ast.fix_missing_locations(merged)
+    return merged
+
+
+class _ImportJob:
+    """Transitive sibling-module loader and single-inline expander."""
+
+    def __init__(self, entry_dir: str, entry_label: str) -> None:
+        """Remember the entry directory for sibling resolution.
+
+        Args:
+            entry_dir: Directory ``import m`` resolves ``m.py`` against
+                for the entry file.
+            entry_label: Entry file basename, naming the importer in
+                missing-module refusals.
+        """
+        self._entry_dir = entry_dir
+        self._entry_label = entry_label
+        self._trees: dict[str, ast.Module] = {}
+        self._dirs: dict[str, str] = {}
+        self._labels: dict[str, str] = {}
+        # Per-module local-to-real module aliases (``import m as n``),
+        # persisted after each module expands so later importers can
+        # resolve chained attributes (``b.c.f`` where ``b`` imports
+        # ``c``) or from-import a submodule.
+        self._modaliases: dict[str, dict[str, str]] = {}
+        self._defined: dict[str, set[str]] = {}
+        self._defnames: dict[str, set[str]] = {}
+        self._done: set[str] = set()
+        self._stack: list[str] = []
+
+    def add_module(self, modname: str, tree: ast.Module, directory: str, label: str) -> None:
+        """Register an already-parsed module (the entry file).
+
+        Args:
+            modname: Module name (``__main__`` for the entry file).
+            tree: Parsed module body to expand later.
+            directory: Directory its own sibling imports resolve against.
+            label: File basename, naming the importer in refusals.
+
+        Returns:
+            Nothing; records the tree plus its static name sets.
+        """
+        self._trees[modname] = tree
+        self._dirs[modname] = directory
+        self._labels[modname] = label
+        defined, defnames = _module_defined_names(tree)
+        self._defined[modname] = defined
+        self._defnames[modname] = defnames
+
+    def load_module(self, modname: str, importer_dir: str, importer_label: str) -> str:
+        """Parse and register a sibling module, refusing bad shapes.
+
+        Args:
+            modname: Plain module name from the import statement.
+            importer_dir: Directory holding the importing file.
+            importer_label: Importing file basename for refusal messages.
+
+        Returns:
+            The module name, now registered for expansion.
+
+        Raises:
+            FrontendError: On dotted names, missing files, or path
+                collisions (one directory holds one module per name).
+        """
+        if "." in modname:
+            raise _unsupported(f"import statement: dotted import {modname!r} (plain module names only)")
+        if modname in self._trees:
+            if self._dirs[modname] != importer_dir:
+                raise _unsupported(
+                    f"import statement: duplicate module {modname!r} "
+                    f"(one directory holds one module per name)"
+                )
+            return modname
+        path = os.path.join(importer_dir, modname + MODULE_SUFFIX)
+        if not os.path.isfile(path):
+            raise _unsupported(
+                f"import statement: missing module {modname!r} (no {modname + MODULE_SUFFIX} next to {importer_label})"
+            )
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            raise _unsupported(
+                f"import statement: missing module {modname!r} (no {modname + MODULE_SUFFIX} next to {importer_label})"
+            ) from exc
+        tree = parse_source(text, path)
+        self.add_module(modname, tree, importer_dir, modname + MODULE_SUFFIX)
+        return modname
+
+    def expand_module(self, modname: str) -> list[ast.stmt]:
+        """Inline one module's statements, once per compilation.
+
+        A module already inlined contributes nothing further (CPython's
+        ``sys.modules`` cache); a module on the active stack is a
+        circular import, refused with the cycle named.
+
+        Args:
+            modname: Module to expand (``__main__`` for the entry file).
+
+        Returns:
+            The expanded statement list (empty when already inlined).
+
+        Raises:
+            FrontendError: On circular imports or bad statement shapes.
+        """
+        if modname in self._done:
+            return []
+        if modname in self._stack:
+            cycle = self._stack[self._stack.index(modname):] + [modname]
+            raise _unsupported(f"import statement: circular import ({' -> '.join(cycle)})")
+        self._stack.append(modname)
+        try:
+            scope = _ImportScope(self, modname)
+            out = scope.expand_body(list(self._trees[modname].body))
+            self._modaliases[modname] = dict(scope.mod_alias)
+        finally:
+            self._stack.pop()
+        self._done.add(modname)
+        return out
+
+    def is_done(self, modname: str) -> bool:
+        """Whether ``modname`` was already inlined.
+
+        Args:
+            modname: Module name to test.
+
+        Returns:
+            True when a previous import already emitted its statements.
+        """
+        return modname in self._done
+
+    def on_stack(self, modname: str) -> bool:
+        """Whether ``modname`` is being expanded higher up the stack.
+
+        Args:
+            modname: Module name to test.
+
+        Returns:
+            True when importing it now would close a cycle.
+        """
+        return modname in self._stack
+
+    def cycle_chain(self, modname: str) -> str:
+        """Spell the import cycle ``modname`` would close.
+
+        Args:
+            modname: Module name whose import closes the cycle.
+
+        Returns:
+            The ``a -> b -> a`` chain for the refusal message.
+        """
+        return " -> ".join(self._stack[self._stack.index(modname):] + [modname])
+
+    def prefix(self, modname: str) -> str:
+        """Flattening prefix for a module's top-level names.
+
+        Args:
+            modname: Module whose names are being flattened.
+
+        Returns:
+            ``""`` for the entry module, else ``"<mod>__"``.
+        """
+        if modname == ENTRY_MODULE:
+            return ""
+        return modname + MODULE_PREFIX_SEP
+
+    def main_name(self, modname: str) -> str:
+        """Compile-time ``__name__`` value for a module.
+
+        Args:
+            modname: Module whose ``__name__`` is being read.
+
+        Returns:
+            ``"__main__"`` for the entry file, else the module name.
+        """
+        if modname == ENTRY_MODULE:
+            return ENTRY_MAIN_NAME
+        return modname
+
+    def defined(self, modname: str) -> set[str]:
+        """Static top-level names bound by a module.
+
+        Args:
+            modname: Module whose names are queried.
+
+        Returns:
+            The mutable defined-name set (from-bound locals join during
+            expansion, so later statements prefix them too).
+        """
+        return self._defined[modname]
+
+    def defnames(self, modname: str) -> set[str]:
+        """Top-level function names defined by a module.
+
+        Args:
+            modname: Module whose defs are queried.
+
+        Returns:
+            Original (unprefixed) def names for from-import checks.
+        """
+        return self._defnames[modname]
+
+    def importer_dir(self, modname: str) -> str:
+        """Directory a module's own sibling imports resolve against.
+
+        Args:
+            modname: Module doing the importing.
+
+        Returns:
+            The directory holding that module's file.
+        """
+        return self._dirs[modname]
+
+    def importer_label(self, modname: str) -> str:
+        """File basename naming a module in refusal messages.
+
+        Args:
+            modname: Module doing the importing.
+
+        Returns:
+            The importing file's basename.
+        """
+        return self._labels[modname]
+
+    def submodule(self, modname: str, attr: str) -> str | None:
+        """Resolve a submodule imported by another module.
+
+        Args:
+            modname: Module whose aliases are queried.
+            attr: Attribute name that may name a submodule import.
+
+        Returns:
+            The real submodule name when ``modname`` binds ``attr`` to
+            one via ``import``, else None.
+        """
+        return self._modaliases.get(modname, {}).get(attr)
+
+
+class _ImportScope:
+    """Per-module rewrite state: aliases plus the flattening prefix."""
+
+    def __init__(self, job: _ImportJob, modname: str, in_function: bool = False) -> None:
+        """Capture the module context for one statement list.
+
+        Args:
+            job: Shared loader holding every module's name sets.
+            modname: Module whose statements are being rewritten.
+            in_function: True inside a function body (imports refused,
+                only locals, call targets, module attributes, and
+                ``__name__`` still rewrite).
+        """
+        self.job = job
+        self.modname = modname
+        self.in_function = in_function
+        self.mod_alias: dict[str, str] = {}
+        self.func_alias: dict[str, str] = {}
+        self.func_locals: frozenset[str] = frozenset()
+
+    def child_function(self, func_locals: frozenset[str]) -> "_ImportScope":
+        """Derive the scope for one function body.
+
+        Args:
+            func_locals: Parameter plus assigned-local names of the
+                function (reads of these stay unprefixed function slots).
+
+        Returns:
+            A function-body scope with copied alias maps, so a local
+            rebinding never drops a module-level alias.
+        """
+        child = _ImportScope(self.job, self.modname, in_function=True)
+        child.mod_alias = dict(self.mod_alias)
+        child.func_alias = dict(self.func_alias)
+        child.func_locals = func_locals
+        return child
+
+    def prefix(self) -> str:
+        """Flattening prefix for this module's top-level names.
+
+        Returns:
+            ``""`` for the entry module, else ``"<mod>__"``.
+        """
+        return self.job.prefix(self.modname)
+
+    def expand_body(self, stmts: list[ast.stmt]) -> list[ast.stmt]:
+        """Expand and rewrite one statement list in order.
+
+        Args:
+            stmts: Statements to expand (module body, compound branch,
+                or handler list).
+
+        Returns:
+            The replacement statements (imports inline to zero or more
+            statements each; everything else rewrites in place).
+
+        Raises:
+            FrontendError: On refused import shapes or ``del mod.attr``.
+        """
+        out: list[ast.stmt] = []
+        for stmt in stmts:
+            out.extend(self.expand_stmt(stmt))
+        return out
+
+    def expand_stmt(self, stmt: ast.stmt) -> list[ast.stmt]:
+        """Expand one statement, inlining imports at their point.
+
+        Args:
+            stmt: Statement to expand.
+
+        Returns:
+            Replacement statements for the merged tree.
+
+        Raises:
+            FrontendError: On in-function imports or refused shapes.
+        """
+        if isinstance(stmt, ast.Import):
+            return self.do_import(stmt)
+        if isinstance(stmt, ast.ImportFrom):
+            return self.do_from(stmt)
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if self.in_function:
+                return [stmt]
+            return [self.transform_def(stmt)]
+        if isinstance(stmt, ast.Delete):
+            self.check_delete(stmt)
+        return [self.transform_stmt(stmt)]
+
+    def do_import(self, stmt: ast.Import) -> list[ast.stmt]:
+        """Inline ``import m [as n]`` at the import point.
+
+        The first import of a module emits its statements; later imports
+        of the same module only record the alias (CPython's module
+        cache). The statement itself emits nothing: module names are
+        not runtime values.
+
+        Args:
+            stmt: The ``Import`` node with one or more aliases.
+
+        Returns:
+            Inlined helper statements, possibly empty.
+
+        Raises:
+            FrontendError: On in-function, dotted, missing, circular,
+                or colliding imports.
+        """
+        if self.in_function:
+            raise _unsupported("import statement inside function (imports are module-level only)")
+        out: list[ast.stmt] = []
+        for alias in stmt.names:
+            modname = alias.name
+            local = alias.asname or alias.name
+            if "." in modname or "." in local:
+                raise _unsupported(f"import statement: dotted import {alias.name!r} (plain module names only)")
+            if self.job.on_stack(modname):
+                raise _unsupported(f"import statement: circular import ({self.job.cycle_chain(modname)})")
+            self.job.load_module(modname, self.job.importer_dir(self.modname), self.job.importer_label(self.modname))
+            self.func_alias.pop(local, None)
+            self.mod_alias[local] = modname
+            if not self.job.is_done(modname):
+                out.extend(self.job.expand_module(modname))
+        return out
+
+    def do_from(self, stmt: ast.ImportFrom) -> list[ast.stmt]:
+        """Inline ``from m import f [as g]`` at the import point.
+
+        The module inlines exactly like a plain import (once); each name
+        then binds locally: a variable becomes a plain copy assignment
+        (``g = m__f``), so rebinding never touches the module, while a
+        function records a call-site alias (functions are not values).
+
+        Args:
+            stmt: The ``ImportFrom`` node with module, level, and names.
+
+        Returns:
+            Helper statements (first import only) plus one copy
+            assignment per imported variable.
+
+        Raises:
+            FrontendError: On in-function, relative, dotted, star,
+                missing, circular, or unknown-name imports.
+        """
+        if self.in_function:
+            raise _unsupported("import statement inside function (imports are module-level only)")
+        if stmt.level != 0 or stmt.module is None:
+            raise _unsupported("import statement: relative import (plain module names only)")
+        modname = stmt.module
+        if "." in modname:
+            raise _unsupported(f"import statement: dotted import {modname!r} (plain module names only)")
+        if self.job.on_stack(modname):
+            raise _unsupported(f"import statement: circular import ({self.job.cycle_chain(modname)})")
+        self.job.load_module(modname, self.job.importer_dir(self.modname), self.job.importer_label(self.modname))
+        out: list[ast.stmt] = []
+        if not self.job.is_done(modname):
+            out.extend(self.job.expand_module(modname))
+        prefix = self.job.prefix(modname)
+        defined = self.job.defined(modname)
+        for alias in stmt.names:
+            if alias.name == "*":
+                raise _unsupported(f"import statement: from {modname!r} import * (explicit names only)")
+            if alias.name not in defined and self.job.submodule(modname, alias.name) is None:
+                raise _unsupported(
+                    f"import statement: unknown name {alias.name!r} in from {modname!r} import "
+                    f"(no such def or assignment in {modname + MODULE_SUFFIX})"
+                )
+            local = alias.asname or alias.name
+            self.mod_alias.pop(local, None)
+            if alias.name in self.job.defnames(modname):
+                self.func_alias.pop(local, None)
+                self.func_alias[local] = prefix + alias.name
+                self.job.defined(self.modname).discard(local)
+            elif alias.name in self.job.defined(modname):
+                self.func_alias.pop(local, None)
+                self.job.defined(self.modname).add(local)
+                target = ast.Name(id=self.prefix() + local, ctx=ast.Store())
+                value = ast.Name(id=prefix + alias.name, ctx=ast.Load())
+                copy = ast.Assign(targets=[target], value=value)
+                ast.copy_location(copy, stmt)
+                ast.copy_location(target, stmt)
+                ast.copy_location(value, stmt)
+                out.append(copy)
+            else:
+                sub = self.job.submodule(modname, alias.name)
+                if sub is None:
+                    raise _unsupported(
+                        f"import statement: unknown name {alias.name!r} in from {modname!r} import "
+                        f"(no such def or assignment in {modname + MODULE_SUFFIX})"
+                    )
+                self.func_alias.pop(local, None)
+                self.mod_alias[local] = sub
+        return out
+
+    def check_delete(self, stmt: ast.Delete) -> None:
+        """Refuse ``del mod.attr`` with a message naming the feature.
+
+        Args:
+            stmt: The ``Delete`` node to inspect.
+
+        Raises:
+            FrontendError: When the target is an attribute on a known
+                module alias (plain subscripts validate normally).
+        """
+        if len(stmt.targets) != 1:
+            return
+        target = stmt.targets[0]
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id in self.mod_alias
+        ):
+            raise _unsupported("del statement: del mod.attr (only del d[k] / del a[i] supported)")
+
+    def drop_binding(self, name: str) -> None:
+        """Forget aliases shadowed by a rebinding of ``name``.
+
+        Args:
+            name: Local name being rebound by an assignment, target, or
+                definition (CPython rebinds instead of mutating).
+
+        Returns:
+            Nothing; alias maps lose ``name`` when present.
+        """
+        self.func_alias.pop(name, None)
+        self.mod_alias.pop(name, None)
+
+    def transform_def(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.stmt:
+        """Rename one module-level def and rewrite its body.
+
+        Args:
+            node: The ``def`` node; its name gains the module prefix.
+
+        Returns:
+            The same node, renamed with defaults and body rewritten.
+        """
+        original = node.name
+        self.drop_binding(original)
+        node.name = self.prefix() + original
+        for index, default in enumerate(list(node.args.defaults)):
+            node.args.defaults[index] = self.transform_expr(default)
+        for index, default in enumerate(list(node.args.kw_defaults)):
+            if default is not None:
+                node.args.kw_defaults[index] = self.transform_expr(default)
+        child = self.child_function(_function_local_names(node))
+        node.body = child.expand_body(list(node.body))
+        return node
+
+    def transform_stmt(self, stmt: ast.stmt) -> ast.stmt:
+        """Rewrite module-attribute and ``__name__`` uses in one statement.
+
+        Args:
+            stmt: Statement to rewrite in place (compounds recurse with
+                the same scope; function bodies use a child scope).
+
+        Returns:
+            The same statement node, rewritten.
+        """
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return self.transform_def(stmt)
+        if isinstance(stmt, ast.Assign):
+            stmt.value = self.transform_expr(stmt.value)
+            for index, target in enumerate(list(stmt.targets)):
+                stmt.targets[index] = self.transform_target(target)
+            return stmt
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                stmt.value = self.transform_expr(stmt.value)
+                stmt.target = self.transform_target(stmt.target)
+            elif isinstance(stmt.target, ast.Name) and stmt.target.id == "__name__":
+                raise _unsupported("__name__ assignment (read-only compile-time constant)")
+            return stmt
+        if isinstance(stmt, ast.AugAssign):
+            stmt.value = self.transform_expr(stmt.value)
+            stmt.target = self.transform_target(stmt.target)
+            return stmt
+        if isinstance(stmt, ast.Expr):
+            stmt.value = self.transform_expr(stmt.value)
+            return stmt
+        if isinstance(stmt, ast.If):
+            stmt.test = self.transform_expr(stmt.test)
+            stmt.body = self.expand_body(list(stmt.body))
+            stmt.orelse = self.expand_body(list(stmt.orelse))
+            return stmt
+        if isinstance(stmt, ast.While):
+            stmt.test = self.transform_expr(stmt.test)
+            stmt.body = self.expand_body(list(stmt.body))
+            stmt.orelse = self.expand_body(list(stmt.orelse))
+            return stmt
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            stmt.iter = self.transform_expr(stmt.iter)
+            stmt.target = self.transform_target(stmt.target)
+            stmt.body = self.expand_body(list(stmt.body))
+            stmt.orelse = self.expand_body(list(stmt.orelse))
+            return stmt
+        if isinstance(stmt, ast.Delete):
+            for index, target in enumerate(list(stmt.targets)):
+                candidate = stmt.targets[index]
+                if isinstance(candidate, ast.Subscript):
+                    candidate.value = self.transform_expr(candidate.value)
+                    candidate.slice = self.transform_slice(candidate.slice)
+                stmt.targets[index] = candidate
+            return stmt
+        if isinstance(stmt, ast.Try):
+            stmt.body = self.expand_body(list(stmt.body))
+            for handler in stmt.handlers:
+                handler.body = self.expand_body(list(handler.body))
+            stmt.orelse = self.expand_body(list(stmt.orelse))
+            stmt.finalbody = self.expand_body(list(stmt.finalbody))
+            return stmt
+        if isinstance(stmt, ast.Raise):
+            if stmt.exc is not None:
+                stmt.exc = self.transform_expr(stmt.exc)
+            if stmt.cause is not None:
+                stmt.cause = self.transform_expr(stmt.cause)
+            return stmt
+        if isinstance(stmt, ast.Return):
+            if stmt.value is not None:
+                stmt.value = self.transform_expr(stmt.value)
+            return stmt
+        return stmt
+
+    def transform_target(self, target: ast.expr) -> ast.expr:
+        """Rewrite one assignment target (prefix module-level names).
+
+        Args:
+            target: Store-context target to rewrite.
+
+        Returns:
+            The rewritten target (plain names gain the module prefix).
+
+        Raises:
+            FrontendError: On a store to ``__name__``.
+        """
+        if isinstance(target, ast.Name):
+            if target.id == "__name__":
+                raise _unsupported("__name__ assignment (read-only compile-time constant)")
+            self.drop_binding(target.id)
+            if not self.in_function and target.id in self.job.defined(self.modname):
+                target.id = self.prefix() + target.id
+            return target
+        if isinstance(target, ast.Tuple):
+            target.elts = [self.transform_target(element) for element in target.elts]
+            return target
+        if isinstance(target, ast.Subscript):
+            target.value = self.transform_expr(target.value)
+            target.slice = self.transform_slice(target.slice)
+            return target
+        if isinstance(target, ast.Starred):
+            target.value = self.transform_target(target.value)
+            return target
+        return target
+
+    def transform_slice(self, node: ast.expr) -> ast.expr:
+        """Rewrite one subscript index or slice bound.
+
+        Args:
+            node: Index expression (slices recurse per bound).
+
+        Returns:
+            The rewritten index expression.
+        """
+        if isinstance(node, ast.Slice):
+            if node.lower is not None:
+                node.lower = self.transform_expr(node.lower)
+            if node.upper is not None:
+                node.upper = self.transform_expr(node.upper)
+            if node.step is not None:
+                node.step = self.transform_expr(node.step)
+            return node
+        return self.transform_expr(node)
+
+    def transform_expr(self, node: ast.expr, call_func: bool = False) -> ast.expr:
+        """Rewrite module attributes, aliases, and ``__name__`` in one expression.
+
+        Args:
+            node: Expression to rewrite in place.
+            call_func: True when ``node`` is a call's function position
+                (the only place a from-imported function alias resolves).
+
+        Returns:
+            The rewritten expression (a new node for ``__name__`` and
+            module-attribute rewrites, else the same node).
+        """
+        if isinstance(node, ast.Constant):
+            return node
+        if isinstance(node, ast.Name):
+            return self.transform_name(node, call_func)
+        if isinstance(node, ast.Attribute):
+            return self.transform_attribute(node)
+        if isinstance(node, ast.Call):
+            node.func = self.transform_expr(node.func, call_func=True)
+            node.args = [self.transform_expr(argument) for argument in node.args]
+            for keyword in node.keywords:
+                keyword.value = self.transform_expr(keyword.value)
+            return node
+        if isinstance(node, ast.BinOp):
+            node.left = self.transform_expr(node.left)
+            node.right = self.transform_expr(node.right)
+            return node
+        if isinstance(node, ast.UnaryOp):
+            node.operand = self.transform_expr(node.operand)
+            return node
+        if isinstance(node, ast.BoolOp):
+            node.values = [self.transform_expr(value) for value in node.values]
+            return node
+        if isinstance(node, ast.Compare):
+            node.left = self.transform_expr(node.left)
+            node.comparators = [self.transform_expr(comp) for comp in node.comparators]
+            return node
+        if isinstance(node, ast.Subscript):
+            node.value = self.transform_expr(node.value)
+            node.slice = self.transform_slice(node.slice)
+            return node
+        if isinstance(node, ast.List):
+            node.elts = [self.transform_expr(element) for element in node.elts]
+            return node
+        if isinstance(node, ast.Tuple):
+            node.elts = [self.transform_expr(element) for element in node.elts]
+            return node
+        if isinstance(node, ast.Dict):
+            node.keys = [self.transform_expr(key) if key is not None else None for key in node.keys]
+            node.values = [self.transform_expr(value) for value in node.values]
+            return node
+        if isinstance(node, ast.Set):
+            node.elts = [self.transform_expr(element) for element in node.elts]
+            return node
+        if isinstance(node, ast.Starred):
+            node.value = self.transform_expr(node.value)
+            return node
+        if isinstance(node, ast.ListComp):
+            return self.transform_comp(node)
+        if isinstance(node, ast.DictComp):
+            return self.transform_dictcomp(node)
+        if isinstance(node, ast.SetComp):
+            return self.transform_comp(node)
+        if isinstance(node, ast.JoinedStr):
+            node.values = [self.transform_expr(part) for part in node.values]
+            return node
+        if isinstance(node, ast.FormattedValue):
+            node.value = self.transform_expr(node.value)
+            if node.format_spec is not None:
+                node.format_spec = self.transform_expr(node.format_spec)
+            return node
+        return node
+
+    def transform_name(self, node: ast.Name, call_func: bool) -> ast.expr:
+        """Rewrite one name use (prefix, alias, or ``__name__`` constant).
+
+        Args:
+            node: The ``Name`` node to rewrite.
+            call_func: True in call-function position (resolves
+                from-imported function aliases and own-module defs).
+
+        Returns:
+            A ``Constant`` for ``__name__`` loads, the renamed node for
+            module-level names and aliased calls, else the node unchanged.
+
+        Raises:
+            FrontendError: On a store to ``__name__``.
+        """
+        if node.id == "__name__":
+            if isinstance(node.ctx, ast.Store):
+                raise _unsupported("__name__ assignment (read-only compile-time constant)")
+            main = ast.Constant(value=self.job.main_name(self.modname))
+            ast.copy_location(main, node)
+            return main
+        if isinstance(node.ctx, ast.Store):
+            self.drop_binding(node.id)
+            if not self.in_function and node.id in self.job.defined(self.modname):
+                node.id = self.prefix() + node.id
+            return node
+        if isinstance(node.ctx, ast.Load) and node.id in self.mod_alias:
+            raise _unsupported(
+                f"bare module name {node.id!r} (modules are not values: use mod.attr or from-imported names)"
+            )
+        if call_func and not self.in_function and node.id in self.func_alias:
+            node.id = self.func_alias[node.id]
+            return node
+        if call_func and self.in_function and node.id in self.job.defnames(self.modname):
+            node.id = self.prefix() + node.id
+            return node
+        if self.in_function:
+            if node.id in self.func_locals:
+                return node
+            if node.id in BUILTIN_CALLABLES:
+                return node
+            if node.id in self.mod_alias or node.id in self.func_alias:
+                return node
+            if node.id in self.job.defnames(self.modname):
+                node.id = self.prefix() + node.id
+                return node
+            if self.modname != ENTRY_MODULE and node.id in self.job.defined(self.modname):
+                node.id = self.prefix() + node.id
+                return node
+            # Any other function-body read (a global or a cross-module
+            # name): the subset has no globals, so prefix helper-module
+            # names into unresolvable ones and let validation refuse
+            # them; entry-module names validate normally below.
+            if self.modname != ENTRY_MODULE:
+                node.id = self.prefix() + node.id
+            return node
+        if node.id in self.mod_alias:
+            return node
+        if node.id in self.job.defined(self.modname):
+            node.id = self.prefix() + node.id
+            return node
+        if self.modname != ENTRY_MODULE and node.id not in BUILTIN_CALLABLES:
+            # A helper-module read of anything outside its own names,
+            # aliases, and builtins: CPython raises ``NameError`` (module
+            # globals are per-module), so prefix into an unresolvable
+            # name and let validation refuse it as unassigned.
+            node.id = self.prefix() + node.id
+        return node
+
+    def transform_attribute(self, node: ast.Attribute) -> ast.expr:
+        """Rewrite ``mod.attr`` on a known module alias to a flat name.
+
+        Args:
+            node: The ``Attribute`` node to rewrite.
+
+        Returns:
+            A ``Name`` for the prefixed module member when the base is a
+            module alias, else the attribute with its value rewritten.
+        """
+        if isinstance(node.value, ast.Name) and node.value.id in self.mod_alias:
+            if not isinstance(node.ctx, ast.Load):
+                return node
+            real = self.mod_alias[node.value.id]
+            sub = self.job.submodule(real, node.attr)
+            if sub is not None and node.attr not in self.job.defined(real):
+                raise _unsupported(
+                    f"import statement: chained module attribute {node.value.id}.{node.attr} "
+                    f"(import {sub!r} directly)"
+                )
+            flat = ast.Name(id=self.job.prefix(real) + node.attr, ctx=ast.Load())
+            ast.copy_location(flat, node)
+            return flat
+        node.value = self.transform_expr(node.value)
+        return node
+
+    def transform_comp(self, node: ast.ListComp | ast.SetComp) -> ast.expr:
+        """Rewrite one list/set comprehension (targets share the scope).
+
+        Args:
+            node: The comprehension node to rewrite.
+
+        Returns:
+            The same comprehension with generators and element rewritten.
+        """
+        for generator in node.generators:
+            generator.iter = self.transform_expr(generator.iter)
+            generator.target = self.transform_target(generator.target)
+            generator.ifs = [self.transform_expr(cond) for cond in generator.ifs]
+        node.elt = self.transform_expr(node.elt)
+        return node
+
+    def transform_dictcomp(self, node: ast.DictComp) -> ast.expr:
+        """Rewrite one dict comprehension (targets share the scope).
+
+        Args:
+            node: The comprehension node to rewrite.
+
+        Returns:
+            The same comprehension with generators, key, and value rewritten.
+        """
+        for generator in node.generators:
+            generator.iter = self.transform_expr(generator.iter)
+            generator.target = self.transform_target(generator.target)
+            generator.ifs = [self.transform_expr(cond) for cond in generator.ifs]
+        node.key = self.transform_expr(node.key)
+        node.value = self.transform_expr(node.value)
+        return node
+
+
+def _function_local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    """Collect one function's parameter plus assigned-local names.
+
+    Locals stay unprefixed function slots during import flattening, so a
+    local shadowing a module-level name keeps working. Nested defs are
+    never descended into (validation refuses them before any body name
+    could matter).
+
+    Args:
+        node: The ``def`` node whose scope is being entered.
+
+    Returns:
+        The frozenset of parameter and assigned-local names.
+    """
+    local: set[str] = set(arg.arg for arg in node.args.args)
+    local.update(arg.arg for arg in node.args.kwonlyargs)
+    if node.args.vararg is not None:
+        local.add(node.args.vararg.arg)
+    if node.args.kwarg is not None:
+        local.add(node.args.kwarg.arg)
+    _collect_module_names(list(node.body), local, set())
+    return frozenset(local)
+
+
+def _module_defined_names(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Collect one module's static top-level bound names and def names.
+
+    Module-level compounds (``if``/``while``/``for``/``try`` bodies)
+    share the module scope, so their targets count; function bodies have
+    their own scope and never count. Import bindings are skipped: the
+    expander records those dynamically (from-bound variables join the
+    defined set when their copy emits).
+
+    Args:
+        tree: Parsed module to scan.
+
+    Returns:
+        A ``(defined, defnames)`` pair of original (unprefixed) names.
+    """
+    defined: set[str] = set()
+    defnames: set[str] = set()
+    _collect_module_names(list(tree.body), defined, defnames)
+    return defined, defnames
+
+
+def _collect_module_names(stmts: list[ast.stmt], defined: set[str], defnames: set[str]) -> None:
+    """Accumulate top-level bound names from one statement list.
+
+    Args:
+        stmts: Statements to scan (never a function body).
+        defined: Accumulator of bound names, extended in place.
+        defnames: Accumulator of top-level def names, extended in place.
+
+    Returns:
+        Nothing; both accumulators gain the newly bound names.
+    """
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                _collect_target_names(target, defined)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                _collect_target_names(stmt.target, defined)
+        elif isinstance(stmt, ast.AugAssign):
+            _collect_target_names(stmt.target, defined)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defined.add(stmt.name)
+            defnames.add(stmt.name)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _collect_target_names(stmt.target, defined)
+            _collect_module_names(list(stmt.body), defined, defnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames)
+        elif isinstance(stmt, ast.If):
+            _collect_module_names(list(stmt.body), defined, defnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames)
+        elif isinstance(stmt, ast.While):
+            _collect_module_names(list(stmt.body), defined, defnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames)
+        elif isinstance(stmt, ast.Try):
+            _collect_module_names(list(stmt.body), defined, defnames)
+            for handler in stmt.handlers:
+                _collect_module_names(list(handler.body), defined, defnames)
+            _collect_module_names(list(stmt.orelse), defined, defnames)
+            _collect_module_names(list(stmt.finalbody), defined, defnames)
+        elif isinstance(stmt, (ast.Expr,)):
+            for child in ast.walk(stmt):
+                if isinstance(child, (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
+                    for generator in child.generators:
+                        _collect_target_names(generator.target, defined)
+
+
+def _collect_target_names(target: ast.expr, defined: set[str]) -> None:
+    """Accumulate names bound by one assignment target.
+
+    Args:
+        target: Store-context target (name, flat tuple, subscript base,
+            or starred wrapper).
+        defined: Accumulator of bound names, extended in place.
+
+    Returns:
+        Nothing; ``defined`` gains the target's names.
+    """
+    if isinstance(target, ast.Name):
+        defined.add(target.id)
+    elif isinstance(target, ast.Tuple):
+        for element in target.elts:
+            _collect_target_names(element, defined)
+    elif isinstance(target, ast.Subscript):
+        base = target.value
+        if isinstance(base, ast.Name):
+            defined.add(base.id)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, defined)

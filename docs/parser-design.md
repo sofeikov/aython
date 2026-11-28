@@ -64,6 +64,17 @@ and indentation are suppressed inside `([{` brackets, like CPython.
    Tested by `parser/emitdiff.sh`, which behavior-diffs the
    self-hosted chain against the host codegen over the straight-line
    `pass_*` corpus subset, plus sexp refusal probes.
+6. **Imports (done).** `import m [, n [as l]]` and
+   `from m import f [, g [as h]]` parse in `parse.s` (new `.Pimport`
+   and `.Pfrom` over the shared alias loop, new node tags 47 `AS`,
+   48 `IMPORT`, 49 `FROM`) and print as `(import <alias> ...)` and
+   `(from (name <mod>) <alias> ...)` with aliases as `(name X)` or
+   `(as X Y)`, byte-identical to the `sexpdump.py` reference. Dotted
+   modules, relative imports, and star imports refuse `unsupported` on
+   both sides; parenthesized name lists refuse `bad token` on both
+   sides; every other malformed shape refuses `bad token` on both
+   sides. The emitter refuses the new nodes like every other
+   non-straight-line shape (`emitdiff`'s 6 files have none).
 
 ## Slice 3 (done)
 
@@ -185,6 +196,25 @@ code or reference is emitted. The reference printer (`sexpdump`)
 reuses its `(str ...)` leaf, so a docstring refuses on exactly the
 inputs a string literal refuses. Bare `f"..."` stays refused like every other non-string bare
 expression.
+
+## Slice 6 (done)
+
+`import` and `from` parse everywhere a simple statement can start
+(top level, indented suites, same-line suites, and — syntactically —
+function bodies, where the frontend later refuses them as
+module-level-only). `.Pimport` and `.Pfrom` share one alias loop over
+the temp stack: each alias is a `NAME` leaf or an `AS` node (tag 47)
+wrapping the module and local leaves, collected into an `IMPORT`
+node (tag 48) or a `FROM` node (tag 49, module leaf first). Dotted
+modules, relative imports, and star imports refuse `unsupported` at
+the offending token; parenthesized name lists and every other
+malformed shape refuse `bad token`. The reference mirrors each rule
+(including the segment scan that keeps parenthesized lists a `bad
+token` refusal), so the sexp gate holds on importing corpus files.
+The tree printer spells the new nodes with the generic head-plus-kids
+shape (`(import` / `(from`, `(as` spelled from the two leaf texts),
+and the emitter refuses them like every other non-straight-line
+shape, so `emitdiff.sh` still passes unmodified.
 
 ## Conventions (track-wide)
 
