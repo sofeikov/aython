@@ -7,7 +7,7 @@ Write a program, run it as a native executable, and check it against CPython.
 | | |
 |---|---|
 | Machine | Linux on x86-64 |
-| Tools | `as` + `ld` (GNU binutils), `python3`, [uv](https://docs.astral.sh/uv/) |
+| Tools | `as` + `cc` (GNU binutils and a C linker), `python3`, [uv](https://docs.astral.sh/uv/) |
 
 ## Setup
 

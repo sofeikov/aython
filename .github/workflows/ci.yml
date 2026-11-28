@@ -20,9 +20,9 @@ jobs:
       - run: uv sync
       - run: uv run aython check tests/mvp/*.py --runtime runtime.s
       - run: uv run aython check --leak tests/mvp/pass_leakflat.py --runtime runtime.s
-      - run: as -o /tmp/dump.o parser/dump.s && ld -o /tmp/dump.elf /tmp/dump.o -e _start
+      - run: as -o /tmp/dump.o parser/dump.s && cc -o /tmp/dump.elf /tmp/dump.o
       - run: /tmp/dump.elf parser/dump.s | diff - parser/dump.s && seq 1 3000 | /tmp/dump.elf /dev/stdin | diff - <(seq 1 3000) && ! /tmp/dump.elf /nonexistent && ! /tmp/dump.elf
-      - run: as -o /tmp/tok.o parser/tok.s && ld -o /tmp/tok.elf /tmp/tok.o -e _start
+      - run: as -o /tmp/tok.o parser/tok.s && cc -o /tmp/tok.elf /tmp/tok.o
       - run: for f in tests/mvp/*.py; do uv run aython tokdump "$f" > /tmp/tok_ref.out; /tmp/tok.elf "$f" > /tmp/tok_got.out; diff /tmp/tok_ref.out /tmp/tok_got.out || exit 1; done && printf 'x = 1\n\x01\n' > /tmp/tok_bad.py && ! /tmp/tok.elf /tmp/tok_bad.py && /tmp/tok.elf /tmp/tok_bad.py 2>&1 | grep -q "^parser: bad byte (line 2)$"
       - run: uv run aython fuzz --count 150 --seed 7
       - run: uv run aython fuzz --count 100 --seed 4242

@@ -16,7 +16,7 @@ Three regimes show up, and the current numbers (see
 
 - **Startup-dominated.** Tiny programs finish before CPython finishes
   starting: the interpreter pays ~10 ms of startup while the ELF begins
-  at `_start` with no runtime to initialize. Ratios near 0.1x say almost
+  at `main` with only crt and libc init to pay. Ratios near 0.1x say almost
   nothing about generated code quality — only that the process starts.
 - **Flat native loops.** A tight loop of boxed-integer arithmetic
   compiles to a short native loop with no dispatch: one bounds-checked
