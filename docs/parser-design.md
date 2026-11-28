@@ -143,6 +143,22 @@ order) rather than the frontend's value-before-target order — slots
 and comments differ from the host's, so `emitdiff` compares behavior
 (stdout bytes plus exit status), not assembly bytes.
 
+## Docstrings (done, slices 3–5 follow-up)
+
+A bare string literal used as a statement (a docstring: module,
+function, or stray) is skipped silently everywhere, keeping one sexp
+line per statement. The parser accepts a bare `STR` token where a
+statement can start and builds a `DOC` node (tag 39, same
+pointer/length layout as `STR`), which the tree printer spells `(doc
+"...")` with the same escaper as `(str ...)` — including the same
+risky-escape refusal, so parity with the reference holds by
+construction. The emitter skips `(doc ...)` lines: the quoted
+literal is validated with the same decoder as `(str ...)`, but no
+code or reference is emitted. The reference printer (`sexpdump`)
+reuses its `(str ...)` leaf, so a docstring refuses on exactly the
+inputs a string literal refuses. Bare `f"..."` stays refused like every other non-string bare
+expression.
+
 ## Conventions (track-wide)
 
 - Same assembly standards as `runtime.s`: `.intel_syntax noprefix`,

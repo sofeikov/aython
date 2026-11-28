@@ -1135,12 +1135,21 @@ parse_stmt:  # parse [cur, line_end) as one statement, emitting its code
     call streq  # rax = 1 when equal
     test eax, eax  # a bare call?
     jnz .Lps_expr  # yes: parse it
+    mov rsi, rbx  # rsi = head pointer again
+    lea rdi, [rip + h_doc]  # "doc"
+    call streq  # rax = 1 when equal (preserves rbx/rdx/r12-r15)
+    test eax, eax  # a docstring?
+    jnz .Lps_doc  # yes: skip it, emitting nothing
     jmp die_unsupported  # any other head: refuse
 .Lps_assign:  # (assign ...) shape
     call parse_assign  # parse the target plus value, emit the store
     jmp .Lps_tail  # then check the line end
 .Lps_expr:  # (expr ...) shape
     call parse_expr_stmt  # parse the call, emit it
+    jmp .Lps_tail  # then check the line end
+.Lps_doc:  # (doc ...) shape
+    call parse_doc  # skip the string, emit nothing
+    jmp .Lps_tail  # then check the line end
 .Lps_tail:  # the closing paren must end the line
     call skip_ws  # past blanks
     mov rax, [rip + cur]  # rax = cursor
@@ -1262,6 +1271,29 @@ parse_expr_stmt:  # cursor after "expr": CALL ')'
     call parse_call  # parse the callee plus args, emit the call
     mov qword ptr [rip + call_stmt], 0  # nested calls already saw 0; reset anyway
     call expect_close  # consume ')' closing the expr
+    add rsp, 8  # drop the pad
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to parse_stmt
+parse_doc:  # cursor after "doc": "..." ')' (emits no code)
+    push rbp  # frame chain
+    mov rbp, rsp  # mark this frame
+    push rbx  # keep the caller's rbx
+    push r12  # keep the caller's r12
+    push r13  # keep the caller's r13
+    push r14  # keep the caller's r14
+    push r15  # keep the caller's r15
+    sub rsp, 8  # align (6 pushes leave rsp % 16 == 8)
+    mov r14, [rip + pool_ptr]  # pool cursor before the literal
+    mov r15, [rip + str_seq]  # literal count before (decode_string preserves r14/r15)
+    call decode_string  # validate the quoted literal, skip past it
+    mov [rip + pool_ptr], r14  # forget the decoded bytes: docs emit no rodata
+    mov [rip + str_seq], r15  # forget the table entry too
+    call expect_close  # consume ')' closing the doc
     add rsp, 8  # drop the pad
     pop r15  # restore r15
     pop r14  # restore r14
@@ -2252,6 +2284,8 @@ h_assign:  # statement head for assignment
     .asciz "assign"  # no decoration
 h_expr:  # statement head for a bare call
     .asciz "expr"  # no decoration
+h_doc:  # statement head for a docstring (skipped, no code)
+    .asciz "doc"  # no decoration
 h_num:  # expression head for an integer
     .asciz "num"  # no decoration
 h_str:  # expression head for a string

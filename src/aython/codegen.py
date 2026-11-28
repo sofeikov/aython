@@ -632,13 +632,15 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
     """Emit code for one validated statement.
 
     Args:
-        node: ``Assign``, ``AugAssign``, ``Expr``-of-call, ``If``,
+        node: ``Assign``, ``AugAssign``, ``Expr``-of-call, bare-``str``
+            docstring (skipped silently), ``If``,
             ``While``, ``For``, ``Try``, ``Raise``, or ``Return``.
         frame: Frame layout for slots and temps.
         depth: Temp base; statement emission always starts at 0.
 
     Returns:
-        Assembly lines executing the statement.
+        Assembly lines executing the statement (a lone comment for a
+        docstring, which emits no code).
 
     Raises:
         CodegenError: On any other statement kind (frontend bug).
@@ -659,6 +661,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         return _emit_augassign(node, frame, depth)
     elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
         return _emit_call_stmt(node.value, node, frame, depth)
+    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+        return [f"# line {_line_no(node)}: docstring (skipped, no code emitted)"]
     elif isinstance(node, ast.If):
         return _emit_if(node, frame, depth)
     elif isinstance(node, ast.While):

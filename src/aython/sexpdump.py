@@ -23,6 +23,7 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (assign <target> <expr>)      target: (name x) | (index b i) | (tuple ...)
     (augassign <op> (name x) <expr>)   op: one of + - * **
     (expr <call>)
+    (doc "<escaped>")             a bare str literal (docstring), skipped by codegen
     (if <test> (block ...) (block ...))
     (while <test> (block ...))
     (for <target> <iter> (block ...))
@@ -399,21 +400,31 @@ class _Dumper:
         return f"(augassign {op} (name {node.target.id}) {value})"
 
     def _expr_statement(self, node: ast.Expr) -> str:
-        """Render a bare-expression statement (calls only).
+        """Render a bare-expression statement (calls and docstrings).
+
+        A bare string literal is a docstring: it prints as a ``(doc
+        "...")`` node reusing the ``(str ...)`` leaf's checks and
+        escapes, so risky escapes and non-ASCII refuse here exactly
+        like they do in expression position.
 
         Args:
             node: The ``Expr`` statement node.
 
         Returns:
-            The ``(expr ...)`` sexp.
+            The ``(expr ...)`` or ``(doc ...)`` sexp.
 
         Raises:
-            SexpError: If the expression is not a call.
+            SexpError: If the expression is neither a call nor a plain
+                ``str`` literal.
         """
         line = node.lineno
-        if not isinstance(node.value, ast.Call):
-            raise _unsupported(line)
-        return f"(expr {self.expr(node.value)})"
+        if isinstance(node.value, ast.Call):
+            return f"(expr {self.expr(node.value)})"
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            leaf = self.expr(node.value)
+            assert leaf.startswith('(str "') and leaf.endswith('")')
+            return "(doc \"" + leaf[len('(str "'):]
+        raise _unsupported(line)
 
     def _if(self, node: ast.If, depth: int) -> str:
         """Render an ``if``/``elif``/``else`` statement.

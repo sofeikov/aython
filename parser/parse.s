@@ -772,6 +772,8 @@ s_augassign:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(augassign"  # augassign head
 s_expr:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(expr"  # expr head
+s_doc:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(doc \""  # doc head with the trailing quote
 s_if:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(if"  # if head
 s_while:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -937,7 +939,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # ===== slice 3: recursive-descent parser plus canonical sexp printer =====
 .text  # back to executable code (the .bss block above is data)
 # Node layout (bump-allocated in the arena, 8-byte aligned):
-# +0  tag  : u64 node kind (1 BLOCK .. 38 FIELD, see .Pparse dispatch)
+# +0  tag  : u64 node kind (1 BLOCK .. 39 DOC, see .Pparse dispatch)
 # +8  info : u64 high 32 = aux (op id, or text length for leaves),
 #            low 32 = source line of the leading token
 # +16 nch  : u64 child count
@@ -1243,7 +1245,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 .Pstmt_unsup:  # a refused keyword opens the statement: rdi = token
     mov rdx, rdi  # rdx = offending token
     jmp .Pfail_unsup  # refuse with "unsupported"
-.Passign_expr:  # assign, augassign, or a bare call at rdi
+.Passign_expr:  # assign, augassign, a bare call, or a docstring at rdi
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
     push rbx  # rbx keeps the left-hand node
@@ -1256,29 +1258,29 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov rbx, rax  # rbx = left-hand node
     mov r14, rdx  # r14 = cursor after the left side
     cmp qword ptr [r14], 4  # OP kind next?
-    jne .Pae_exprstmt  # no: only a bare call can follow
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
     cmp qword ptr [r14 + 16], 1  # single-byte operator?
     jne .Pae_augmaybe  # no: maybe an augassign pair
     mov rax, [r14 + 24]  # rax = operator text pointer
     cmp byte ptr [rax], 0x3d  # "=" assign?
     je .Pae_assign  # yes: validate the target, parse the value
     cmp byte ptr [rax], 0x2a  # "*" star (maybe "**=" power-assign)?
-    jne .Pae_exprstmt  # no: only a bare call can follow
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
     cmp qword ptr [r14 + 32], 4  # next token an OP too?
-    jne .Pae_exprstmt  # no: only a bare call can follow
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
     cmp qword ptr [r14 + 32 + 16], 2  # next a two-byte operator ("*=")?
-    jne .Pae_exprstmt  # no: only a bare call can follow
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
     mov rax, [r14 + 32 + 24]  # rax = next operator text pointer
     cmp word ptr [rax], 0x3d2a  # "*=" times-assign (bytes 0x2a 0x3d)?
-    jne .Pae_exprstmt  # no: only a bare call can follow
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
     mov rax, [r14 + 24]  # rax = star text pointer
     inc rax  # rax = where "*=" must start (adjacency: "x * *= 2" is not "**=")
     cmp qword ptr [r14 + 32 + 24], rax  # adjacent?
     je .Pae_augpow  # yes: power-assign
-    jmp .Pae_exprstmt  # no: only a bare call can follow
+    jmp .Pae_exprstmt  # no: only a bare call or string can follow
 .Pae_augmaybe:  # two-byte operator after the left side: augassign?
     cmp qword ptr [r14 + 16], 2  # two bytes?
-    jne .Pae_exprstmt  # no: only a bare call can follow
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
     mov rax, [r14 + 24]  # rax = operator text pointer
     mov ax, [rax]  # ax = both bytes, first byte low
     cmp ax, 0x3d2b  # "+=" plus-assign?
@@ -1287,7 +1289,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Pae_augminus  # yes: augmented subtract
     cmp ax, 0x3d2a  # "*=" times-assign?
     je .Pae_augtimes  # yes: augmented multiply
-    jmp .Pae_exprstmt  # anything else: only a bare call can follow
+    jmp .Pae_exprstmt  # anything else: only a bare call or string can follow
 .Pae_assign:  # plain "=" at r14: rbx must be a valid target
     cmp qword ptr [rbx], 14  # NAME tag?
     je .Pae_target_ok  # yes: a plain name target
@@ -1370,9 +1372,31 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back to the program loop with the AUG node
-.Pae_exprstmt:  # no "=": rbx must be a bare call
+.Pae_exprstmt:  # no "=": rbx must be a bare call or a bare string
     cmp qword ptr [rbx], 24  # CALL tag?
-    jne .Pae_unsup  # no: bare values are not statements
+    je .Pae_callstmt  # yes: a bare call statement
+    cmp qword ptr [rbx], 17  # STR tag?
+    jne .Pae_unsup  # no: other bare values are not statements
+    cmp qword ptr [r14], 5  # NEWLINE kind?
+    jne .Pae_bad  # no: trailing junk after the statement
+    mov eax, [rbx + 8]  # eax = string line (low half of info)
+    mov rsi, rax  # rsi = line for the DOC node
+    mov rdi, 39  # rdi = tag DOC
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (pointer, length)
+    call .Palloc  # rax = DOC node (clobbers rdi/rsi/rdx/rcx only)
+    mov rcx, [rbx + 24]  # rcx = content pointer
+    mov [rax + 24], rcx  # child 0 = content pointer
+    mov rcx, [rbx + 32]  # rcx = content length
+    mov [rax + 32], rcx  # child 1 = content length
+    lea rdx, [r14 + 32]  # rdx = cursor past NEWLINE
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the program loop with the DOC node
+.Pae_callstmt:  # rbx is a bare CALL node, r14 the cursor after it
     cmp qword ptr [r14], 5  # NEWLINE kind?
     jne .Pae_bad  # no: trailing junk after the statement
     mov eax, [rbx + 8]  # eax = call line (low half of info)
@@ -6204,6 +6228,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_aug  # yes: an augmented assignment
     cmp rax, 4  # EXPRST tag?
     je .Ppr_exprst  # yes: a bare call
+    cmp rax, 39  # DOC tag?
+    je .Ppr_doc  # yes: a docstring
     cmp rax, 5  # IF tag?
     je .Ppr_if  # yes: a branch
     cmp rax, 6  # WHILE tag?
@@ -6262,7 +6288,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_lit  # yes: a literal chunk
     cmp rax, 38  # FIELD tag?
     je .Ppr_field  # yes: an interpolation
-    ud2  # unreachable: the parser only builds tags 1..38
+    ud2  # unreachable: the parser only builds tags 1..39
 .Ppr_name:  # a NAME leaf: "(name TEXT)"
     lea rsi, [rip + s_name]  # "(name " with the trailing space
     call .Pemit_c  # write the head
@@ -6395,6 +6421,15 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Ppr_kids  # print " <child>" for each child
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_doc:  # a DOC leaf: "(doc "...")"
+    lea rsi, [rip + s_doc]  # "(doc "" with the trailing quote
+    call .Pemit_c  # write the head
+    mov rsi, [rbx + 24]  # rsi = content pointer
+    mov rdx, [rbx + 32]  # rdx = content length
+    call .Pemit_esc  # write the contents escaped
+    lea rsi, [rip + s_str_end]  # quote plus closer
+    call .Pemit_c  # write the tail
     jmp .Pprint_out  # done with this node
 .Ppr_if:  # "(if TEST THEN ELSE)"
     lea rsi, [rip + s_if]  # "(if" head

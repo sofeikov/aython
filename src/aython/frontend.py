@@ -15,7 +15,8 @@ tuple-of-names unpacked per element), ``try``/``except``/``finally`` (no
 ``except`` body), ``raise <Kind>`` (or ``Kind(...)``),
 ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
 with positional args and ``return``, and ``Expr``
-holding a ``Call``. Supported expressions:
+holding a ``Call`` (or a bare ``str`` literal, which is a docstring
+and is skipped silently). Supported expressions:
 int/float/bool/None constants, ASCII-only ``str`` literals, ``List``,
 ``Tuple``, ``Dict``, and ``Set`` displays, list/dict/set comprehensions
 with one or more ``for`` clauses plus optional ``if`` filters (desugared
@@ -360,7 +361,11 @@ def _check_augassign(node: ast.AugAssign, variables: list[str], funcs: dict[str,
 
 
 def _check_expr_statement(node: ast.Expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a bare-expression statement (calls only).
+    """Validate a bare-expression statement (calls and docstrings).
+
+    A bare string literal is a docstring (module, function, or stray):
+    it is skipped silently and contributes no names. Anything else
+    must be a call.
 
     Args:
         node: The ``Expr`` statement node.
@@ -369,8 +374,13 @@ def _check_expr_statement(node: ast.Expr, variables: list[str], funcs: dict[str,
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: If the expression is not a call.
+        FrontendError: If the expression is neither a call nor a plain
+            ``str`` literal.
     """
+    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+        if not node.value.value.isascii():
+            raise _unsupported("non-ascii str literal (bytes == chars only)")
+        return
     if not isinstance(node.value, ast.Call):
         raise _unsupported("bare expression (only calls allowed)")
     check_expr(node.value, variables, funcs, scope)
