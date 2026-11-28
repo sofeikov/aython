@@ -1,3 +1,3 @@
-# mvp: reject:method union
+# mvp: reject:method clear
 s = {1}
-s.union({2})
+s.clear()

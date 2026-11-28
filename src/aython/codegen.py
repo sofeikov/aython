@@ -255,6 +255,20 @@ RUNTIME_SET_NEW = "set_new"
 RUNTIME_SET_ADD = "set_add"
 RUNTIME_SET_DISCARD = "set_discard"
 RUNTIME_SET_AT = "set_at"
+RUNTIME_SET_UNION = "set_union"
+RUNTIME_SET_INTERSECT = "set_intersect"
+RUNTIME_SET_SYMDIFF = "set_symdiff"
+RUNTIME_INT_OR = "int_or"
+RUNTIME_INT_AND = "int_and"
+RUNTIME_INT_XOR = "int_xor"
+RUNTIME_SET_UPDATE = "set_update"
+RUNTIME_SET_UNION_ITER = "set_union_iter"
+RUNTIME_SET_INTERSECTION_ITER = "set_intersection_iter"
+RUNTIME_SET_DIFFERENCE_ITER = "set_difference_iter"
+RUNTIME_SET_SYMDIFF_ITER = "set_symdiff_iter"
+RUNTIME_SET_ISSUBSET_ITER = "set_issubset_iter"
+RUNTIME_SET_ISSUPERSET_ITER = "set_issuperset_iter"
+RUNTIME_OBJ_UPDATE = "obj_update"
 # Immortal singletons owned by the runtime; incref/decref are no-ops.
 SINGLETON_NONE = "aython_none"
 SINGLETON_TRUE = "aython_true"
@@ -292,6 +306,9 @@ _BINOP_HELPERS = {
     ast.Div: RUNTIME_FLOAT_DIV,
     ast.FloorDiv: RUNTIME_INT_FLOORDIV,
     ast.Mod: RUNTIME_INT_MOD,
+    ast.BitOr: RUNTIME_INT_OR,
+    ast.BitAnd: RUNTIME_INT_AND,
+    ast.BitXor: RUNTIME_INT_XOR,
 }
 _CMP_HELPERS = {
     ast.Lt: RUNTIME_CMP_LT,
@@ -3286,9 +3303,14 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
     on arity: no argument pops the last list element (or an arbitrary
     set element, like CPython), one argument pops a list index or dict
     key (a TypeError on a set, like CPython), two arguments pop a dict
-    key with a fallback. Set ``add``/``discard`` mutate and return
-    ``None``; ``remove`` shares the list helper, which branches on the
-    receiver tag (missing set members abort ``KeyError``, like CPython).
+    key with a fallback. Set ``add``/``discard``/``update`` mutate and
+    return ``None``; ``remove`` shares the list helper, which branches on
+    the receiver tag (missing set members abort ``KeyError``, like
+    CPython); ``update`` shares the ``obj_update`` dispatcher, which
+    branches to dict or set logic on the receiver tag. The set
+    builders/queries (``union`` etc.) take one iterable-or-set argument
+    and return fresh sets or bools; a non-set receiver aborts
+    ``TypeError``, like CPython.
 
     Args:
         attr: Validated method name.
@@ -3312,7 +3334,19 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
     if attr == "discard":
         return _emit_method_void(RUNTIME_SET_DISCARD, [receiver, args[0]], frame, depth)
     if attr == "update":
-        return _emit_method_void(RUNTIME_DICT_UPDATE, [receiver, args[0]], frame, depth)
+        return _emit_method_void(RUNTIME_OBJ_UPDATE, [receiver, args[0]], frame, depth)
+    if attr == "intersection":
+        return _emit_method_value(RUNTIME_SET_INTERSECTION_ITER, [receiver, args[0]], frame, depth)
+    if attr == "union":
+        return _emit_method_value(RUNTIME_SET_UNION_ITER, [receiver, args[0]], frame, depth)
+    if attr == "difference":
+        return _emit_method_value(RUNTIME_SET_DIFFERENCE_ITER, [receiver, args[0]], frame, depth)
+    if attr == "symmetric_difference":
+        return _emit_method_value(RUNTIME_SET_SYMDIFF_ITER, [receiver, args[0]], frame, depth)
+    if attr == "issubset":
+        return _emit_method_value(RUNTIME_SET_ISSUBSET_ITER, [receiver, args[0]], frame, depth)
+    if attr == "issuperset":
+        return _emit_method_value(RUNTIME_SET_ISSUPERSET_ITER, [receiver, args[0]], frame, depth)
     if attr == "pop":
         if len(args) == 0:
             return _emit_method_value(RUNTIME_LIST_POP_LAST, [receiver], frame, depth)
