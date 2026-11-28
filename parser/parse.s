@@ -1102,10 +1102,15 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Pstmt  # rax = node (0 = refused), rdx = new cursor
     test rax, rax  # refused?
     jz .Pprog_fail  # yes: unwind with 0
+    cmp rax, -1  # bare annotation (no sexp node)?
+    je .Pprog_skip  # yes: advance the cursor, push nothing
     mov rbx, rdx  # rbx = cursor past the statement
     mov rdi, rax  # rdi = node to collect
     call .Ptmp_push  # stash it above the mark
     jmp .Pprog_loop  # parse the next statement
+.Pprog_skip:  # a bare `x: T`: the cursor already advanced past NEWLINE
+    mov rbx, rdx  # rbx = cursor past the statement
+    jmp .Pprog_loop  # parse the next statement (push nothing)
 .Pprog_done:  # every statement collected: wrap them in BLOCK
     mov rax, [rip + tmp_off]  # rax = depth now
     sub rax, r13  # rax = statement count
@@ -1264,6 +1269,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov rax, [r14 + 24]  # rax = operator text pointer
     cmp byte ptr [rax], 0x3d  # "=" assign?
     je .Pae_assign  # yes: validate the target, parse the value
+    cmp byte ptr [rax], 0x3a  # ":" annotation?
+    je .Pae_annot  # yes: AnnAssign (or a bare no-op)
     cmp byte ptr [rax], 0x2a  # "*" star (maybe "**=" power-assign)?
     jne .Pae_exprstmt  # no: only a bare call or string can follow
     cmp qword ptr [r14 + 32], 4  # next token an OP too?
@@ -1332,6 +1339,33 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back to the program loop with the ASSIGN node
+.Pae_annot:  # ":" at r14: rbx must be a plain NAME, then a type, then "=" or NEWLINE
+    cmp qword ptr [rbx], 14  # NAME tag?
+    jne .Pae_unsup  # no: annotated tuple/subscript targets stay refused
+    lea rdi, [r14 + 32]  # rdi = cursor past ":"
+    call .Pexpr  # rax = type node (discarded), rdx = cursor past it
+    test rax, rax  # type refused?
+    jz .Pae_fail  # yes: unwind with 0 (rdx already the offender)
+    mov r14, rdx  # r14 = cursor after the type
+    cmp qword ptr [r14], 5  # NEWLINE kind?
+    je .Pae_annot_bare  # yes: bare `x: T`, a no-op with no sexp node
+    cmp qword ptr [r14], 4  # OP kind?
+    jne .Pae_bad  # no: junk after the annotation
+    cmp qword ptr [r14 + 16], 1  # single-byte operator?
+    jne .Pae_bad  # no: junk after the annotation
+    mov rax, [r14 + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" assign?
+    jne .Pae_bad  # no: junk after the annotation (augmented forms refused)
+    jmp .Pae_target_ok  # valued `x: T = v`: same as plain assignment
+.Pae_annot_bare:  # bare `x: T` at r14 (NEWLINE): binds nothing, spells no line
+    lea rdx, [r14 + 32]  # rdx = cursor past NEWLINE
+    mov rax, -1  # skip sentinel: collectors advance without pushing
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back with the sentinel (rdx = cursor past NEWLINE)
 .Pae_augplus:  # "+=" at r14
     mov r15d, 1  # r15d = aux id for +=
     jmp .Pae_aug  # share the augassign path
@@ -4613,10 +4647,15 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Pstmt  # rax = statement, rdx = cursor past it
     test rax, rax  # statement refused?
     jz .Psc_fail  # yes: unwind with 0 (rdx already the offender)
+    cmp rax, -1  # bare annotation (no sexp node)?
+    je .Psc_next  # yes: advance the cursor, push nothing
     mov rdi, rax  # rdi = statement node
     call .Ptmp_push  # stash it above the mark (rdx cursor survives)
     mov rbx, rdx  # rbx = cursor after the statement
     jmp .Psc_loop  # parse the next statement
+.Psc_next:  # a bare `x: T`: the cursor already advanced past NEWLINE
+    mov rbx, rdx  # rbx = cursor after the statement
+    jmp .Psc_loop  # parse the next statement (push nothing)
 .Psc_build:  # statements collected above r13: wrap in BLOCK
     mov rax, [rip + tmp_off]  # rax = depth now
     sub rax, r13  # rax = statement count
@@ -4665,6 +4704,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Psimple_stmt  # rax = statement, rdx = cursor past NEWLINE
     test rax, rax  # statement refused?
     jz .Psc_fail  # yes: unwind with 0 (rdx already the offender)
+    cmp rax, -1  # bare annotation (no sexp node)?
+    je .Psc_simple_empty  # yes: the suite holds only a no-op
     mov r14, rax  # r14 keeps the statement node
     mov rbx, rdx  # rbx = cursor after the statement (past NEWLINE)
     mov eax, [r14 + 8]  # eax = statement line (low half of info)
@@ -4681,6 +4722,20 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back to the compound statement with the block
+.Psc_simple_empty:  # `if x: y: int`: the suite spells an empty block
+    mov rbx, rdx  # rbx = cursor after the statement (past NEWLINE)
+    mov esi, [r15 + 8]  # esi = colon line (low half of info)
+    mov rdi, 1  # rdi = tag BLOCK
+    xor edx, edx  # rdx = aux 0
+    xor ecx, ecx  # rcx = no children
+    call .Palloc  # rax = empty BLOCK node (rbx/r15 survive: callee-saved)
+    mov rdx, rbx  # rdx = cursor (already past NEWLINE)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the compound statement with the empty block
 .Psc_bad:  # a non-colon at suite entry: r15 holds the colon... no, rdi
     mov rdx, r15  # rdx = the token that should have been a colon
     pop r15  # restore r15
@@ -4993,7 +5048,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp byte ptr [rax], 0x29  # ")" close paren?
     jne .Pdef_param  # no: a parameter starts here
     add rbx, 32  # yes: rbx = cursor past ")"
-    jmp .Pdef_colon  # no parameters to collect
+    jmp .Pdef_ret  # no parameters to collect (still check for "->")
 .Pdef_param:  # one more parameter at rbx
     cmp qword ptr [rbx], 1  # NAME kind?
     jne .Pdef_unsup_rbx  # no: only plain names (no star/defaults)
@@ -5010,6 +5065,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov rdi, rax  # rdi = NAME node
     call .Ptmp_push  # stash it above the mark (rbx cursor survives)
     add rbx, 32  # rbx = cursor past the name
+.Pdef_op:  # operator at rbx (past a name or an annotation)
     cmp qword ptr [rbx], 4  # OP kind?
     jne .Pdef_bad  # no: junk inside the parameter list
     cmp qword ptr [rbx + 16], 1  # single-byte operator?
@@ -5024,7 +5080,16 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Pdef_unsup_rbx  # yes: starred parameters are refused
     cmp al, 0x3d  # "=" default?
     je .Pdef_unsup_rbx  # yes: defaults are refused
+    cmp al, 0x3a  # ":" annotation?
+    je .Pdef_annot  # yes: parse and discard the type
     jmp .Pdef_bad  # anything else: junk inside the parameter list
+.Pdef_annot:  # ":" annotation at rbx: parse one expression, discard it
+    lea rdi, [rbx + 32]  # rdi = cursor past ":"
+    call .Pexpr  # rax = type node (discarded), rdx = cursor past it
+    test rax, rax  # type refused?
+    jz .Pdef_fail  # yes: unwind with 0 (rdx already the offender)
+    mov rbx, rdx  # rbx = cursor after the type
+    jmp .Pdef_op  # re-check for "," ")" "*" "="
 .Pdef_comma:  # "," at rbx: trailing ")" ends, else another parameter
     add rbx, 32  # rbx = cursor past ","
     cmp qword ptr [rbx], 4  # OP kind?
@@ -5037,6 +5102,30 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pdef_close  # yes: trailing comma, the list ends here
 .Pdef_close:  # ")" at rbx: the parameter list ends here
     add rbx, 32  # rbx = cursor past ")"
+.Pdef_ret:  # cursor past ")": maybe a "->" return annotation
+    cmp qword ptr [rbx], 4  # OP kind (maybe "->")?
+    jne .Pdef_colon  # no: parse the colon and the body
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pdef_colon  # no: parse the colon and the body
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2d  # "-" minus (maybe "->")?
+    jne .Pdef_colon  # no: parse the colon and the body
+    cmp qword ptr [rbx + 32], 4  # OP kind next?
+    jne .Pdef_bad  # no: junk after ")"
+    cmp qword ptr [rbx + 32 + 16], 1  # single-byte operator?
+    jne .Pdef_bad  # no: junk after ")"
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3e  # ">" close angle (the "->" second half)?
+    jne .Pdef_bad  # no: junk after ")"
+    mov rax, [rbx + 24]  # rax = minus text pointer
+    inc rax  # rax = where ">" must start (like "**" adjacency)
+    cmp qword ptr [rbx + 32 + 24], rax  # adjacent?
+    jne .Pdef_bad  # no: "def f() - > x:" is not "->", like CPython
+    lea rdi, [rbx + 64]  # rdi = cursor past "->"
+    call .Pexpr  # rax = return-type node (discarded), rdx = cursor past it
+    test rax, rax  # type refused?
+    jz .Pdef_fail  # yes: unwind with 0 (rdx already the offender)
+    mov rbx, rdx  # rbx = cursor after the type
     jmp .Pdef_colon  # parse the colon and the body
 .Pdef_colon:  # parameters collected above r13: colon, then the body
     mov rdi, rbx  # rdi = cursor at the colon
