@@ -834,7 +834,7 @@ class Fuzzer:
                 scope.append(name)
             return [f"{name} = {lit!r}"]
         name = r.choice(sorted(env.strs))
-        op = r.choice(["concat", "repeat", "index", "slice", "len", "eq", "split", "join", "find", "replace", "strip"])
+        op = r.choice(["concat", "repeat", "index", "slice", "len", "eq", "split", "join", "find", "replace", "strip", "lstrip", "rstrip", "upper", "lower", "starts", "ends", "splitlines", "count"])
         if op == "concat":
             other = r.choice(STR_LITERALS)
             env.strs[name] += len(other)
@@ -896,6 +896,31 @@ class Fuzzer:
                 return [f"print({name}.strip())"]
             chars = repr(r.choice(STR_LITERALS))
             return [f"print({name}.strip({chars}))"]
+        if op == "lstrip":
+            if r.random() < 0.5:
+                return [f"print({name}.lstrip())"]
+            chars = repr(r.choice(STR_LITERALS))
+            return [f"print({name}.lstrip({chars}))"]
+        if op == "rstrip":
+            if r.random() < 0.5:
+                return [f"print({name}.rstrip())"]
+            chars = repr(r.choice(STR_LITERALS))
+            return [f"print({name}.rstrip({chars}))"]
+        if op == "upper":
+            return [f"print({name}.upper())"]
+        if op == "lower":
+            return [f"print({name}.lower())"]
+        if op == "starts":
+            other = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
+            return [f"print({name}.startswith({other}))"]
+        if op == "ends":
+            other = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
+            return [f"print({name}.endswith({other}))"]
+        if op == "splitlines":
+            return [f"print({name}.splitlines())"]
+        if op == "count":
+            sub = repr(r.choice(STR_LITERALS))
+            return [f"print({name}.count({sub}))"]
         return [f"print(len({name}))"]
 
     def dictop(self, env: Env, scope: list[str] | None) -> list[str]:

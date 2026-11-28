@@ -202,12 +202,12 @@ def run_elf(elf_path: Path, argv: list[str] | None = None) -> tuple[bytes, bytes
 
 
 # Calls the frontend refuses to compile (``read_file``/``write_file``/
-# ``argv`` have no CPython builtin), detected so the oracle can shim them in.
-SHIM_CALL_RE = re.compile(r"\b(argv|read_file|write_file)\s*\(")
+# ``append_file``/``argv`` have no CPython builtin), detected so the oracle can shim them in.
+SHIM_CALL_RE = re.compile(r"\b(argv|read_file|write_file|append_file)\s*\(")
 
 # Driver for corpus files needing the shim: resets ``sys.argv`` to the
 # source plus extras (``-c`` would otherwise leave ``-c`` at [0]), then
-# installs ``argv``/``read_file``/``write_file`` builtins with ELF-matching
+# installs ``argv``/``read_file``/``write_file``/``append_file`` builtins with ELF-matching
 # semantics and execs the source under its own path for tracebacks.
 SHIM_DRIVER = (
     "import sys,builtins;"
@@ -215,6 +215,7 @@ SHIM_DRIVER = (
     "builtins.argv=lambda: list(sys.argv);"
     "builtins.read_file=lambda p: open(p).read();"
     "builtins.write_file=lambda p,d: open(p,'w').write(d);"
+    "builtins.append_file=lambda p,d: open(p,'a').write(d);"
     "_src=sys.argv[0];"
     "exec(compile(open(_src,encoding='utf-8').read(),_src,'exec'))"
 )
@@ -227,9 +228,10 @@ def needs_shim(source: Path) -> bool:
         source: Program ``.py`` file to inspect.
 
     Returns:
-        True when the text calls ``argv``/``read_file``, which CPython
-        lacks as builtins (a comment or string mentioning them shims
-        harmlessly: the shim only adds builtins the file never uses).
+        True when the text calls ``argv``/``read_file``/``write_file``/
+        ``append_file``, which CPython lacks as builtins (a comment or
+        string mentioning them shims harmlessly: the shim only adds
+        builtins the file never uses).
     """
     return bool(SHIM_CALL_RE.search(source.read_text(encoding="utf-8")))
 
