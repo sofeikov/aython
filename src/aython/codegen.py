@@ -214,6 +214,14 @@ RUNTIME_STR_JOIN = "str_join"
 RUNTIME_STR_FIND = "str_find"
 RUNTIME_STR_REPLACE = "str_replace"
 RUNTIME_STR_STRIP = "str_strip"
+RUNTIME_STR_LSTRIP = "str_lstrip"
+RUNTIME_STR_RSTRIP = "str_rstrip"
+RUNTIME_STR_UPPER = "str_upper"
+RUNTIME_STR_LOWER = "str_lower"
+RUNTIME_STR_STARTSWITH = "str_startswith"
+RUNTIME_STR_ENDSWITH = "str_endswith"
+RUNTIME_STR_SPLITLINES = "str_splitlines"
+RUNTIME_STR_COUNT = "str_count"
 RUNTIME_SORTED = "sorted_new"
 RUNTIME_MIN = "min_of"
 RUNTIME_MAX = "max_of"
@@ -240,6 +248,7 @@ RUNTIME_PRINT_SPACE = "aython_print_space"
 RUNTIME_PRINT_NEWLINE = "aython_print_newline"
 RUNTIME_FILE_READ = "file_read_all"
 RUNTIME_FILE_WRITE = "file_write_all"
+RUNTIME_FILE_APPEND = "file_append_all"
 RUNTIME_ARGV_LIST = "argv_list"
 RUNTIME_EXIT = "aython_exit"
 RUNTIME_SET_NEW = "set_new"
@@ -2885,6 +2894,44 @@ def _emit_write_file(args: list[ast.expr], frame: Frame, depth: int) -> list[str
     return lines
 
 
+def _emit_append_file(args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit ``append_file(path, data)`` via the ``file_append_all`` helper.
+
+    Same contract as ``write_file`` except the open uses ``O_APPEND``
+    instead of ``O_TRUNC``: bytes land after any existing content, and a
+    missing file is created the same way. Error folding matches
+    ``write_file`` exactly (``TypeError`` for non-str operands checked
+    after the open, ``ValueError`` for non-ASCII data, ``FileNotFoundError``
+    when the open fails, ``RuntimeError`` on a failed write).
+
+    Args:
+        args: Two validated expressions (path, data).
+        frame: Frame layout for slots and temps.
+        depth: Temp base for the argument spills.
+
+    Returns:
+        Assembly lines leaving the owned byte count in rax.
+    """
+    t_path, t_data, t_result = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
+    sub = depth + OWN_BINOP  # three spill slots below, operands above
+    lines = _emit_expr(args[0], frame, sub)
+    lines.append(f"mov {t_path}, rax  # park the owned path")
+    lines += _emit_expr(args[1], frame, sub)
+    lines += [
+        f"mov {t_data}, rax  # park the owned data",
+        f"mov rdi, {t_path}  # arg1 = path (helper borrows it)",
+        f"mov rsi, {t_data}  # arg2 = data (helper borrows it)",
+        f"call {RUNTIME_FILE_APPEND}  # rax = new owned byte count (or aborts ...)",
+        f"mov {t_result}, rax  # park the count across the cleanup calls",
+        f"mov rdi, {t_path}  # release the path",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_data}  # release the data",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rax, {t_result}  # rax = owned byte count for our caller",
+    ]
+    return lines
+
+
 def _emit_argv_list(frame: Frame, depth: int) -> list[str]:
     """Emit ``argv()`` via the ``argv_list`` helper.
 
@@ -2967,6 +3014,8 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         return _emit_read_file(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "write_file":
         return _emit_write_file(node.args, frame, depth)
+    if isinstance(func, ast.Name) and func.id == "append_file":
+        return _emit_append_file(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "argv":
         return _emit_argv_list(frame, depth)
     if isinstance(func, ast.Name) and func.id == "exit":
@@ -3162,7 +3211,7 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
 
     Arity was checked by the frontend; optional arguments the caller
     omitted are filled with their CPython defaults here (``None`` for
-    ``split``/``strip``/``get``/``setdefault``, ``0``/``len`` for
+    ``split``/``strip``/``lstrip``/``rstrip``/``get``/``setdefault``, ``0``/``len`` for
     ``find`` bounds, ``-1`` for ``replace`` count). ``pop`` dispatches
     on arity: no argument pops the last list element (or an arbitrary
     set element, like CPython), one argument pops a list index or dict
@@ -3221,6 +3270,24 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
     if attr == "strip":
         chars: list | ast.expr = args[0] if args else _owned_none_lines()
         return _emit_method_value(RUNTIME_STR_STRIP, [receiver, chars], frame, depth)
+    if attr == "lstrip":
+        lchars: list | ast.expr = args[0] if args else _owned_none_lines()
+        return _emit_method_value(RUNTIME_STR_LSTRIP, [receiver, lchars], frame, depth)
+    if attr == "rstrip":
+        rchars: list | ast.expr = args[0] if args else _owned_none_lines()
+        return _emit_method_value(RUNTIME_STR_RSTRIP, [receiver, rchars], frame, depth)
+    if attr == "upper":
+        return _emit_method_value(RUNTIME_STR_UPPER, [receiver], frame, depth)
+    if attr == "lower":
+        return _emit_method_value(RUNTIME_STR_LOWER, [receiver], frame, depth)
+    if attr == "startswith":
+        return _emit_method_value(RUNTIME_STR_STARTSWITH, [receiver, args[0]], frame, depth)
+    if attr == "endswith":
+        return _emit_method_value(RUNTIME_STR_ENDSWITH, [receiver, args[0]], frame, depth)
+    if attr == "splitlines":
+        return _emit_method_value(RUNTIME_STR_SPLITLINES, [receiver], frame, depth)
+    if attr == "count":
+        return _emit_method_value(RUNTIME_STR_COUNT, [receiver, args[0]], frame, depth)
     if attr == "get":
         default: list | ast.expr = args[1] if len(args) > 1 else _owned_none_lines()
         return _emit_method_value(RUNTIME_DICT_GET, [receiver, args[0], default], frame, depth)

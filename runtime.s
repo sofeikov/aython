@@ -6574,7 +6574,9 @@ print_quoted_end:  # all bytes spelled: close the quote
 # ---- Slice 3: methods pack 1 ------------------------------------------------
 # str: split/join/find/replace/strip. list: extend/pop/remove.
 # dict: get/pop/keys/values/items/update/setdefault. Plus obj_delitem
-# for `del a[i]` / `del d[k]`. Ownership follows the house rule: every
+# for `del a[i]` / `del d[k]`. Pack 2 (further below) adds str
+# lstrip/rstrip/upper/lower/startswith/endswith/splitlines/count plus the
+# file_append_all helper. Ownership follows the house rule: every
 # helper borrows its inputs and returns a new owned reference (void
 # helpers return nothing; the generated code boxes their None).
 # Methods on the wrong receiver abort TypeError (like "s".append
@@ -6591,14 +6593,23 @@ print_quoted_end:  # all bytes spelled: close the quote
 
 # ---- internal: is_ws -------------------------------------------------------
 # Input: al = byte (clobbered). Output: ZF set iff ASCII whitespace
-# (tab..carriage-return 9-13, or space 32). Leaf: no calls, no stack.
+# (tab..carriage-return 9-13, file/group/record/unit separators 28-31,
+# or space 32). This is exactly CPython's default strip/split set over
+# ASCII bytes (``str.strip()``/``split()`` with no separator): 9-13 and
+# 28-32. Leaf: no calls, no stack.
 is_ws:  # entry: al holds the byte to test (dead after the call)
     cmp al, 32  # space is the common case
     je is_ws_yes  # ZF set means whitespace
-    sub al, 9  # tab..carriage-return folds to 0..4 (wraps below 9, fine)
-    cmp al, 4  # inside the folded range?
+    cmp al, 9  # below tab?
+    jb is_ws_no  # control bytes under 9 never strip (ZF clear below)
+    cmp al, 13  # inside tab..carriage-return?
     jbe is_ws_yes  # ZF set means whitespace
-    ret  # fallthrough means above: ZF clear means not whitespace
+    cmp al, 28  # below the separator block?
+    jb is_ws_no  # 14-27 never strip (ZF clear below)
+    cmp al, 31  # inside file/group/record/unit separators?
+    jbe is_ws_yes  # ZF set means whitespace
+is_ws_no:  # not whitespace: fall through with ZF clear from the last cmp
+    ret  # every path above that lands here compared unequal, so ZF is clear
 is_ws_yes:  # whitespace: compare equal values to set ZF
     cmp al, al  # ZF set: caller proceeds on je
     ret  # return to caller
@@ -7292,7 +7303,578 @@ str_strip_emit:  # [lo:hi] = [r13:r14]: copy it out
     pop rbp  # restore caller frame pointer
     ret  # return new owned str in rax
 
-# ---- list_extend ---------------------------------------------------------------
+# ---- str_lstrip / str_rstrip ------------------------------------------------
+# Inputs: rdi = borrowed s, rsi = borrowed chars or None singleton.
+# None strips ASCII whitespace (bytes 9-13, 28-32, the pinned is_ws set,
+# exactly CPython's default over ASCII); else strips any byte found in
+# chars, like str_strip (empty chars strips nothing, like CPython).
+# str_lstrip cuts the left end, str_rstrip the right end. Each returns a
+# new owned str. Non-str receivers or non-str chars abort TypeError.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_lstrip  # export for generated code
+.type str_lstrip, @function  # mark symbol as a function
+str_lstrip:  # entry: s and chars-or-None, both borrowed -> new owned str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed chars or None
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str lstrip is a TypeError, like CPython
+    lea rax, [rip + aython_none]  # rax = None singleton address
+    cmp r12, rax  # chars omitted (codegen passes None)?
+    je str_lstrip_run  # whitespace mode, no chars checks
+    mov rax, [r12 + 8]  # rax = chars tag at offset 8
+    lea rcx, [rip + type_str]  # str tag
+    cmp rax, rcx  # compare chars tag against str
+    jne abort_type  # non-str chars is a TypeError, like CPython
+str_lstrip_run:  # rbx = s, r12 = chars or None: cut [lo:len]
+    xor r13d, r13d  # r13d zeroes lo
+    mov r14, [rbx + 16]  # r14 = hi (stays at len: right end kept)
+    mov r15, [rbx + 24]  # r15 = string data pointer (stable: no calls below)
+str_lstrip_loop:  # advance lo past strippable bytes
+    cmp r13, r14  # compare lo against hi
+    jae str_lstrip_emit  # crossed: the whole string strips away
+    mov al, [r15 + r13]  # al = byte at lo
+    call str_lstrip_test  # ZF set iff strippable
+    jne str_lstrip_emit  # byte stays: lo is final
+    inc r13  # strippable: advance lo
+    jmp str_lstrip_loop  # test the next byte
+str_lstrip_test:  # al = byte: ZF set iff it strips (clobbers al/flags only)
+    lea rcx, [rip + aython_none]  # rcx = None singleton address
+    cmp r12, rcx  # whitespace mode?
+    je is_ws  # tail-call the whitespace test (same ZF contract)
+    push rbx  # save s register across the chars scan
+    push r13  # save lo across the chars scan
+    mov rbx, [r12 + 24]  # rbx = chars data pointer
+    mov r13, [r12 + 16]  # r13 = chars length
+    xor ecx, ecx  # rcx zeroes chars index
+str_lstrip_test_loop:  # linear scan of the strip set
+    cmp rcx, r13  # compare index against chars length
+    jae str_lstrip_test_no  # absent: byte stays
+    cmp al, [rbx + rcx]  # compare byte against chars[index]
+    je str_lstrip_test_yes  # present: byte strips
+    inc rcx  # advance chars index
+    jmp str_lstrip_test_loop  # test the next set byte
+str_lstrip_test_no:  # byte not in the set: restore and report ZF clear
+    pop r13  # restore lo
+    pop rbx  # restore s
+    xor ecx, ecx  # ecx = 0 (caller-saved: free to clobber here)
+    cmp ecx, 1  # 0 vs 1 never matches: ZF clear means "keep the byte"
+    ret  # return to caller
+str_lstrip_test_yes:  # byte in the set: restore and report ZF set
+    pop r13  # restore lo
+    pop rbx  # restore s
+    cmp al, al  # ZF set: caller proceeds on je
+    ret  # return to caller
+str_lstrip_emit:  # [lo:hi] = [r13:r14]: copy it out
+    mov rax, r14  # rax = hi
+    sub rax, r13  # rax = out length (hi - lo, >= 0)
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov rsi, r15  # rsi = string data pointer
+    add rsi, r13  # rsi = first kept byte (data + lo)
+    mov rdi, rax  # rdi = copy destination
+    mov rcx, r14  # rcx = hi for the length math
+    sub rcx, r13  # rcx = out length
+    cld  # copy moves forward
+    rep movsb  # copy the kept run into the new buffer
+    mov rdi, rax  # arg1 = filled buffer (adopted below)
+    mov rsi, r14  # arg2 = out length... (recompute: hi - lo)
+    sub rsi, r13  # arg2 = hi - lo
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_rstrip  # export for generated code
+.type str_rstrip, @function  # mark symbol as a function
+str_rstrip:  # entry: s and chars-or-None, both borrowed -> new owned str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed chars or None
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str rstrip is a TypeError, like CPython
+    lea rax, [rip + aython_none]  # rax = None singleton address
+    cmp r12, rax  # chars omitted (codegen passes None)?
+    je str_rstrip_run  # whitespace mode, no chars checks
+    mov rax, [r12 + 8]  # rax = chars tag at offset 8
+    lea rcx, [rip + type_str]  # str tag
+    cmp rax, rcx  # compare chars tag against str
+    jne abort_type  # non-str chars is a TypeError, like CPython
+str_rstrip_run:  # rbx = s, r12 = chars or None: cut [0:hi]
+    xor r13d, r13d  # r13d zeroes lo (stays at 0: left end kept)
+    mov r14, [rbx + 16]  # r14 = hi (starts at len)
+    mov r15, [rbx + 24]  # r15 = string data pointer (stable: no calls below)
+str_rstrip_loop:  # retreat hi past strippable bytes
+    cmp r13, r14  # compare lo against hi
+    jae str_rstrip_emit  # crossed: the whole string strips away
+    mov rax, r14  # rax = hi
+    dec rax  # rax = hi - 1
+    mov al, [r15 + rax]  # al = byte at hi - 1
+    call str_rstrip_test  # ZF set iff strippable
+    jne str_rstrip_emit  # byte stays: hi is final
+    dec r14  # strippable: retreat hi
+    jmp str_rstrip_loop  # test the next byte
+str_rstrip_test:  # al = byte: ZF set iff it strips (clobbers al/flags only)
+    lea rcx, [rip + aython_none]  # rcx = None singleton address
+    cmp r12, rcx  # whitespace mode?
+    je is_ws  # tail-call the whitespace test (same ZF contract)
+    push rbx  # save s register across the chars scan
+    push r13  # save lo across the chars scan
+    mov rbx, [r12 + 24]  # rbx = chars data pointer
+    mov r13, [r12 + 16]  # r13 = chars length
+    xor ecx, ecx  # rcx zeroes chars index
+str_rstrip_test_loop:  # linear scan of the strip set
+    cmp rcx, r13  # compare index against chars length
+    jae str_rstrip_test_no  # absent: byte stays
+    cmp al, [rbx + rcx]  # compare byte against chars[index]
+    je str_rstrip_test_yes  # present: byte strips
+    inc rcx  # advance chars index
+    jmp str_rstrip_test_loop  # test the next set byte
+str_rstrip_test_no:  # byte not in the set: restore and report ZF clear
+    pop r13  # restore lo
+    pop rbx  # restore s
+    xor ecx, ecx  # ecx = 0 (caller-saved: free to clobber here)
+    cmp ecx, 1  # 0 vs 1 never matches: ZF clear means "keep the byte"
+    ret  # return to caller
+str_rstrip_test_yes:  # byte in the set: restore and report ZF set
+    pop r13  # restore lo
+    pop rbx  # restore s
+    cmp al, al  # ZF set: caller proceeds on je
+    ret  # return to caller
+str_rstrip_emit:  # [lo:hi] = [r13:r14]: copy it out
+    mov rax, r14  # rax = hi
+    sub rax, r13  # rax = out length (hi - lo, >= 0)
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov rsi, r15  # rsi = string data pointer
+    add rsi, r13  # rsi = first kept byte (data + lo, lo is 0 here)
+    mov rdi, rax  # rdi = copy destination
+    mov rcx, r14  # rcx = hi for the length math
+    sub rcx, r13  # rcx = out length
+    cld  # copy moves forward
+    rep movsb  # copy the kept run into the new buffer
+    mov rdi, rax  # arg1 = filled buffer (adopted below)
+    mov rsi, r14  # arg2 = out length... (recompute: hi - lo)
+    sub rsi, r13  # arg2 = hi - lo
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- str_upper / str_lower --------------------------------------------------
+# Input: rdi = borrowed str. Maps a-z to A-Z (upper) or A-Z to a-z
+# (lower), bytewise, and returns a new owned str. Bytewise is exact
+# because strs are ASCII-only (non-ASCII literals are refused up front),
+# so no multi-byte case mapping can occur. Non-str receivers abort
+# TypeError, like CPython.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_upper  # export for generated code
+.type str_upper, @function  # mark symbol as a function
+str_upper:  # entry: borrowed s -> new owned uppercased str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str upper is a TypeError, like CPython
+    mov r12, [rbx + 16]  # r12 = length (out length matches: mapping is 1:1)
+    mov rdi, r12  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov r13, rax  # r13 keeps out buffer
+    mov r14, [rbx + 24]  # r14 = string data pointer (stable: no calls below)
+    xor ecx, ecx  # rcx zeroes byte index i
+str_upper_loop:  # map byte i while i < len
+    cmp rcx, r12  # compare index against length
+    jae str_upper_wrap  # every byte mapped: wrap the buffer
+    mov al, [r14 + rcx]  # al = byte at i
+    cmp al, 97  # below 'a'?
+    jb str_upper_store  # not lowercase: store unchanged
+    cmp al, 122  # above 'z'?
+    ja str_upper_store  # not lowercase: store unchanged
+    sub al, 32  # lowercase ASCII: fold to uppercase ('a'-'A' is 32)
+str_upper_store:  # al = mapped byte: store it
+    mov [r13 + rcx], al  # out buffer takes the byte
+    inc rcx  # advance index
+    jmp str_upper_loop  # map the next byte
+str_upper_wrap:  # buffer complete: wrap it
+    mov rdi, r13  # arg1 = filled buffer (adopted below)
+    mov rsi, r12  # arg2 = length
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_lower  # export for generated code
+.type str_lower, @function  # mark symbol as a function
+str_lower:  # entry: borrowed s -> new owned lowercased str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str lower is a TypeError, like CPython
+    mov r12, [rbx + 16]  # r12 = length (out length matches: mapping is 1:1)
+    mov rdi, r12  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov r13, rax  # r13 keeps out buffer
+    mov r14, [rbx + 24]  # r14 = string data pointer (stable: no calls below)
+    xor ecx, ecx  # rcx zeroes byte index i
+str_lower_loop:  # map byte i while i < len
+    cmp rcx, r12  # compare index against length
+    jae str_lower_wrap  # every byte mapped: wrap the buffer
+    mov al, [r14 + rcx]  # al = byte at i
+    cmp al, 65  # below 'A'?
+    jb str_lower_store  # not uppercase: store unchanged
+    cmp al, 90  # above 'Z'?
+    ja str_lower_store  # not uppercase: store unchanged
+    add al, 32  # uppercase ASCII: fold to lowercase ('a'-'A' is 32)
+str_lower_store:  # al = mapped byte: store it
+    mov [r13 + rcx], al  # out buffer takes the byte
+    inc rcx  # advance index
+    jmp str_lower_loop  # map the next byte
+str_lower_wrap:  # buffer complete: wrap it
+    mov rdi, r13  # arg1 = filled buffer (adopted below)
+    mov rsi, r12  # arg2 = length
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- str_startswith / str_endswith ------------------------------------------
+# Inputs: rdi = borrowed s, rsi = borrowed prefix. Reports whether s
+# starts (ends) with prefix as a new owned immortal bool. Only plain str
+# prefixes are supported: a tuple prefix (which CPython accepts) aborts
+# TypeError here, a documented divergence — the tag check below rejects
+# every non-str prefix with the same kind. Empty prefixes match every
+# string, like CPython; longer-than-s prefixes never match.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_startswith  # export for generated code
+.type str_startswith, @function  # mark symbol as a function
+str_startswith:  # entry: s and prefix, both borrowed -> new owned bool
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed prefix
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str startswith is a TypeError, like CPython
+    mov rax, [r12 + 8]  # rax = prefix tag at offset 8
+    cmp rax, rcx  # compare tag against str (rcx still holds str tag)
+    jne abort_type  # non-str prefix is a TypeError (tuples refuse here)
+    mov r13, [r12 + 16]  # r13 = prefix length
+    cmp r13, [rbx + 16]  # compare prefix length against string length
+    ja str_starts_no  # longer prefix never matches
+    test r13, r13  # empty prefix?
+    jz str_starts_yes  # empty matches every string, like CPython
+    mov rsi, [rbx + 24]  # rsi = string data (compare starts at offset 0)
+    mov rdi, [r12 + 24]  # rdi = prefix data
+    mov rcx, r13  # rcx = prefix byte count
+    cld  # compare moves forward
+    repe cmpsb  # ZF set iff every prefix byte matched at offset 0
+    jne str_starts_no  # a differing byte means no match
+str_starts_yes:  # prefix matches the start
+    lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
+    call aython_incref  # take new owned ref to True
+    jmp str_starts_ret  # join the exit
+str_starts_no:  # prefix does not match the start
+    lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
+    call aython_incref  # take new owned ref to False
+str_starts_ret:  # rax holds the owned immortal bool
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned bool in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_endswith  # export for generated code
+.type str_endswith, @function  # mark symbol as a function
+str_endswith:  # entry: s and suffix, both borrowed -> new owned bool
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed suffix
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str endswith is a TypeError, like CPython
+    mov rax, [r12 + 8]  # rax = suffix tag at offset 8
+    cmp rax, rcx  # compare tag against str (rcx still holds str tag)
+    jne abort_type  # non-str suffix is a TypeError (tuples refuse here)
+    mov r13, [r12 + 16]  # r13 = suffix length
+    mov r14, [rbx + 16]  # r14 = string length
+    cmp r13, r14  # compare suffix length against string length
+    ja str_ends_no  # longer suffix never matches
+    test r13, r13  # empty suffix?
+    jz str_ends_yes  # empty matches every string, like CPython
+    mov rax, r14  # rax = string length
+    sub rax, r13  # rax = match offset (slen - suflen, >= 0)
+    mov rsi, [rbx + 24]  # rsi = string data pointer
+    add rsi, rax  # rsi = match start (data + slen - suflen)
+    mov rdi, [r12 + 24]  # rdi = suffix data
+    mov rcx, r13  # rcx = suffix byte count
+    cld  # compare moves forward
+    repe cmpsb  # ZF set iff every suffix byte matched at the offset
+    jne str_ends_no  # a differing byte means no match
+str_ends_yes:  # suffix matches the end
+    lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
+    call aython_incref  # take new owned ref to True
+    jmp str_ends_ret  # join the exit
+str_ends_no:  # suffix does not match the end
+    lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
+    call aython_incref  # take new owned ref to False
+str_ends_ret:  # rax holds the owned immortal bool
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned bool in rax
+
+# ---- str_splitlines ----------------------------------------------------------
+# Input: rdi = borrowed str. Splits on "\n" only (no keepends variant:
+# the call takes no arguments) and returns a new owned list of lines.
+# A trailing newline adds no empty tail (``"a\n"`` gives ``["a"]``),
+# interior runs keep their empties (``"a\n\nb"`` gives ``["a", "", "b"]``),
+# and ``""`` gives ``[]`` — all like CPython on newline-only input.
+# Only "\n" splits: carriage returns and other Unicode boundaries stay
+# in the line, a documented simplification. Non-str receivers abort
+# TypeError, like CPython.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_splitlines  # export for generated code
+.type str_splitlines, @function  # mark symbol as a function
+str_splitlines:  # entry: borrowed s -> new owned list of lines
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str splitlines is a TypeError, like CPython
+    call list_new  # rax = new owned empty out list
+    mov r12, rax  # r12 keeps out list for the whole scan
+    mov r13, [rbx + 16]  # r13 = string length (stable: s never mutates)
+    mov r15, [rbx + 24]  # r15 = string data pointer (stable: no calls in loop)
+    xor r14d, r14d  # r14d zeroes scan position pos
+    xor r10d, r10d  # r10d zeroes line start (caller-saved: set before calls)
+    jmp str_splitlines_test  # enter the scan
+str_splitlines_at:  # s[pos] is "\n": emit the line before it
+    mov rdi, r12  # arg1 = out list
+    mov rsi, rbx  # arg2 = borrowed str
+    mov rdx, r10  # arg3 = raw line start
+    mov rcx, r14  # arg4 = raw scan position (the newline itself)
+    call list_append_slice  # append s[start:pos] (maybe empty)
+    mov r10, r14  # line start follows the newline...
+    inc r10  # ...one past it (raw pos dies with the call, r10 survives)
+    inc r14  # scan advances past the newline
+    jmp str_splitlines_test  # test the next position
+str_splitlines_cr:  # s[pos] is "\r": emit the line, swallow a following \n
+    mov rdi, r12  # arg1 = out list
+    mov rsi, rbx  # arg2 = borrowed str
+    mov rdx, r10  # arg3 = raw line start
+    mov rcx, r14  # arg4 = raw scan position (the carriage return itself)
+    call list_append_slice  # append s[start:pos] (maybe empty)
+    mov rax, r14  # rax = break position for the length check below
+    inc rax  # rax = one past the "\r" (maybe the "\n" of a pair)
+    cmp rax, r13  # compare against the string length
+    jae str_splitlines_cr_lone  # "\r" is last: single-char break
+    cmp byte ptr [r15 + rax], 10  # next byte a newline?
+    jne str_splitlines_cr_lone  # no: lone "\r" break
+    mov r10, rax  # line start follows the "\r"...
+    inc r10  # ...plus the swallowed newline (raw pos dies with the call)
+    mov r14, r10  # scan advances past both bytes
+    jmp str_splitlines_test  # test the next position
+str_splitlines_cr_lone:  # lone trailing "\r": one-char break
+    mov r10, r14  # line start follows the "\r"...
+    inc r10  # ...one past it (raw pos dies with the call, r10 survives)
+    inc r14  # scan advances past the carriage return
+    jmp str_splitlines_test  # test the next position
+str_splitlines_test:  # loop while pos < len
+    cmp r14, r13  # compare scan position against length
+    jae str_splitlines_tail  # exhausted: maybe emit the tail line
+    mov al, [r15 + r14]  # al = s[pos] for boundary tests below
+    cmp al, 10  # is s[pos] a line feed?
+    je str_splitlines_at  # yes: emit s[start:pos], restart after it
+    cmp al, 13  # is s[pos] a carriage return?
+    je str_splitlines_cr  # yes: emit, swallowing a following newline
+    cmp al, 0x0b  # vertical tab?
+    je str_splitlines_at  # yes: same one-char break as "\n" below
+    cmp al, 0x0c  # form feed?
+    je str_splitlines_at  # yes: same one-char break
+    cmp al, 0x1c  # file separator?
+    je str_splitlines_at  # yes: same one-char break
+    cmp al, 0x1d  # group separator?
+    je str_splitlines_at  # yes: same one-char break
+    cmp al, 0x1e  # record separator?
+    je str_splitlines_at  # yes: same one-char break
+    inc r14  # no: advance one byte
+    jmp str_splitlines_test  # test the next position
+str_splitlines_tail:  # no more newlines: emit s[start:len] unless empty
+    cmp r10, r13  # compare line start against length
+    jae str_splitlines_ret  # start at/past len: no tail ("" and "a\n" agree)
+    mov rdi, r12  # arg1 = out list
+    mov rsi, rbx  # arg2 = borrowed str
+    mov rdx, r10  # arg3 = raw line start
+    mov rcx, r13  # arg4 = raw string length
+    call list_append_slice  # append the last line
+str_splitlines_ret:  # rax must hold the out list: reload it (calls clobbered rax)
+    mov rax, r12  # rax = new owned out list
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned list in rax
+
+# ---- str_count -----------------------------------------------------------------
+# Inputs: rdi = borrowed s, rsi = borrowed sub. Counts non-overlapping
+# occurrences of sub in s left to right and returns the count as a new
+# owned int. The empty sub matches at every gap (``"aaa".count("")`` is
+# 4, like CPython). Non-str receivers or subs abort TypeError, like CPython.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_count  # export for generated code
+.type str_count, @function  # mark symbol as a function
+str_count:  # entry: s and sub, both borrowed -> new owned int
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # align for the calls below (6 pushes leave rsp % 16 == 8)
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed sub
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str count is a TypeError, like CPython
+    mov rax, [r12 + 8]  # rax = sub tag at offset 8
+    cmp rax, rcx  # compare tag against str (rcx still holds str tag)
+    jne abort_type  # non-str sub is a TypeError, like CPython
+    mov r13, [r12 + 16]  # r13 = sub length (stable: sub never mutates)
+    test r13, r13  # empty sub?
+    jz str_count_empty  # every gap matches: the answer is slen + 1
+    mov r14, [rbx + 16]  # r14 = string length (stable: s never mutates)
+    mov r15, [rbx + 24]  # r15 = string data pointer (stable: no calls in loop)
+    mov r8, [r12 + 24]  # r8 = sub data pointer (stable: no calls in loop)
+    xor r9d, r9d  # r9d zeroes occurrence count n
+    xor r10d, r10d  # r10d zeroes scan position pos
+    jmp str_count_test  # enter the scan
+str_count_try:  # test for a match at pos
+    mov rsi, r15  # rsi = string data pointer
+    add rsi, r10  # rsi = candidate start (data + pos)
+    mov rdi, r8  # rdi = sub data pointer
+    mov rcx, r13  # rcx = sub length
+    cld  # compare moves forward
+    repe cmpsb  # ZF set iff sub matches here
+    jne str_count_next  # no match: advance one byte
+    inc r9  # one more occurrence
+    add r10, r13  # pos skips past the match (no overlap, like CPython)
+    jmp str_count_test  # test the new position
+str_count_next:  # no match at this position
+    inc r10  # advance one byte
+str_count_test:  # loop while another match could fit
+    mov rax, r10  # rax = scan position
+    add rax, r13  # rax = position + sublen
+    cmp rax, r14  # compare against string length
+    jbe str_count_try  # a match still fits: test it
+    mov rdi, r9  # arg = raw occurrence count
+    call int_new  # rax = new owned int box
+    jmp str_count_ret  # join the exit
+str_count_empty:  # empty sub: slen + 1 gaps match
+    mov rdi, [rbx + 16]  # rdi = raw string length
+    inc rdi  # gaps outnumber bytes by one
+    call int_new  # rax = new owned int box
+str_count_ret:  # rax holds the new owned count
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned int in rax
 # Inputs: rdi = borrowed list, rsi = borrowed iterable (list, str,
 # dict, set, or range, like the `for` statement). Appends every element in
 # order (dicts contribute keys, sets their table-order elements, strs
@@ -9097,6 +9679,100 @@ file_write_loop:  # write one chunk, advance, repeat to zero
 file_write_loop_test:  # loop while bytes remain
     test r14, r14  # check for remaining bytes
     jnz file_write_loop  # write the next chunk
+    mov rdi, rbx  # fd to close (a handler below would leak it, like other throw paths)
+    call close  # errors ignored: the bytes already landed
+    mov rdi, [r13 + 16]  # arg holds total byte count for the return value
+    call int_new  # rax holds new owned int (small values hit the cache)
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return with new owned byte count in rax
+
+# ---- file_append_all -----------------------------------------------------
+# Inputs: rdi = borrowed str path, rsi = borrowed str data. Output: rax =
+# new owned int holding the byte count appended. Opens O_WRONLY|O_CREAT|
+# O_APPEND with mode 0666 (like CPython's open(path, "a")) so bytes land
+# after any existing content, and streams the data through the write
+# helper. Every other contract matches file_write_all: the path is copied
+# to a NUL-terminated scratch first, the path must be a str (TypeError),
+# an empty path or failed open aborts FileNotFoundError (every errno
+# folds here), and only then is the data checked (TypeError for non-str,
+# ValueError for non-ASCII bytes — the file is already created by then,
+# like CPython failing the write after the open). A failed write after a
+# successful open aborts RuntimeError.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl file_append_all  # export file appender for generated code
+.type file_append_all, @function  # mark symbol as a function
+file_append_all:  # entry: rdi holds borrowed path str, rsi borrowed data str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # set up our stack frame
+    push rbx  # save rbx, holds the fd
+    push r12  # save r12, holds the borrowed path
+    push r13  # save r13, holds the borrowed data
+    push r14  # save r14, holds remaining bytes
+    push r15  # save r15, holds the data pointer
+    sub rsp, 8  # align for the libc calls below (6 pushes leave rsp % 16 == 8)
+    mov rax, [rdi + 8]  # rax holds path tag at offset 8
+    lea rcx, [rip + type_str]  # rcx holds address of str type marker
+    cmp rax, rcx  # compare path tag against str
+    jne abort_type  # non-str paths are a TypeError, like CPython open()
+    mov r12, rdi  # r12 keeps borrowed path across the scratch alloc
+    mov r13, rsi  # r13 keeps borrowed data across the scratch alloc
+    mov rax, [r12 + 16]  # rax holds path length at offset 16
+    test rax, rax  # check for an empty path
+    jz abort_file  # open("") always fails: same kind, no syscall needed
+    lea rdi, [rax + 1]  # arg holds path length plus one for the NUL
+    call alloc_raw  # rax holds fresh scratch for the C string
+    mov r15, rax  # r15 keeps the scratch pointer
+    mov rsi, [r12 + 24]  # rsi holds path data source
+    mov rdi, r15  # rdi holds scratch destination
+    mov rcx, [r12 + 16]  # rcx holds path length to copy
+    cld  # copy moves forward
+    rep movsb  # copy path bytes into the scratch
+    mov rax, [r12 + 16]  # rax reloads path length (rep consumed rcx, not the slot)
+    mov byte ptr [r15 + rax], 0  # NUL-terminate for the open call
+    mov rdi, r15  # arg1 holds NUL-terminated path
+    mov esi, 1089  # arg2 holds O_WRONLY|O_CREAT|O_APPEND = 1|64|1024
+    mov edx, 438  # arg3 holds mode 0666 (umask applies), like open(path, "a")
+    call open  # rax holds fd, or -1 on failure (libc sets errno)
+    cmp rax, -1  # libc errors return exactly -1, unlike raw -errno
+    je abort_file  # every open failure folds to FileNotFoundError
+    mov rbx, rax  # rbx keeps the fd (libc clobbers only caller-saved regs)
+    mov rax, [r13 + 8]  # rax holds data tag at offset 8
+    lea rcx, [rip + type_str]  # rcx holds address of str type marker
+    cmp rax, rcx  # compare data tag against str
+    jne abort_type  # non-str data is a TypeError (file already created, like CPython)
+    mov r14, [r13 + 16]  # r14 holds remaining byte count
+    mov r15, [r13 + 24]  # r15 holds current data position
+    xor ecx, ecx  # rcx zeroes the ASCII scan index
+    jmp file_append_ascii_test  # enter the ASCII check
+file_append_ascii_loop:  # every data byte must read as ASCII, like read_file
+    mov al, [r15 + rcx]  # al loads byte at index (r15 stable: no calls yet)
+    test al, al  # check the sign bit (bytes at or above 128 set it)
+    js abort_value  # non-ASCII byte: ValueError (file already created, like CPython)
+    inc rcx  # move to the next byte index
+file_append_ascii_test:  # loop while index < length
+    cmp rcx, r14  # compare index against count
+    jb file_append_ascii_loop  # check the next byte
+    jmp file_append_loop_test  # every byte checked: stream the data out
+file_append_loop:  # write one chunk, advance, repeat to zero
+    mov rdi, rbx  # fd to write to
+    mov rsi, r15  # current data position
+    mov rdx, r14  # remaining byte count
+    call write  # rax holds bytes written, or -1 on failure
+    cmp rax, -1  # libc write errors return exactly -1
+    je abort_runtime  # a write failure is a RuntimeError (no OSError kind)
+    test rax, rax  # zero progress with bytes left?
+    jz abort_runtime  # cannot happen on files: treat it like a failure
+    add r15, rax  # position advances by bytes written
+    sub r14, rax  # remaining count shrinks by bytes written
+file_append_loop_test:  # loop while bytes remain
+    test r14, r14  # check for remaining bytes
+    jnz file_append_loop  # write the next chunk
     mov rdi, rbx  # fd to close (a handler below would leak it, like other throw paths)
     call close  # errors ignored: the bytes already landed
     mov rdi, [r13 + 16]  # arg holds total byte count for the return value

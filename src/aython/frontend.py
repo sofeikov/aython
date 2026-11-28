@@ -27,9 +27,11 @@ interpolation over int/str/bool/None (no conversions or format specs),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``; set ordering is the subset test), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
-``write_file``/``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
+``write_file``/``append_file``/``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
 ``zip``/``reversed``, methods
-(``str``: ``split``/``join``/``find``/``replace``/``strip``;
+(``str``: ``split``/``join``/``find``/``replace``/``strip``/``lstrip``/
+``rstrip``/``upper``/``lower``/``startswith``/``endswith``/``splitlines``/
+``count``;
 ``list``: ``append``/``extend``/``pop``/``remove``;
 ``set``: ``add``/``remove``/``discard``/``pop``; ``dict``:
 ``get``/``pop``/``keys``/``values``/``items``/``update``/
@@ -641,7 +643,7 @@ def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict
 
 
 def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a call to print/len/range/read_file/write_file/argv/exit, everyday builtins, methods, or a user function.
+    """Validate a call to print/len/range/read_file/write_file/append_file/argv/exit, everyday builtins, methods, or a user function.
 
     Arity is checked at runtime (the callee compares the passed count
     and aborts ``TypeError``), so this only validates that every
@@ -689,6 +691,12 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
     if isinstance(func, ast.Name) and func.id == "write_file":
         if len(node.args) != 2:
             raise _unsupported("write_file arity (exactly two arguments)")
+        for argument in node.args:
+            check_expr(argument, variables, funcs, scope)
+        return
+    if isinstance(func, ast.Name) and func.id == "append_file":
+        if len(node.args) != 2:
+            raise _unsupported("append_file arity (exactly two arguments)")
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
         return
@@ -761,6 +769,14 @@ METHOD_ARITIES: dict[str, tuple[int, int]] = {
     "find": (1, 3),
     "replace": (2, 3),
     "strip": (0, 1),
+    "lstrip": (0, 1),
+    "rstrip": (0, 1),
+    "upper": (0, 0),
+    "lower": (0, 0),
+    "startswith": (1, 1),
+    "endswith": (1, 1),
+    "splitlines": (0, 0),
+    "count": (1, 1),
     "get": (1, 2),
     "keys": (0, 0),
     "values": (0, 0),
@@ -1014,7 +1030,7 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
             raise _unsupported("def argument annotation")
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
-    if node.name in ("print", "len", "range", "read_file", "write_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
+    if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
         raise _unsupported(f"def {node.name} (builtin name)")
     funcs[node.name] = [arg.arg for arg in node.args.args]
 
