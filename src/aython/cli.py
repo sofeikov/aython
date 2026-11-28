@@ -8,6 +8,7 @@ from pathlib import Path
 import typer
 
 from . import judge
+from . import bench as bench_mod
 from . import fuzz as fuzz_mod
 
 log = logging.getLogger("aython")
@@ -130,6 +131,54 @@ def fuzz(
         log.error("%s", exc)
         raise typer.Exit(EXIT_FAIL) from exc
     raise typer.Exit(fuzz_mod.fuzz(count, seed, out, runtime_src))
+
+
+@app.command()
+def bench(
+    files: list[Path] | None = typer.Argument(None, help="Benchmark .py files (default: bench/programs/*.py)."),
+    repeat: int = typer.Option(7, help="Alternating rounds per program; best of N wins."),
+    out: Path | None = typer.Option(None, help="Write the Markdown report here (default: bench/results/<machine>.md)."),
+    quick: bool = typer.Option(False, help="Smoke mode for CI: 1 round over the two smallest programs, no report."),
+    runtime: Path | None = typer.Option(None, help="Path to runtime.s (default: cwd)."),
+    verbose: bool = typer.Option(False, help="Debug logging."),
+) -> None:
+    """Time benchmark programs, ELF vs CPython, best of N alternating rounds.
+
+    Args:
+        files: Programs to time; defaults to every bench/programs/*.py.
+        repeat: Round count per program.
+        out: Report path; defaults into bench/results/.
+        quick: CI smoke mode (builds and runs once, checks nothing numeric).
+        runtime: Optional explicit ``runtime.s`` location.
+        verbose: Enable debug logging.
+
+    Returns:
+        Nothing; exits 0 after writing the report.
+    """
+    from pathlib import Path as _Path
+
+    configure_logging(verbose)
+    try:
+        runtime_src = judge.find_runtime(_Path.cwd(), runtime)
+    except FileNotFoundError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(EXIT_FAIL) from exc
+    if not files:
+        files = sorted((_Path.cwd() / "bench" / "programs").glob("*.py"))
+    if quick:
+        files = sorted(files)[:2]
+        repeat = 1
+    results = bench_mod.bench_many(list(files), runtime_src, repeat)
+    for r in results:
+        log.info("%s: elf best %.3fs py best %.3fs ratio %.2fx", r.name, r.best_elf, r.best_py, r.ratio)
+    if quick:
+        raise typer.Exit(EXIT_OK)
+    report = bench_mod.render_markdown(results, repeat)
+    dest = out or (_Path.cwd() / "bench" / "results" / f"{bench_mod.machine_tag()}.md")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(report, encoding="utf-8")
+    log.info("wrote %s", dest)
+    raise typer.Exit(EXIT_OK)
 
 
 if __name__ == "__main__":

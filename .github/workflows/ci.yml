@@ -22,3 +22,4 @@ jobs:
       - run: uv run aython fuzz --count 150 --seed 7
       - run: uv run aython fuzz --count 100 --seed 4242
       - run: uv run docsite build --out build/site
+      - run: uv run aython bench --quick

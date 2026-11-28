@@ -74,6 +74,16 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 
 `check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 24 runnable programs, 10 runtime-failure cases, 10 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
 
+## Time it against CPython
+
+```bash
+uv run aython bench --repeat 7
+# INFO aython: fib30.py: elf best 0.085s py best 0.052s ratio 1.64x
+# ...
+```
+
+`bench` builds each program in `bench/programs/` once, then times both sides in alternating order and reports best-of-N with the ratio (below 1 favors the ELF). Small programs mostly measure CPython's startup; scaled-up siblings (`fib30`, `sum10m`) measure steady state. Numbers land in `bench/results/<machine>.md`. See [docs/bench-design.md](docs/bench-design.md) for the method and how to read a ratio — CI only smoke-tests the harness, never the numbers.
+
 ## Outside the subset
 
 Using anything else is refused before anything is assembled:
