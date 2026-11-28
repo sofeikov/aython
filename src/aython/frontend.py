@@ -14,7 +14,8 @@ top-level ``def`` with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
 int/bool/None constants, ASCII-only ``str`` literals, ``List`` and
 ``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
-``not``), single-operator comparisons, ``Subscript`` loads and slices,
+``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
+single-operator comparisons, ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``*.append``
 or to a user-defined function.
 """
@@ -350,7 +351,7 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
     elif isinstance(node, ast.Call):
         _check_call(node, variables, funcs, scope)
     elif isinstance(node, ast.BoolOp):
-        raise _unsupported("and/or (BoolOp)")
+        _check_boolop(node, variables, funcs, scope)
     elif isinstance(node, (ast.Dict, ast.DictComp)):
         raise _unsupported("dict literal")
     elif isinstance(node, ast.Set):
@@ -466,6 +467,30 @@ def _check_unaryop(node: ast.UnaryOp, variables: list[str], funcs: dict[str, lis
     ):
         return
     check_expr(operand, variables, funcs, scope)
+
+
+def _check_boolop(node: ast.BoolOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate an ``and``/``or`` chain of two or more operands.
+
+    Every operand may be any supported expression; the chain
+    short-circuits left to right at runtime, returning the deciding
+    operand itself (not a bool), like CPython.
+
+    Args:
+        node: The ``BoolOp`` node with its operator and operands.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On non-``and``/``or`` operators or short chains.
+    """
+    if not isinstance(node.op, (ast.And, ast.Or)):
+        raise _unsupported(f"boolean operator {type(node.op).__name__}")
+    if len(node.values) < 2:
+        raise _unsupported("boolean operator arity (two or more operands)")
+    for value in node.values:
+        check_expr(value, variables, funcs, scope)
 
 
 def _check_compare(node: ast.Compare, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:

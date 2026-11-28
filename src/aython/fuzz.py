@@ -132,11 +132,30 @@ class Fuzzer:
     def cmp_test(self, env: Env) -> str:
         """Render a comparison (or ``not``-wrapped truthiness probe).
 
+        With a small probability two tests are joined with ``and`` or
+        ``or`` to exercise short-circuiting; operands are pure (no
+        calls, no mutation), so skipping one is unobservable.
+
         Args:
             env: Names available for operands.
 
         Returns:
             Source text of a boolean-valued test.
+        """
+        test = self._cmp_atom(env)
+        if self.rng.random() < 0.25:
+            other = self._cmp_atom(env)
+            return f"({test} {self.rng.choice(['and', 'or'])} {other})"
+        return test
+
+    def _cmp_atom(self, env: Env) -> str:
+        """Render one comparison or truthiness probe for ``cmp_test``.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of a single test with no top-level ``and``/``or``.
         """
         r = self.rng
         if env.strs and r.random() < 0.12:
@@ -186,7 +205,11 @@ class Fuzzer:
             return name if r.random() < 0.7 else f"len({name})"
         if kind == "const":
             return r.choice(["True", "False", "None"])
-        return self.int_expr(env, 2)
+        base = self.int_expr(env, 2)
+        if r.random() < 0.15:
+            other = self.int_expr(env, 1)
+            return f"({base} {r.choice(['and', 'or'])} {other})"
+        return base
 
     def stmt(self, env: Env, nest: int, in_loop: bool, scope: list[str] | None) -> list[str]:
         """Render 1+ lines for one random statement.

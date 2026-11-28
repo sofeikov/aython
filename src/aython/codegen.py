@@ -1141,6 +1141,8 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
         return _emit_binary(helper, node.left, node.right, frame, depth)
     if isinstance(node, ast.UnaryOp):
         return _emit_unary(node, frame, depth)
+    if isinstance(node, ast.BoolOp):
+        return _emit_boolop(node, frame, depth)
     if isinstance(node, ast.Compare):
         return _emit_compare(node, frame, depth)
     if isinstance(node, ast.List):
@@ -1265,6 +1267,68 @@ def _emit_unary(node: ast.UnaryOp, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, {operand}  # release the operand",
         f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
         f"mov rax, {result}  # rax = owned result for our caller",
+    ]
+    return lines
+
+
+def _emit_boolop(node: ast.BoolOp, frame: Frame, depth: int) -> list[str]:
+    """Emit ``and``/``or`` chains with left-to-right short-circuiting.
+
+    CPython returns the deciding operand itself, not a bool: ``a and b``
+    yields ``a`` when ``a`` is falsy (``b`` never evaluated), else ``b``;
+    ``or`` mirrors with truthy. The first operand is evaluated and
+    parked; each step normalizes the parked candidate with ``aython_not``
+    and compares against immortal ``False`` — equal means the candidate
+    was truthy, like the ``if`` emitter. ``and`` continues on truthy and
+    keeps a falsy candidate as the answer; ``or`` keeps a truthy
+    candidate and continues on falsy. Continuing releases the old
+    candidate before evaluating the next operand; the surviving
+    candidate is owned by our caller.
+
+    Args:
+        node: Validated ``BoolOp`` with two or more operands.
+        frame: Frame layout for slots and temps.
+        depth: Temp base (accumulator, normalized negation).
+
+    Returns:
+        Assembly lines leaving the owned deciding operand in rax.
+    """
+    n = _next_label()
+    is_and = isinstance(node.op, ast.And)
+    op_name = "and" if is_and else "or"
+    t_acc, t_norm = _temp(frame, depth), _temp(frame, depth + 1)
+    sub = depth + 2
+    lines = [f"# line {_line_no(node)}: <{op_name}> chain ({len(node.values)} operands, short-circuit left to right)"]
+    lines += _emit_expr(node.values[0], frame, sub)
+    lines.append(f"mov {t_acc}, rax  # park the owned candidate")
+    for i, value in enumerate(node.values[1:], start=1):
+        lines += [
+            f"mov rdi, {t_acc}  # arg = candidate (helper borrows it)",
+            f"call {RUNTIME_NOT}  # rax = owned immortal (!candidate)",
+            f"mov {t_norm}, rax  # park the negation",
+            f"mov rdi, {t_norm}  # release it (no-op for immortals, kept uniform)",
+            f"call {RUNTIME_DECREF}  # balanced with the call above",
+            f"mov rax, {t_norm}  # reload (!candidate): calls clobbered rax AND flags",
+            f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
+            f"cmp rax, rcx  # !candidate == False means the candidate was truthy",
+        ]
+        if is_and:
+            lines += [
+                f"je .Lbool_cont_{n}_{i}  # truthy: drop the candidate, try the next",
+                f"jmp .Lbool_end_{n}  # falsy: the candidate is the answer",
+                f".Lbool_cont_{n}_{i}:  # truthy candidate discarded here",
+            ]
+        else:
+            lines.append(f"je .Lbool_end_{n}  # truthy: the candidate is the answer")
+        lines += [
+            f"mov rdi, {t_acc}  # release the superseded candidate",
+            f"call {RUNTIME_DECREF}  # (the next operand takes its place)",
+        ]
+        lines += _emit_expr(value, frame, sub)
+        lines.append(f"mov {t_acc}, rax  # park the new owned candidate")
+    lines += [
+        f".Lbool_end_{n}:  # candidate decided",
+        f"mov rax, {t_acc}  # rax = owned answer for our caller",
     ]
     return lines
 
