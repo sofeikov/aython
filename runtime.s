@@ -5504,6 +5504,1539 @@ print_quoted_end:  # all bytes spelled: close the quote
     pop rbp  # restore caller frame pointer
     ret  # return to caller
 
+# ---- Slice 3: methods pack 1 ------------------------------------------------
+# str: split/join/find/replace/strip. list: extend/pop/remove.
+# dict: get/pop/keys/values/items/update/setdefault. Plus obj_delitem
+# for `del a[i]` / `del d[k]`. Ownership follows the house rule: every
+# helper borrows its inputs and returns a new owned reference (void
+# helpers return nothing; the generated code boxes their None).
+# Methods on the wrong receiver abort TypeError (like "s".append
+# already did); a method on the right receiver with a bad argument
+# aborts the same kind CPython raises (empty-sep ValueError, missing
+# key KeyError, empty-pop IndexError, missing-remove ValueError).
+# dict.keys/values/items return fresh lists (no view objects); items
+# holds 2-element [key, value] lists (no tuples in the subset). Dict
+# removal (pop/del) has no tombstones: the dense entry is memmoved
+# shut and the index table is rebuilt, so later probes still terminate.
+# list.pop with an explicit index takes only non-negative positions
+# (same MVP rule as loads and stores); pop() with no argument pops the
+# last element. Negative Slice-1 indices do not exist yet.
+
+# ---- internal: is_ws -------------------------------------------------------
+# Input: al = byte (clobbered). Output: ZF set iff ASCII whitespace
+# (tab..carriage-return 9-13, or space 32). Leaf: no calls, no stack.
+is_ws:  # entry: al holds the byte to test (dead after the call)
+    cmp al, 32  # space is the common case
+    je is_ws_yes  # ZF set means whitespace
+    sub al, 9  # tab..carriage-return folds to 0..4 (wraps below 9, fine)
+    cmp al, 4  # inside the folded range?
+    jbe is_ws_yes  # ZF set means whitespace
+    ret  # fallthrough means above: ZF clear means not whitespace
+is_ws_yes:  # whitespace: compare equal values to set ZF
+    cmp al, al  # ZF set: caller proceeds on je
+    ret  # return to caller
+
+# ---- internal: list_append_slice -------------------------------------------
+# Inputs: rdi = borrowed out list, rsi = borrowed str, rdx/rdx raw lo/hi.
+# Appends s[lo:hi] (already clamped) as a new owned element. Borrowed
+# inputs are never consumed; the three temporaries die inside.
+list_append_slice:  # entry: out, str, raw lo in rdx, raw hi in rcx
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 32  # parks: [rsp] owned lo, [rsp+8] owned hi, [rsp+16] owned word
+    mov rbx, rdi  # rbx keeps borrowed out list
+    mov r12, rsi  # r12 keeps borrowed str
+    mov r13, rdx  # r13 keeps raw lo across the first box call
+    mov r14, rcx  # r14 keeps raw hi across the first box call
+    mov rdi, r13  # arg = raw lo value
+    call int_new  # rax = new owned lo box
+    mov [rsp], rax  # park owned lo (raw lo dead from here on)
+    mov rdi, r14  # arg = raw hi value
+    call int_new  # rax = new owned hi box
+    mov [rsp + 8], rax  # park owned hi
+    mov rdi, r12  # arg1 = borrowed str
+    mov rsi, [rsp]  # arg2 = borrowed lo box
+    mov rdx, [rsp + 8]  # arg3 = borrowed hi box
+    call str_substr  # rax = new owned word slice
+    mov [rsp + 16], rax  # park owned word
+    mov rdi, rbx  # arg1 = out list (helper borrows it)
+    mov rsi, [rsp + 16]  # arg2 = word (helper takes its own incref)
+    call list_append  # out grows by one
+    mov rdi, [rsp]  # arg = owned lo box
+    call aython_decref  # release lo (substr only borrowed it)
+    mov rdi, [rsp + 8]  # arg = owned hi box
+    call aython_decref  # release hi
+    mov rdi, [rsp + 16]  # arg = owned word
+    call aython_decref  # release word (out keeps its own incref)
+    add rsp, 32  # drop the parks
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+# ---- str_split ---------------------------------------------------------------
+# Inputs: rdi = borrowed str, rsi = borrowed sep or None singleton.
+# None means whitespace mode (runs of ASCII whitespace split, empties
+# dropped, "" gives []); else the exact substring splits (empties kept,
+# "" gives [""]). Empty sep aborts ValueError, like CPython.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_split  # export for generated code
+.type str_split, @function  # mark symbol as a function
+str_split:  # entry: str and sep-or-None, both borrowed -> new owned list
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] word start, [rsp+8] scan position
+    mov rbx, rdi  # rbx keeps borrowed str
+    mov r12, rsi  # r12 keeps borrowed sep or None
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = str tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str split is a TypeError, like CPython
+    call list_new  # rax = new owned empty out list
+    mov r14, rax  # r14 keeps out list for the whole scan
+    lea rax, [rip + aython_none]  # rax = None singleton address
+    cmp r12, rax  # sep omitted (codegen passes None)?
+    je str_split_ws  # whitespace mode, no separator checks
+    mov rax, [r12 + 8]  # rax = sep tag at offset 8
+    lea rcx, [rip + type_str]  # str tag
+    cmp rax, rcx  # compare sep tag against str
+    jne abort_type  # non-str sep is a TypeError, like CPython
+    cmp qword ptr [r12 + 16], 0  # empty separator?
+    je abort_value  # "".split("") is a ValueError, like CPython
+    mov qword ptr [rsp], 0  # word start = 0
+    mov qword ptr [rsp + 8], 0  # scan position = 0
+    jmp str_split_sep_test  # enter the separator scan
+str_split_sep_at:  # test for a match at the scan position
+    mov rax, [rsp + 8]  # rax = scan position
+    mov rcx, [r12 + 16]  # rcx = sep length
+    add rax, rcx  # rax = position + seplen
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    cmp rax, [rbx + 16]  # past the end means no more matches fit
+    ja str_split_sep_tail  # emit [word_start:len] and finish
+    mov rsi, [rbx + 24]  # rsi = string data pointer
+    add rsi, [rsp + 8]  # rsi = candidate start (data + position)
+    mov rdi, [r12 + 24]  # rdi = separator data pointer
+    mov rcx, [r12 + 16]  # rcx = separator length
+    cld  # compare moves forward
+    repe cmpsb  # ZF set iff the separator matches here
+    jne str_split_sep_next  # no match: advance one byte
+    mov rdi, r14  # arg1 = out list
+    mov rsi, rbx  # arg2 = borrowed str
+    mov rdx, [rsp]  # arg3 = raw word start
+    mov rcx, [rsp + 8]  # arg4 = raw scan position (match start)
+    call list_append_slice  # append s[word_start:position]
+    mov rax, [rsp + 8]  # rax reloads scan position
+    add rax, [r12 + 16]  # skip past the separator
+    mov [rsp + 8], rax  # scan position advances
+    mov [rsp], rax  # word start follows it
+    jmp str_split_sep_test  # test the new position
+str_split_sep_next:  # no match at this position
+    inc qword ptr [rsp + 8]  # advance one byte
+str_split_sep_test:  # loop while another match could fit
+    mov rax, [rsp + 8]  # rax = scan position
+    mov rcx, [r12 + 16]  # rcx = sep length
+    add rax, rcx  # rax = position + seplen
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    cmp rax, [rbx + 16]  # compare against string length
+    jbe str_split_sep_at  # a match still fits: test it
+str_split_sep_tail:  # no more matches: emit the tail word
+    mov rdi, r14  # arg1 = out list
+    mov rsi, rbx  # arg2 = borrowed str
+    mov rdx, [rsp]  # arg3 = raw word start
+    mov rcx, [rbx + 16]  # arg4 = raw string length
+    call list_append_slice  # append s[word_start:len] (maybe empty)
+    jmp str_split_ret  # out list complete
+str_split_ws:  # whitespace mode: skip runs, cut words, drop empties
+    mov qword ptr [rsp + 8], 0  # scan position = 0
+str_split_ws_next:  # find the next word and emit it
+    mov rax, [rsp + 8]  # rax = scan position
+    cmp rax, [rbx + 16]  # compare against string length
+    jae str_split_ret  # exhausted: no more words
+    mov rcx, [rbx + 24]  # rcx = string data pointer
+    mov al, [rcx + rax]  # al = byte at the scan position
+    call is_ws  # ZF set iff whitespace
+    jne str_split_ws_word  # non-whitespace starts a word
+    inc qword ptr [rsp + 8]  # whitespace: skip one byte
+    jmp str_split_ws_next  # keep skipping
+str_split_ws_word:  # scan position is at a word start
+    mov rax, [rsp + 8]  # rax = word start
+    mov [rsp], rax  # remember it for the slice below
+str_split_ws_end:  # advance to the word end
+    mov rax, [rsp + 8]  # rax = scan position
+    cmp rax, [rbx + 16]  # compare against string length
+    jae str_split_ws_emit  # end of string ends the word
+    mov rcx, [rbx + 24]  # rcx = string data pointer
+    mov al, [rcx + rax]  # al = byte at the scan position
+    call is_ws  # ZF set iff whitespace
+    je str_split_ws_emit  # whitespace ends the word
+    inc qword ptr [rsp + 8]  # word byte: advance one
+    jmp str_split_ws_end  # keep scanning the word
+str_split_ws_emit:  # [word_start:position] is one word: emit it
+    mov rdi, r14  # arg1 = out list
+    mov rsi, rbx  # arg2 = borrowed str
+    mov rdx, [rsp]  # arg3 = raw word start
+    mov rcx, [rsp + 8]  # arg4 = raw word end
+    call list_append_slice  # append the word (never empty here)
+    jmp str_split_ws_next  # look for the next word
+str_split_ret:  # rax must hold the out list: reload it (calls clobbered rax)
+    mov rax, r14  # rax = new owned out list
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned list in rax
+
+# ---- str_join ----------------------------------------------------------------
+# Inputs: rdi = borrowed sep str, rsi = borrowed list of strs.
+# Joins with the separator between (not after) elements. The empty
+# list gives "". Non-str elements abort TypeError, like CPython.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_join  # export for generated code
+.type str_join, @function  # mark symbol as a function
+str_join:  # entry: sep and list, both borrowed -> new owned str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] out buffer, [rsp+8] fill offset
+    mov rbx, rdi  # rbx keeps borrowed sep
+    mov r12, rsi  # r12 keeps borrowed list
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = sep tag at offset 8
+    cmp rax, rcx  # compare sep tag against str
+    jne abort_type  # non-str separator is a TypeError, like CPython
+    mov rax, [r12 + 8]  # rax = second tag at offset 8
+    lea rcx, [rip + type_list]  # list tag
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # joining a non-list is a TypeError here (documented)
+    mov r13, [r12 + 16]  # r13 = element count
+    test r13, r13  # empty list needs no buffer math
+    jz str_join_empty  # canonical empty str, like CPython
+    xor r15d, r15d  # r15d zeroes element index (also reuses below)
+    xor r14d, r14d  # r14d zeroes running total length... (see next: 64-bit)
+    mov r14, 0  # r14 = running total length (full 64-bit clear)
+str_join_size:  # first pass: total = sum(elem lens) + sep*(n-1)
+    cmp r15, r13  # compare index against count
+    jae str_join_alloc  # sized: allocate the exact buffer
+    mov rax, [r12 + 32]  # rax reloads items base (stable: no calls in pass 1)
+    mov rax, [rax + r15*8]  # rax = borrowed element
+    mov rcx, [rax + 8]  # rcx = element tag at offset 8
+    lea rdx, [rip + type_str]  # str tag
+    cmp rcx, rdx  # compare element tag against str
+    jne abort_type  # non-str element is a TypeError, like CPython
+    add r14, [rax + 16]  # total grows by the element length
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    test r15, r15  # first element has no separator before it
+    jz str_join_size_next  # skip the separator for element 0
+    add r14, [rbx + 16]  # total grows by one separator run
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+str_join_size_next:  # advance to the next element
+    inc r15  # advance index
+    jmp str_join_size  # size the next element
+str_join_alloc:  # r14 = exact total bytes
+    mov rdi, r14  # arg = exact buffer bytes (0 when all empty: valid)
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov [rsp], rax  # park out buffer
+    mov qword ptr [rsp + 8], 0  # fill offset = 0
+    xor r15d, r15d  # r15d zeroes element index for the fill pass
+str_join_fill:  # second pass: copy element, separator, element, ...
+    cmp r15, r13  # compare index against count
+    jae str_join_wrap  # filled: wrap the buffer in a header
+    test r15, r15  # first element has no separator before it
+    jz str_join_fill_elem  # skip the separator for element 0
+    mov rax, [rbx + 24]  # rax = sep data source
+    mov rsi, rax  # rsi = copy source
+    mov rdi, [rsp]  # rdi = out buffer base
+    add rdi, [rsp + 8]  # rdi = fill position
+    mov rcx, [rbx + 16]  # rcx = sep length
+    cld  # copy moves forward
+    rep movsb  # copy one separator run
+    mov rax, [rbx + 16]  # rax reloads sep length (rep consumed rcx)
+    add [rsp + 8], rax  # fill offset advances past the separator
+str_join_fill_elem:  # copy element r15
+    mov rax, [r12 + 32]  # rax reloads items base (stable: join never mutates)
+    mov rax, [rax + r15*8]  # rax = borrowed element
+    mov rsi, [rax + 24]  # rsi = element data source
+    mov rdi, [rsp]  # rdi = out buffer base
+    add rdi, [rsp + 8]  # rdi = fill position
+    mov rcx, [rax + 16]  # rcx = element length
+    cld  # copy moves forward
+    rep movsb  # copy the element bytes
+    mov rax, [r12 + 32]  # rax reloads items base (calls? none: reload anyway)
+    mov rax, [rax + r15*8]  # rax = borrowed element again
+    mov rcx, [rax + 16]  # rcx reloads element length (rep consumed it)
+    add [rsp + 8], rcx  # fill offset advances past the element
+    inc r15  # advance index
+    jmp str_join_fill  # fill the next element
+str_join_wrap:  # buffer complete: wrap it
+    mov rdi, [rsp]  # arg1 = filled buffer (adopted below)
+    mov rsi, r14  # arg2 = total length
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    jmp str_join_ret  # header in rax, skip the empty path
+str_join_empty:  # empty list: canonical empty string
+    xor edi, edi  # arg1 = NULL data pointer (unused at length 0)
+    xor esi, esi  # arg2 = length 0
+    call str_new  # rax = new owned empty str
+str_join_ret:  # rax holds the new owned str either way
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- str_find ------------------------------------------------------------------
+# Inputs: rdi = borrowed s, rsi = borrowed sub, rdx/rcx = borrowed
+# start/end ints. Bounds clamp like slices (negative shifts by len; end
+# caps at len; start past len never matches), except start is NOT
+# capped above: a start past the end finds nothing, like CPython. The
+# empty sub matches at start when start <= end, else -1. Returns the
+# first index or -1 as a new owned int.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_find  # export for generated code
+.type str_find, @function  # mark symbol as a function
+str_find:  # entry: s, sub, start, end (all borrowed) -> new owned int
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] slen, [rsp+8] sublen
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed sub
+    mov r13, rdx  # r13 keeps borrowed start object (value read below)
+    mov r14, rcx  # r14 keeps borrowed end object (value read below)
+    lea rax, [rip + type_str]  # str tag
+    mov rdx, [rbx + 8]  # rdx = s tag at offset 8
+    cmp rdx, rax  # compare s tag against str
+    jne abort_type  # non-str find is a TypeError, like CPython
+    mov rdx, [r12 + 8]  # rdx = sub tag at offset 8
+    cmp rdx, rax  # compare sub tag against str (rax still holds str tag)
+    jne abort_type  # non-str sub is a TypeError, like CPython
+    lea rax, [rip + type_int]  # int tag
+    mov rdx, [r13 + 8]  # rdx = start tag at offset 8
+    cmp rdx, rax  # compare start tag against int
+    jne abort_type  # non-int start is a TypeError, like CPython
+    mov rdx, [r14 + 8]  # rdx = end tag at offset 8
+    cmp rdx, rax  # compare end tag against int (rax still holds int tag)
+    jne abort_type  # non-int end is a TypeError, like CPython
+    mov rax, [rbx + 16]  # rax = string length
+    mov [rsp], rax  # park slen
+    mov rax, [r12 + 16]  # rax = sub length
+    mov [rsp + 8], rax  # park sublen
+    mov r13, [r13 + 16]  # r13 = raw start value
+    mov r14, [r14 + 16]  # r14 = raw end value
+    test r13, r13  # negative start counts from the end, like CPython
+    jns str_find_start_ok  # non-negative start needs no shift
+    add r13, [rsp]  # start += len
+    test r13, r13  # still negative?
+    jns str_find_start_ok  # shifted into range
+    xor r13d, r13d  # start clamps to 0 (never caps above: past-end finds nothing)
+str_find_start_ok:  # r13 = clamped start
+    mov rax, [rsp]  # rax = slen for the end clamp
+    cmp r14, rax  # compare end against length
+    cmovg r14, rax  # end above len clamps to len (signed: negatives shift below)
+    test r14, r14  # negative end counts from the end, like CPython
+    jns str_find_end_ok  # non-negative end needs no shift
+    add r14, [rsp]  # end += len
+    test r14, r14  # still negative?
+    jns str_find_end_ok  # shifted into range
+    xor r14d, r14d  # end clamps to 0
+str_find_end_ok:  # r13/r14 = clamped start/end
+    cmp qword ptr [rsp + 8], 0  # empty sub?
+    jne str_find_scan  # non-empty: search the range
+    cmp r13, r14  # empty sub matches at start iff start <= end
+    ja str_find_miss  # start past end finds nothing, like CPython
+    mov rdi, r13  # arg = raw start value
+    call int_new  # rax = new owned int box
+    jmp str_find_ret  # found at start, join the exit
+str_find_scan:  # non-empty sub: last viable start is end - sublen
+    mov rax, r14  # rax = clamped end
+    sub rax, [rsp + 8]  # rax = limit (end - sublen, may be < 0)
+    cmp r13, rax  # compare start against limit
+    jg str_find_miss  # start past the limit finds nothing (signed compare)
+    mov r8, [rbx + 24]  # r8 = string data pointer (stable: no calls in loop)
+    mov r9, [r12 + 24]  # r9 = sub data pointer (stable: no calls in loop)
+    mov r10, [rsp + 8]  # r10 = sub length (stable: no calls in loop)
+str_find_loop:  # try position r13 while it fits
+    cmp r13, rax  # compare cursor against limit
+    jg str_find_miss  # passed the limit: miss (signed compare)
+    lea rdx, [r8 + r13]  # rdx = candidate start (data + cursor)
+    xor ecx, ecx  # rcx zeroes byte index j
+str_find_cmp:  # compare sublen bytes at the candidate
+    cmp rcx, r10  # compare j against sub length
+    jae str_find_hit  # every byte matched: hit
+    mov r11b, [rdx + rcx]  # r11b loads candidate byte j
+    cmp r11b, [r9 + rcx]  # compare against sub byte j
+    jne str_find_next  # differs: try the next position
+    inc rcx  # advance byte index
+    jmp str_find_cmp  # compare the next byte
+str_find_next:  # no match at this position
+    inc r13  # advance cursor
+    jmp str_find_loop  # try the next position
+str_find_hit:  # r13 = first matching position
+    mov rdi, r13  # arg = raw position value
+    call int_new  # rax = new owned int box
+    jmp str_find_ret  # join the exit
+str_find_miss:  # no match anywhere in range
+    mov rdi, -1  # arg = raw -1 (sign-extended imm32, exact)
+    call int_new  # rax = new owned int box
+str_find_ret:  # rax holds the new owned int either way
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned int in rax
+
+# ---- str_replace ---------------------------------------------------------------
+# Inputs: rdi = borrowed s, rsi = borrowed old, rdx = borrowed new,
+# rcx = borrowed count int. Replaces non-overlapping occurrences left
+# to right, at most count (negative or omitted-as--1 means all; 0
+# means no change). Empty old interleaves: "abc" -> "-a-b-c-" (each
+# gap takes one copy, capped by count the same way). Returns a new
+# owned str, always a fresh box.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_replace  # export for generated code
+.type str_replace, @function  # mark symbol as a function
+str_replace:  # entry: s, old, new, count (all borrowed) -> new owned str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 64  # scratch: slen oldlen newlen n total buf fill (8 qwords)
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed old
+    mov r13, rdx  # r13 keeps borrowed new
+    mov r14, [rcx + 16]  # r14 = raw count value (tag checked below)
+    lea rax, [rip + type_str]  # str tag
+    mov rdx, [rbx + 8]  # rdx = s tag at offset 8
+    cmp rdx, rax  # compare s tag against str
+    jne abort_type  # non-str replace is a TypeError, like CPython
+    mov rdx, [r12 + 8]  # rdx = old tag at offset 8
+    cmp rdx, rax  # compare old tag against str (rax still holds str tag)
+    jne abort_type  # non-str old is a TypeError, like CPython
+    mov rdx, [r13 + 8]  # rdx = new tag at offset 8
+    cmp rdx, rax  # compare new tag against str (rax still holds str tag)
+    jne abort_type  # non-str new is a TypeError, like CPython
+    lea rax, [rip + type_int]  # int tag
+    mov rdx, [rcx + 8]  # rdx = count tag at offset 8
+    cmp rdx, rax  # compare count tag against int
+    jne abort_type  # non-int count is a TypeError, like CPython
+    mov rax, [rbx + 16]  # rax = string length
+    mov [rsp], rax  # park slen
+    mov rax, [r12 + 16]  # rax = old length
+    mov [rsp + 8], rax  # park oldlen
+    mov rax, [r13 + 16]  # rax = new length
+    mov [rsp + 16], rax  # park newlen
+    test r14, r14  # count 0 means no change at all
+    jz str_replace_copy  # return a fresh copy of s
+    cmp qword ptr [rsp + 8], 0  # empty old?
+    je str_replace_gap_count  # interleave mode, not search mode
+    xor r15d, r15d  # r15d zeroes occurrence count n
+    xor r11d, r11d  # r11d zeroes scan position pos
+str_replace_count:  # pass 1: count occurrences up to the limit
+    mov rax, [rsp]  # rax = slen
+    sub rax, [rsp + 8]  # rax = last viable start (slen - oldlen)
+    cmp r11, rax  # compare pos against the last start
+    jg str_replace_size  # past it: n is final (signed: last may be < 0)
+    cmp r14, 0  # limited count?
+    jl str_replace_count_try  # negative means unlimited
+    cmp r15, r14  # compare n against count
+    jae str_replace_size  # reached the cap: n is final
+str_replace_count_try:  # test for a match at pos
+    mov rsi, [rbx + 24]  # rsi = string data pointer
+    add rsi, r11  # rsi = candidate start (data + pos)
+    mov rdi, [r12 + 24]  # rdi = old data pointer
+    mov rcx, [rsp + 8]  # rcx = old length
+    cld  # compare moves forward
+    repe cmpsb  # ZF set iff old matches here
+    jne str_replace_count_next  # no match: advance one byte
+    inc r15  # one more occurrence
+    add r11, [rsp + 8]  # pos skips past the match (no overlap, like CPython)
+    jmp str_replace_count  # count from the new position
+str_replace_count_next:  # no match at this position
+    inc r11  # advance one byte
+    jmp str_replace_count  # test the next position
+str_replace_size:  # r15 = n: total = slen + n*(newlen - oldlen)
+    mov [rsp + 24], r15  # park occurrence count n (count raw dead)
+    mov rax, [rsp + 16]  # rax = new length
+    sub rax, [rsp + 8]  # rax = per-match delta (newlen - oldlen)
+    imul rax, r15  # rax = n * delta
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    add rax, [rsp]  # rax = total (slen + n*delta, >= 0 by construction)
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov [rsp + 32], rax  # park total length
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov [rsp + 40], rax  # park out buffer
+    mov qword ptr [rsp + 48], 0  # fill offset = 0
+    xor r11d, r11d  # r11d zeroes read position pos
+    xor r15d, r15d  # r15d zeroes replacements done
+str_replace_fill:  # pass 2: copy the input, swapping matches for new
+    mov rax, [rsp]  # rax = slen
+    cmp r11, rax  # compare pos against slen
+    jae str_replace_wrap  # input exhausted: wrap the buffer
+    mov rax, [rsp + 24]  # rax = occurrence cap n
+    cmp r15, rax  # compare done against n
+    jae str_replace_fill_byte  # cap reached: copy bytes only
+    mov rsi, [rbx + 24]  # rsi = string data pointer
+    add rsi, r11  # rsi = candidate start (data + pos)
+    mov rdi, [r12 + 24]  # rdi = old data pointer
+    mov rcx, [rsp + 8]  # rcx = old length
+    cld  # compare moves forward
+    repe cmpsb  # ZF set iff old matches here
+    jne str_replace_fill_byte  # no match: copy one byte
+    mov rsi, [r13 + 24]  # rsi = new data source
+    mov rdi, [rsp + 40]  # rdi = out buffer base
+    add rdi, [rsp + 48]  # rdi = fill position
+    mov rcx, [rsp + 16]  # rcx = new length
+    cld  # copy moves forward
+    rep movsb  # copy one replacement run
+    mov rax, [rsp + 16]  # rax reloads new length (rep consumed rcx)
+    add [rsp + 48], rax  # fill offset advances past the run
+    add r11, [rsp + 8]  # pos skips past the matched old run
+    inc r15  # one more replacement done
+    jmp str_replace_fill  # continue after the replacement
+str_replace_fill_byte:  # copy byte pos verbatim
+    mov rax, [rbx + 24]  # rax = string data pointer
+    mov cl, [rax + r11]  # cl = byte at pos
+    mov rax, [rsp + 40]  # rax = out buffer base
+    add rax, [rsp + 48]  # rax = fill position
+    mov [rax], cl  # store the byte
+    inc qword ptr [rsp + 48]  # fill offset advances by one
+    inc r11  # advance read position
+    jmp str_replace_fill  # continue with the next byte
+str_replace_copy:  # count 0: fresh copy of s unchanged
+    mov rdi, [rsp]  # arg = exact string bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov rsi, [rbx + 24]  # rsi = copy source (string data)
+    mov rdi, rax  # rdi = copy destination
+    mov rcx, [rsp]  # rcx = byte count
+    cld  # copy moves forward
+    rep movsb  # copy the string bytes verbatim
+    mov rdi, rax  # arg1 = filled buffer (adopted below)
+    mov rsi, [rsp]  # arg2 = string length
+    call str_from_buf  # rax = new owned copy
+    jmp str_replace_ret  # join the exit
+str_replace_gap_count:  # old is "": interleave new between every byte
+    mov rax, [rsp]  # rax = slen
+    inc rax  # rax = gap count (slen + 1)
+    cmp r14, 0  # limited count?
+    jl str_replace_gap_have  # negative means every gap
+    cmp rax, r14  # compare gaps against count
+    cmova rax, r14  # inserts = min(gaps, count)
+str_replace_gap_have:  # rax = insert count n
+    mov [rsp + 24], rax  # park n (count raw dead)
+    mov r15, rax  # r15 = insert cap n for the fill below
+    mov rcx, [rsp + 16]  # rcx = new length
+    imul rax, rcx  # rax = n * newlen
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    add rax, [rsp]  # rax = total (slen + n*newlen)
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov [rsp + 32], rax  # park total length
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov [rsp + 40], rax  # park out buffer
+    mov qword ptr [rsp + 48], 0  # fill offset = 0
+    xor r11d, r11d  # r11d zeroes read position pos
+    xor r10d, r10d  # r10d zeroes inserts done
+str_replace_gap_fill:  # for each byte: maybe new first, then the byte
+    mov rax, [rsp]  # rax = slen
+    cmp r11, rax  # compare pos against slen
+    jae str_replace_gap_tail  # bytes done: maybe one trailing new
+    cmp r10, r15  # compare done against n
+    jae str_replace_gap_byte  # cap reached: bytes only from here
+    mov rsi, [r13 + 24]  # rsi = new data source
+    mov rdi, [rsp + 40]  # rdi = out buffer base
+    add rdi, [rsp + 48]  # rdi = fill position
+    mov rcx, [rsp + 16]  # rcx = new length
+    cld  # copy moves forward
+    rep movsb  # copy one replacement run
+    mov rax, [rsp + 16]  # rax reloads new length (rep consumed rcx)
+    add [rsp + 48], rax  # fill offset advances past the run
+    inc r10  # one more insert done
+str_replace_gap_byte:  # copy byte pos verbatim
+    mov rax, [rbx + 24]  # rax = string data pointer
+    mov cl, [rax + r11]  # cl = byte at pos
+    mov rax, [rsp + 40]  # rax = out buffer base
+    add rax, [rsp + 48]  # rax = fill position
+    mov [rax], cl  # store the byte
+    inc qword ptr [rsp + 48]  # fill offset advances by one
+    inc r11  # advance read position
+    jmp str_replace_gap_fill  # next byte
+str_replace_gap_tail:  # bytes done: trailing new iff cap not reached
+    cmp r10, r15  # compare done against n
+    jae str_replace_gap_wrap  # cap reached: nothing trailing
+    mov rsi, [r13 + 24]  # rsi = new data source
+    mov rdi, [rsp + 40]  # rdi = out buffer base
+    add rdi, [rsp + 48]  # rdi = fill position
+    mov rcx, [rsp + 16]  # rcx = new length
+    cld  # copy moves forward
+    rep movsb  # copy the trailing run
+    mov rax, [rsp + 16]  # rax reloads new length (rep consumed rcx)
+    add [rsp + 48], rax  # fill offset advances past the run
+str_replace_gap_wrap:  # interleave complete: wrap the buffer
+    mov rdi, [rsp + 40]  # arg1 = filled buffer (adopted below)
+    mov rsi, [rsp + 32]  # arg2 = total length
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    jmp str_replace_ret  # join the exit
+str_replace_wrap:  # search fill complete: wrap the buffer
+    mov rdi, [rsp + 40]  # arg1 = filled buffer (adopted below)
+    mov rsi, [rsp + 32]  # arg2 = total length
+    call str_from_buf  # rax = new owned str wrapping the buffer
+str_replace_ret:  # rax holds the new owned str
+    add rsp, 64  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- str_strip -----------------------------------------------------------------
+# Inputs: rdi = borrowed s, rsi = borrowed chars or None singleton.
+# None strips ASCII whitespace both ends; else strips any byte found in
+# chars both ends (empty chars strips nothing, like CPython). Returns
+# a new owned str.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_strip  # export for generated code
+.type str_strip, @function  # mark symbol as a function
+str_strip:  # entry: s and chars-or-None, both borrowed -> new owned str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed s
+    mov r12, rsi  # r12 keeps borrowed chars or None
+    lea rcx, [rip + type_str]  # str tag
+    mov rax, [rbx + 8]  # rax = s tag at offset 8
+    cmp rax, rcx  # compare s tag against str
+    jne abort_type  # non-str strip is a TypeError, like CPython
+    lea rax, [rip + aython_none]  # rax = None singleton address
+    cmp r12, rax  # chars omitted (codegen passes None)?
+    je str_strip_run  # whitespace mode, no chars checks
+    mov rax, [r12 + 8]  # rax = chars tag at offset 8
+    lea rcx, [rip + type_str]  # str tag
+    cmp rax, rcx  # compare chars tag against str
+    jne abort_type  # non-str chars is a TypeError, like CPython
+str_strip_run:  # rbx = s, r12 = chars or None: cut [lo:hi]
+    xor r13d, r13d  # r13d zeroes lo
+    mov r14, [rbx + 16]  # r14 = hi (starts at len)
+    mov r15, [rbx + 24]  # r15 = string data pointer (stable: no calls below)
+str_strip_lo:  # advance lo past strippable bytes
+    cmp r13, r14  # compare lo against hi
+    jae str_strip_emit  # crossed: the whole string strips away
+    mov al, [r15 + r13]  # al = byte at lo
+    call str_strip_test  # ZF set iff strippable
+    jne str_strip_hi  # byte stays: lo is final
+    inc r13  # strippable: advance lo
+    jmp str_strip_lo  # test the next byte
+str_strip_hi:  # retreat hi past strippable bytes
+    cmp r13, r14  # compare lo against hi
+    jae str_strip_emit  # crossed: nothing left
+    mov rax, r14  # rax = hi
+    dec rax  # rax = hi - 1
+    mov al, [r15 + rax]  # al = byte at hi - 1
+    call str_strip_test  # ZF set iff strippable
+    jne str_strip_emit  # byte stays: hi is final
+    dec r14  # strippable: retreat hi
+    jmp str_strip_hi  # test the next byte
+str_strip_test:  # al = byte: ZF set iff it strips (clobbers al/flags only)
+    lea rcx, [rip + aython_none]  # rcx = None singleton address
+    cmp r12, rcx  # whitespace mode?
+    je is_ws  # tail-call the whitespace test (same ZF contract)
+    push rbx  # save s register across the chars scan
+    push r13  # save lo across the chars scan
+    mov rbx, [r12 + 24]  # rbx = chars data pointer
+    mov r13, [r12 + 16]  # r13 = chars length
+    xor ecx, ecx  # rcx zeroes chars index
+str_strip_test_loop:  # linear scan of the strip set
+    cmp rcx, r13  # compare index against chars length
+    jae str_strip_test_no  # absent: byte stays
+    cmp al, [rbx + rcx]  # compare byte against chars[index]
+    je str_strip_test_yes  # present: byte strips
+    inc rcx  # advance chars index
+    jmp str_strip_test_loop  # test the next set byte
+str_strip_test_no:  # byte not in the set: restore and report ZF clear
+    pop r13  # restore lo
+    pop rbx  # restore s
+    xor ecx, ecx  # ecx = 0 (caller-saved: free to clobber here)
+    cmp ecx, 1  # 0 vs 1 never matches: ZF clear means "keep the byte"
+    ret  # return to caller
+str_strip_test_yes:  # byte in the set: restore and report ZF set
+    pop r13  # restore lo
+    pop rbx  # restore s
+    cmp al, al  # ZF set: caller proceeds on je
+    ret  # return to caller
+str_strip_emit:  # [lo:hi] = [r13:r14]: copy it out
+    mov rax, r14  # rax = hi
+    sub rax, r13  # rax = out length (hi - lo, >= 0)
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov rsi, r15  # rsi = string data pointer
+    add rsi, r13  # rsi = first kept byte (data + lo)
+    mov rdi, rax  # rdi = copy destination
+    mov rcx, r14  # rcx = hi for the length math
+    sub rcx, r13  # rcx = out length
+    cld  # copy moves forward
+    rep movsb  # copy the kept run into the new buffer
+    mov rdi, rax  # arg1 = filled buffer (adopted below)
+    mov rsi, r14  # arg2 = out length... (recompute: hi - lo)
+    sub rsi, r13  # arg2 = hi - lo
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- list_extend ---------------------------------------------------------------
+# Inputs: rdi = borrowed list, rsi = borrowed iterable (list, str,
+# dict, or range, like the `for` statement). Appends every element in
+# order (dicts contribute keys, strs one-char strings). Returns
+# nothing; the generated code boxes the None.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl list_extend  # export for generated code
+.type list_extend, @function  # mark symbol as a function
+list_extend:  # entry: list and iterable, both borrowed -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] parks the owned element across append
+    mov rbx, rdi  # rbx keeps borrowed list
+    mov r12, rsi  # r12 keeps borrowed iterable
+    lea rcx, [rip + type_list]  # list tag
+    mov rax, [rbx + 8]  # rax = first tag at offset 8
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # extending a non-list is a TypeError, like CPython
+    mov rdi, r12  # arg = iterable (helper borrows it)
+    call obj_len  # rax = new owned length (aborts TypeError when unsized)
+    mov r13, [rax + 16]  # r13 = element count snapshot
+    mov rdi, rax  # arg = length object, to release
+    call aython_decref  # released; the count lives in r13 now
+    mov rax, [r12 + 8]  # rax = iterable tag at offset 8
+    lea rcx, [rip + type_list]  # list tag
+    cmp rax, rcx  # list iterable?
+    je list_extend_list  # fast path: borrowed pointers, no boxing
+    lea rcx, [rip + type_str]  # str tag
+    cmp rax, rcx  # str iterable?
+    je list_extend_str  # one-char strings via str_index
+    lea rcx, [rip + type_dict]  # dict tag
+    cmp rax, rcx  # dict iterable?
+    je list_extend_dict  # keys via dict_key_at
+    lea rcx, [rip + type_range]  # range tag
+    cmp rax, rcx  # range iterable?
+    je list_extend_range  # computed ints via range_at
+    jmp abort_type  # ints/bools/None are not iterable, like CPython
+list_extend_list:  # list iterable: append borrowed pointers directly
+    xor r15d, r15d  # r15d zeroes element index i
+    jmp list_extend_list_test  # enter the loop
+list_extend_list_loop:  # append element i
+    mov rax, [r12 + 32]  # rax reloads items base (appends may regrow it)
+    mov rsi, [rax + r15*8]  # rsi = borrowed element
+    mov rdi, rbx  # arg1 = list (helper borrows it)
+    call list_append  # list takes its own incref; buffer may move
+    inc r15  # advance index
+list_extend_list_test:  # loop while i < snapshot count
+    cmp r15, r13  # compare index against count
+    jl list_extend_list_loop  # append the next element
+    jmp list_extend_ret  # done, join the exit
+list_extend_boxed:  # shared loop for str/dict/range via a per-kind getter
+    xor r15d, r15d  # r15d zeroes element index i
+    jmp list_extend_boxed_test  # enter the loop
+list_extend_boxed_loop:  # box element i, append it, release both temps
+    mov rdi, r15  # arg = raw index value
+    call int_new  # rax = new owned index box
+    mov r14, rax  # r14 keeps owned index across the getter call
+    jmp list_extend_get  # kind-specific getter below (ends at append)
+list_extend_boxed_test:  # loop while i < snapshot count
+    cmp r15, r13  # compare index against count
+    jl list_extend_boxed_loop  # box and append the next element
+    jmp list_extend_ret  # done, join the exit
+list_extend_str:  # str iterable: fall into the shared boxed loop
+    jmp list_extend_boxed  # getter decodes the kind below
+list_extend_dict:  # dict iterable: same shared loop
+    jmp list_extend_boxed  # getter decodes the kind below
+list_extend_range:  # range iterable: same shared loop
+    jmp list_extend_boxed  # getter decodes the kind below
+list_extend_get:  # box index in r14, kind in the iterable tag: fetch element
+    mov rax, [r12 + 8]  # rax = iterable tag at offset 8
+    lea rcx, [rip + type_str]  # str tag
+    cmp rax, rcx  # str iterable?
+    je list_extend_get_str  # one-char slice via str_index
+    lea rcx, [rip + type_dict]  # dict tag
+    cmp rax, rcx  # dict iterable?
+    je list_extend_get_dict  # key via dict_key_at
+    mov rdi, r12  # arg1 = borrowed range
+    mov rsi, r14  # arg2 = borrowed index
+    call range_at  # rax = new owned boxed int
+    jmp list_extend_append  # join the shared append
+list_extend_get_str:  # str element at index r14
+    mov rdi, r12  # arg1 = borrowed str
+    mov rsi, r14  # arg2 = borrowed index
+    call str_index  # rax = new owned 1-char str
+    jmp list_extend_append  # join the shared append
+list_extend_get_dict:  # dict key at index r14
+    mov rdi, r12  # arg1 = borrowed dict
+    mov rsi, r14  # arg2 = borrowed index
+    call dict_key_at  # rax = new owned key
+list_extend_append:  # rax = owned element, r14 = owned index
+    mov [rsp], rax  # park owned element (calls below clobber rax)
+    mov rsi, rax  # arg2 = element (helper borrows it)
+    mov rdi, rbx  # arg1 = list (helper borrows it)
+    call list_append  # list takes its own incref of the element
+    mov rdi, [rsp]  # arg = owned element, to release
+    call aython_decref  # release ours (the list keeps its own incref)
+    mov rdi, r14  # arg = owned index, to release
+    call aython_decref  # release the index (single-use)
+    inc r15  # advance index
+    jmp list_extend_boxed_test  # test the next element
+list_extend_ret:  # extension complete, nothing returned
+    add rsp, 16  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+# ---- list_pop_last ---------------------------------------------------------------
+# Input: rdi = borrowed list. Removes and returns the last element
+# (ownership transfers: the list drops its reference, the caller gains
+# it, so the count is untouched). Empty list aborts IndexError.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl list_pop_last  # export for generated code
+.type list_pop_last, @function  # mark symbol as a function
+list_pop_last:  # entry: borrowed list -> owned last element
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed list
+    lea rcx, [rip + type_list]  # list tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # popping a non-list is a TypeError, like CPython
+    mov rax, [rbx + 16]  # rax = length
+    test rax, rax  # empty?
+    jz abort_index  # popping [] is an IndexError, like CPython
+    dec qword ptr [rbx + 16]  # len shrinks by one (slot dies with it)
+    mov rcx, [rbx + 32]  # rcx = items buffer pointer
+    mov rax, [rcx + rax*8 - 8]  # rax = element at old len - 1
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned element in rax (count transferred, not changed)
+
+# ---- obj_pop -----------------------------------------------------------------------
+# Inputs: rdi = borrowed list or dict, rsi = borrowed index or key.
+# Lists pop the element at a non-negative index (negative aborts
+# IndexError, same MVP rule as loads); dicts pop the value for the key
+# (missing aborts KeyError). Anything else aborts TypeError.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_pop  # export for generated code
+.type obj_pop, @function  # mark symbol as a function
+obj_pop:  # entry: container and index/key, both borrowed -> owned value
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] parks the owned value across removal
+    mov rbx, rdi  # rbx keeps borrowed container
+    mov r12, rsi  # r12 keeps borrowed index/key
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    lea rcx, [rip + type_list]  # list tag
+    cmp rax, rcx  # list pop?
+    je obj_pop_list  # index path below
+    lea rcx, [rip + type_dict]  # dict tag
+    cmp rax, rcx  # dict pop?
+    je obj_pop_dict  # key path below
+    jmp abort_type  # popping anything else is a TypeError, like CPython
+obj_pop_list:  # list path: int-like index, negative counts from the end
+    lea rcx, [rip + type_int]  # int tag
+    mov rax, [r12 + 8]  # rax = index tag at offset 8
+    cmp rax, rcx  # compare index tag against int
+    je obj_pop_list_have  # plain int index, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare index tag against bool
+    jne abort_type  # non-int list index is a TypeError, like CPython
+obj_pop_list_have:  # index is int-like
+    mov r13, [r12 + 16]  # r13 = raw index value
+    test r13, r13  # negative counts from the end, like CPython
+    jns obj_pop_list_bound  # non-negative needs no shift
+    add r13, [rbx + 16]  # idx += len
+    js abort_index  # still negative is an IndexError, like CPython
+obj_pop_list_bound:  # r13 = adjusted index
+    cmp r13, [rbx + 16]  # compare index against len
+    jae abort_index  # past-the-end pop is an IndexError, like CPython
+    mov rax, [rbx + 32]  # rax = items buffer pointer
+    mov r14, [rax + r13*8]  # r14 = owned element (transfers to caller)
+    mov r15, r13  # r15 = move cursor (first shifted slot)
+    inc r15  # cursor starts one past the victim
+obj_pop_shift:  # shift items[cursor..len-1] one slot down
+    cmp r15, [rbx + 16]  # compare cursor against len
+    jae obj_pop_shift_done  # every later slot moved
+    mov rax, [rbx + 32]  # rax reloads items base (stable: no calls here)
+    mov rcx, [rax + r15*8]  # rcx = next element pointer
+    mov [rax + r15*8 - 8], rcx  # slot below takes it (no refcount move)
+    inc r15  # advance cursor
+    jmp obj_pop_shift  # shift the next slot
+obj_pop_shift_done:  # tail shifted: shrink and return the victim
+    dec qword ptr [rbx + 16]  # len shrinks by one
+    mov rax, r14  # rax = owned element for the caller
+    jmp obj_pop_ret  # join the exit
+obj_pop_dict:  # dict path: pop the value for the key
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the lookup
+    mov rdi, rbx  # arg1 = borrowed dict for the lookup
+    mov rdx, r12  # arg3 = borrowed key for the lookup
+    call dict_lookup  # rax = entry address or NULL
+    test rax, rax  # hit?
+    jz abort_key  # missing key is a KeyError, like CPython
+    mov r13, rax  # r13 parks the entry address (calls clobber rax)
+    mov rdi, [rax + 16]  # rdi = borrowed value at entry offset 16
+    call aython_incref  # own a copy for the caller (removal drops the other)
+    mov [rsp], rax  # park owned value across the removal
+    mov rax, r13  # rax = entry address again
+    sub rax, [rbx + 40]  # rax = byte offset into the dense buffer
+    xor edx, edx  # clear high half for the divide
+    mov rcx, 24  # divisor = 24 bytes per entry
+    div rcx  # rax = 0-based dense index
+    mov rsi, rax  # arg2 = dense index to remove
+    mov rdi, rbx  # arg1 = borrowed dict
+    call dict_remove_at  # decref key, drop value ref, shift, rebuild index
+    mov rax, [rsp]  # rax = owned popped value for the caller
+    jmp obj_pop_ret  # join the exit
+obj_pop_ret:  # rax = owned popped value
+    add rsp, 16  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned value in rax
+
+# ---- internal: dict_remove_at ----------------------------------------------
+# Inputs: rdi = borrowed dict, rsi = 0-based dense entry index.
+# Releases the entry's key and value, memmoves later entries shut, and
+# rebuilds the index table from the dense run (no tombstones, so later
+# probes still terminate at an empty slot). Used by pop and `del`.
+dict_remove_at:  # entry: dict and dense index -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed dict
+    mov r12, rsi  # r12 keeps victim dense index
+    mov r13, [rbx + 40]  # r13 keeps entry buffer base
+    mov r14, [rbx + 16]  # r14 keeps live length
+    mov rax, r12  # rax = victim index
+    imul rax, rax, 24  # rax = byte offset of the victim
+    add rax, r13  # rax = victim entry address
+    mov rdi, [rax + 8]  # rdi = stored key pointer
+    call aython_decref  # release one owned key
+    mov rax, r12  # rax recomputes the offset (calls clobbered it)
+    imul rax, rax, 24  # rax = byte offset again
+    add rax, r13  # rax = victim entry address again
+    mov rdi, [rax + 16]  # rdi = stored value pointer
+    call aython_decref  # release one owned value
+    mov r15, r12  # r15 = shift cursor (first moved slot)
+    inc r15  # cursor starts one past the victim
+dict_remove_shift:  # move entry[cursor] down into entry[cursor-1]
+    cmp r15, r14  # compare cursor against live length
+    jae dict_remove_shrunk  # every later entry moved
+    mov rax, r15  # rax = cursor
+    imul rax, rax, 24  # rax = byte offset of the source
+    add rax, r13  # rax = source entry address
+    mov rcx, [rax]  # rcx = stored hash
+    mov [rax - 24], rcx  # hash moves down one slot
+    mov rcx, [rax + 8]  # rcx = stored key pointer
+    mov [rax - 16], rcx  # key moves down one slot
+    mov rcx, [rax + 16]  # rcx = stored value pointer
+    mov [rax - 8], rcx  # value moves down one slot
+    inc r15  # advance cursor
+    jmp dict_remove_shift  # move the next entry
+dict_remove_shrunk:  # dense run compacted: shrink and rebuild the index
+    dec qword ptr [rbx + 16]  # len shrinks by one
+    mov rdi, [rbx + 32]  # rdi = index buffer to clear
+    mov rcx, [rbx + 24]  # rcx = capacity slot count
+    xor eax, eax  # zero register for stosq
+    cld  # store moves forward
+    rep stosq  # 0 means empty in every index slot
+    xor r15d, r15d  # r15d zeroes the reinsert cursor
+    jmp dict_remove_test  # enter the reinsert loop
+dict_remove_reinsert:  # publish entry r15 into the fresh index
+    mov rax, r15  # rax = entry number
+    imul rax, rax, 24  # rax = byte offset
+    add rax, r13  # rax = entry address
+    mov rsi, [rax]  # rsi = stored hash
+    mov rax, [rbx + 24]  # rax reloads capacity for the mask
+    dec rax  # mask = cap - 1 (cap is always a power of two)
+    and rax, rsi  # rax = start bucket = hash & mask
+    mov rdi, [rbx + 32]  # rdi = index base (no calls below: stays put)
+dict_remove_probe:  # linear probe in the fresh (emptier) table
+    cmp qword ptr [rdi + rax*8], 0  # empty slot?
+    je dict_remove_place  # found the new home
+    inc rax  # next bucket
+    mov r10, [rbx + 24]  # r10 reloads capacity (caller-saved: no calls here)
+    dec r10  # mask = cap - 1
+    and rax, r10  # wrap around the table
+    jmp dict_remove_probe  # test the next bucket
+dict_remove_place:  # winning bucket in rax: publish 1-based slot
+    lea r10, [r15 + 1]  # 1-based slot value for the index
+    mov [rdi + rax*8], r10  # publish index: bucket -> slot
+    inc r15  # advance reinsert cursor
+dict_remove_test:  # loop while cursor < live length
+    cmp r15, [rbx + 16]  # compare cursor against shrunk length
+    jl dict_remove_reinsert  # reinsert the next entry
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+# ---- dict_pop_default ------------------------------------------------------------
+# Inputs: rdi = borrowed dict, rsi = borrowed key, rdx = borrowed
+# default. Hit: pop and return the value. Miss: return the default
+# (owned copy). Non-dict aborts TypeError, like CPython.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl dict_pop_default  # export for generated code
+.type dict_pop_default, @function  # mark symbol as a function
+dict_pop_default:  # entry: dict, key, default (all borrowed) -> owned value
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] parks the owned value across removal
+    mov rbx, rdi  # rbx keeps borrowed dict
+    mov r12, rsi  # r12 keeps borrowed key
+    mov r13, rdx  # r13 keeps borrowed default
+    lea rcx, [rip + type_dict]  # dict tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against dict
+    jne abort_type  # non-dict pop is a TypeError, like CPython
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the lookup
+    mov rdi, rbx  # arg1 = borrowed dict for the lookup
+    mov rdx, r12  # arg3 = borrowed key for the lookup
+    call dict_lookup  # rax = entry address or NULL
+    test rax, rax  # hit?
+    jz dict_pop_default_miss  # missing key returns the default
+    mov r14, rax  # r14 parks the entry address (calls clobber rax)
+    mov rdi, [rax + 16]  # rdi = borrowed value at entry offset 16
+    call aython_incref  # own a copy for the caller (removal drops the other)
+    mov [rsp], rax  # park owned value across the removal
+    mov rax, r14  # rax = entry address again
+    sub rax, [rbx + 40]  # rax = byte offset into the dense buffer
+    xor edx, edx  # clear high half for the divide
+    mov rcx, 24  # divisor = 24 bytes per entry
+    div rcx  # rax = 0-based dense index
+    mov rsi, rax  # arg2 = dense index to remove
+    mov rdi, rbx  # arg1 = borrowed dict
+    call dict_remove_at  # decref key, drop value ref, shift, rebuild index
+    mov rax, [rsp]  # rax = owned popped value for the caller
+    jmp dict_pop_default_ret  # join the exit
+dict_pop_default_miss:  # missing key: the default is the answer
+    mov rdi, r13  # arg = borrowed default
+    call aython_incref  # own a copy for the caller
+dict_pop_default_ret:  # rax = owned value either way
+    add rsp, 16  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned value in rax
+
+# ---- list_remove -------------------------------------------------------------------
+# Inputs: rdi = borrowed list, rsi = borrowed value. Removes the first
+# element comparing equal (via obj_eq), shifting the tail down.
+# Missing value aborts ValueError. Returns nothing.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl list_remove  # export for generated code
+.type list_remove, @function  # mark symbol as a function
+list_remove:  # entry: list and value, both borrowed -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] parks the owned eq bool across decref
+    mov rbx, rdi  # rbx keeps borrowed list
+    mov r12, rsi  # r12 keeps borrowed value
+    lea rcx, [rip + type_list]  # list tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # removing from a non-list is a TypeError, like CPython
+    xor r15d, r15d  # r15d zeroes element index i
+list_remove_loop:  # compare element i against the value
+    cmp r15, [rbx + 16]  # compare index against len
+    jae abort_value  # exhausted: missing value is a ValueError, like CPython
+    mov rax, [rbx + 32]  # rax reloads items base (stable: no mutation yet)
+    mov rdi, [rax + r15*8]  # rdi = borrowed element
+    mov rsi, r12  # rsi = borrowed value
+    call obj_eq  # rax = new owned immortal bool
+    mov [rsp], rax  # park the bool (decref below clobbers rax)
+    mov rdi, rax  # rdi = owned bool, to release
+    call aython_decref  # release it (no-op on immortals, kept uniform)
+    mov rax, [rsp]  # rax reloads the bool (untouched: immortal)
+    lea rcx, [rip + aython_true]  # rcx = True address
+    cmp rax, rcx  # did this pair compare equal?
+    je list_remove_found  # first equal element is removed
+    inc r15  # advance to the next element
+    jmp list_remove_loop  # test the next pair
+list_remove_found:  # element r15 goes away: release it, shift, shrink
+    mov rax, [rbx + 32]  # rax reloads items base (calls clobbered it)
+    mov rdi, [rax + r15*8]  # rdi = victim element to release
+    call aython_decref  # the list drops its reference (caller gets nothing)
+    mov r14, r15  # r14 = shift cursor (first moved slot)
+    inc r14  # cursor starts one past the victim
+list_remove_shift:  # shift items[cursor..len-1] one slot down
+    cmp r14, [rbx + 16]  # compare cursor against len
+    jae list_remove_done  # every later slot moved
+    mov rax, [rbx + 32]  # rax reloads items base (stable: no calls here)
+    mov rcx, [rax + r14*8]  # rcx = next element pointer
+    mov [rax + r14*8 - 8], rcx  # slot below takes it (no refcount move)
+    inc r14  # advance cursor
+    jmp list_remove_shift  # shift the next slot
+list_remove_done:  # tail shifted: shrink and return
+    dec qword ptr [rbx + 16]  # len shrinks by one
+    add rsp, 16  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+# ---- dict_get ------------------------------------------------------------------------
+# Inputs: rdi = borrowed dict, rsi = borrowed key, rdx = borrowed
+# default. Hit: owned copy of the value. Miss: owned copy of the
+# default (codegen passes None when omitted, like CPython).
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl dict_get  # export for generated code
+.type dict_get, @function  # mark symbol as a function
+dict_get:  # entry: dict, key, default (all borrowed) -> owned value
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed dict
+    mov r12, rsi  # r12 keeps borrowed key
+    mov r13, rdx  # r13 keeps borrowed default
+    lea rcx, [rip + type_dict]  # dict tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against dict
+    jne abort_type  # non-dict get is a TypeError, like CPython
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the lookup
+    mov rdi, rbx  # arg1 = borrowed dict for the lookup
+    mov rdx, r12  # arg3 = borrowed key for the lookup
+    call dict_lookup  # rax = entry address or NULL
+    test rax, rax  # hit?
+    jz dict_get_miss  # missing key returns the default
+    mov rdi, [rax + 16]  # rdi = borrowed value at entry offset 16
+    call aython_incref  # own a copy for the caller
+    jmp dict_get_ret  # join the exit
+dict_get_miss:  # missing key: the default is the answer
+    mov rdi, r13  # arg = borrowed default
+    call aython_incref  # own a copy for the caller
+dict_get_ret:  # rax = owned value either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned value in rax
+
+# ---- dict_keys / dict_values / dict_items --------------------------------------
+# Input: rdi = borrowed dict. Each returns a fresh owned list: keys and
+# values in insertion order, items as fresh 2-element [key, value]
+# lists in insertion order (no tuples or views in the subset).
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl dict_keys  # export for generated code
+.type dict_keys, @function  # mark symbol as a function
+.globl dict_values  # export for generated code
+.type dict_values, @function  # mark symbol as a function
+.globl dict_items  # export for generated code
+.type dict_items, @function  # mark symbol as a function
+dict_keys:  # entry: borrowed dict -> new owned list of keys
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed dict
+    lea rcx, [rip + type_dict]  # dict tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against dict
+    jne abort_type  # non-dict keys is a TypeError, like CPython
+    call list_new  # rax = new owned empty out list
+    mov r14, rax  # r14 keeps out list for the whole walk
+    xor r15d, r15d  # r15d zeroes dense entry index i
+    jmp dict_keys_test  # enter the walk
+dict_keys_loop:  # append key i
+    mov rax, r15  # rax = entry number
+    imul rax, rax, 24  # rax = byte offset of entry i
+    add rax, [rbx + 40]  # rax = entry address in the dense buffer
+    mov rsi, [rax + 8]  # rsi = borrowed key at offset 8
+    mov rdi, r14  # arg1 = out list (helper borrows it)
+    call list_append  # out takes its own incref of the key
+    inc r15  # advance to the next entry
+dict_keys_test:  # loop while i < entry count
+    cmp r15, [rbx + 16]  # compare index against live length
+    jl dict_keys_loop  # append the next key
+    mov rax, r14  # rax = new owned out list
+    jmp dict_views_ret  # join the shared exit
+dict_values:  # entry: borrowed dict -> new owned list of values
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed dict
+    lea rcx, [rip + type_dict]  # dict tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against dict
+    jne abort_type  # non-dict values is a TypeError, like CPython
+    call list_new  # rax = new owned empty out list
+    mov r14, rax  # r14 keeps out list for the whole walk
+    xor r15d, r15d  # r15d zeroes dense entry index i
+    jmp dict_values_test  # enter the walk
+dict_values_loop:  # append value i
+    mov rax, r15  # rax = entry number
+    imul rax, rax, 24  # rax = byte offset of entry i
+    add rax, [rbx + 40]  # rax = entry address in the dense buffer
+    mov rsi, [rax + 16]  # rsi = borrowed value at offset 16
+    mov rdi, r14  # arg1 = out list (helper borrows it)
+    call list_append  # out takes its own incref of the value
+    inc r15  # advance to the next entry
+dict_values_test:  # loop while i < entry count
+    cmp r15, [rbx + 16]  # compare index against live length
+    jl dict_values_loop  # append the next value
+    mov rax, r14  # rax = new owned out list
+    jmp dict_views_ret  # join the shared exit
+dict_items:  # entry: borrowed dict -> new owned list of [key, value] pairs
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] parks the owned pair across append
+    mov rbx, rdi  # rbx keeps borrowed dict
+    lea rcx, [rip + type_dict]  # dict tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against dict
+    jne abort_type  # non-dict items is a TypeError, like CPython
+    call list_new  # rax = new owned empty out list
+    mov r14, rax  # r14 keeps out list for the whole walk
+    xor r15d, r15d  # r15d zeroes dense entry index i
+    jmp dict_items_test  # enter the walk
+dict_items_loop:  # build [key, value] for entry i, append it to out
+    call list_new  # rax = new owned empty pair list
+    mov [rsp], rax  # park owned pair (calls below clobber rax)
+    mov rax, r15  # rax = entry number
+    imul rax, rax, 24  # rax = byte offset of entry i
+    add rax, [rbx + 40]  # rax = entry address in the dense buffer
+    mov rsi, [rax + 8]  # rsi = borrowed key at offset 8
+    mov rdi, [rsp]  # arg1 = pair list (helper borrows it)
+    call list_append  # pair takes its own incref of the key
+    mov rax, r15  # rax recomputes the entry number (calls clobbered it)
+    imul rax, rax, 24  # rax = byte offset again
+    add rax, [rbx + 40]  # rax = entry address again
+    mov rsi, [rax + 16]  # rsi = borrowed value at offset 16
+    mov rdi, [rsp]  # arg1 = pair list (helper borrows it)
+    call list_append  # pair takes its own incref of the value
+    mov rsi, [rsp]  # arg2 = pair (helper borrows it)
+    mov rdi, r14  # arg1 = out list (helper borrows it)
+    call list_append  # out takes its own incref of the pair
+    mov rdi, [rsp]  # arg = owned pair, to release
+    call aython_decref  # release ours (out keeps its own incref)
+    inc r15  # advance to the next entry
+dict_items_test:  # loop while i < entry count
+    cmp r15, [rbx + 16]  # compare index against live length
+    jl dict_items_loop  # append the next pair
+    mov rax, r14  # rax = new owned out list
+    add rsp, 16  # drop the scratch slot
+dict_views_ret:  # rax = new owned out list
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned list in rax
+
+# ---- dict_update -------------------------------------------------------------------
+# Inputs: rdi = borrowed dst dict, rsi = borrowed src dict. Copies
+# every src entry into dst (insert or replace, like repeated
+# `dst[k] = v`). Anything non-dict aborts TypeError. Returns nothing.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl dict_update  # export for generated code
+.type dict_update, @function  # mark symbol as a function
+dict_update:  # entry: dst and src dicts, both borrowed -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed dst dict
+    mov r12, rsi  # r12 keeps borrowed src dict
+    lea rcx, [rip + type_dict]  # dict tag
+    mov rax, [rbx + 8]  # rax = dst tag at offset 8
+    cmp rax, rcx  # compare dst tag against dict
+    jne abort_type  # non-dict update target is a TypeError, like CPython
+    mov rax, [r12 + 8]  # rax = src tag at offset 8
+    cmp rax, rcx  # compare src tag against dict (rcx still holds dict tag)
+    jne abort_type  # non-dict update source is a TypeError here (documented)
+    mov r14, [r12 + 16]  # r14 = src entry count snapshot
+    xor r15d, r15d  # r15d zeroes src entry index i
+    jmp dict_update_test  # enter the copy loop
+dict_update_loop:  # copy src entry i into dst
+    mov rax, r15  # rax = entry number
+    imul rax, rax, 24  # rax = byte offset of entry i
+    add rax, [r12 + 40]  # rax = src entry address (reloaded: dst may regrow)
+    mov rsi, [rax + 8]  # rsi = borrowed src key
+    mov rdx, [rax + 16]  # rdx = borrowed src value... (parked below)
+    mov r13, rdx  # r13 parks borrowed value (setitem takes two args)
+    mov rdi, rbx  # arg1 = dst dict (helper borrows it)
+    call obj_setitem  # dst[k] = v (grows and increfs as needed)
+    inc r15  # advance to the next src entry
+dict_update_test:  # loop while i < src count
+    cmp r15, r14  # compare index against snapshot count
+    jl dict_update_loop  # copy the next entry
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+# ---- dict_setdefault ---------------------------------------------------------------
+# Inputs: rdi = borrowed dict, rsi = borrowed key, rdx = borrowed
+# default. Hit: owned copy of the stored value. Miss: insert
+# key->default (the dict takes its own increfs) and return an owned
+# copy of default (codegen passes None when omitted, like CPython).
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl dict_setdefault  # export for generated code
+.type dict_setdefault, @function  # mark symbol as a function
+dict_setdefault:  # entry: dict, key, default (all borrowed) -> owned value
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 16  # scratch: [rsp] parks the hash across calls
+    mov rbx, rdi  # rbx keeps borrowed dict
+    mov r12, rsi  # r12 keeps borrowed key
+    mov r13, rdx  # r13 keeps borrowed default
+    lea rcx, [rip + type_dict]  # dict tag
+    mov rax, [rbx + 8]  # rax = tag at offset 8
+    cmp rax, rcx  # compare tag against dict
+    jne abort_type  # non-dict setdefault is a TypeError, like CPython
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov [rsp], rax  # park hash (lookup below consumes it)
+    mov rsi, rax  # arg2 = hash for the lookup
+    mov rdi, rbx  # arg1 = borrowed dict for the lookup
+    mov rdx, r12  # arg3 = borrowed key for the lookup
+    call dict_lookup  # rax = entry address or NULL
+    test rax, rax  # hit?
+    jz dict_setdefault_miss  # missing key gets inserted below
+    mov rdi, [rax + 16]  # rdi = borrowed value at entry offset 16
+    call aython_incref  # own a copy for the caller
+    jmp dict_setdefault_ret  # join the exit
+dict_setdefault_miss:  # missing key: grow if full, insert, return default
+    mov rax, [rbx + 16]  # rax = current length
+    cmp rax, [rbx + 24]  # full? (len == cap)
+    jne dict_setdefault_nogrow  # room left, no rehash needed
+    mov rdi, rbx  # arg = borrowed dict to grow
+    call dict_grow  # double capacity, rehash in place
+dict_setdefault_nogrow:  # capacity guaranteed, insert the fresh entry
+    mov rdi, rbx  # arg1 = borrowed dict for the insert
+    mov rsi, [rsp]  # arg2 = parked hash for the insert
+    mov rdx, r12  # arg3 = borrowed key (dict takes its own incref)
+    mov rcx, r13  # arg4 = borrowed default (dict takes its own incref)
+    call dict_insert_fresh  # insert; assumes absent with room
+    mov rdi, r13  # arg = borrowed default
+    call aython_incref  # own a copy for the caller
+dict_setdefault_ret:  # rax = owned value either way
+    add rsp, 16  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned value in rax
+
+# ---- obj_delitem ---------------------------------------------------------------------
+# Inputs: rdi = borrowed list or dict, rsi = borrowed index or key.
+# Lists bounds-check, shift the tail down, and release the victim
+# (negative aborts IndexError, same MVP rule as loads); dicts hash and
+# remove the entry (missing aborts KeyError). Anything else aborts
+# TypeError, like CPython deleting from an immutable.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_delitem  # export for generated code
+.type obj_delitem, @function  # mark symbol as a function
+obj_delitem:  # entry: container and index/key, both borrowed -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed container
+    mov r12, rsi  # r12 keeps borrowed index/key
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    lea rcx, [rip + type_list]  # list tag
+    cmp rax, rcx  # list delete?
+    je obj_delitem_list  # index path below
+    lea rcx, [rip + type_dict]  # dict tag
+    cmp rax, rcx  # dict delete?
+    je obj_delitem_dict  # key path below
+    jmp abort_type  # deleting from anything else is a TypeError, like CPython
+obj_delitem_list:  # list path: int-like index, negative counts from the end
+    lea rcx, [rip + type_int]  # int tag
+    mov rax, [r12 + 8]  # rax = index tag at offset 8
+    cmp rax, rcx  # compare index tag against int
+    je obj_delitem_list_have  # plain int index, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare index tag against bool
+    jne abort_type  # non-int list index is a TypeError, like CPython
+obj_delitem_list_have:  # index is int-like
+    mov r13, [r12 + 16]  # r13 = raw index value
+    test r13, r13  # negative counts from the end, like CPython
+    jns obj_delitem_list_bound  # non-negative needs no shift
+    add r13, [rbx + 16]  # idx += len
+    js abort_index  # still negative is an IndexError, like CPython
+obj_delitem_list_bound:  # r13 = adjusted index
+    cmp r13, [rbx + 16]  # compare index against len
+    jae abort_index  # past-the-end del is an IndexError, like CPython
+    mov rax, [rbx + 32]  # rax = items buffer pointer
+    mov rdi, [rax + r13*8]  # rdi = victim element to release
+    call aython_decref  # the list drops its reference
+    mov r14, r13  # r14 = shift cursor (first moved slot)
+    inc r14  # cursor starts one past the victim
+obj_delitem_shift:  # shift items[cursor..len-1] one slot down
+    cmp r14, [rbx + 16]  # compare cursor against len
+    jae obj_delitem_list_done  # every later slot moved
+    mov rax, [rbx + 32]  # rax reloads items base (stable: no calls here)
+    mov rcx, [rax + r14*8]  # rcx = next element pointer
+    mov [rax + r14*8 - 8], rcx  # slot below takes it (no refcount move)
+    inc r14  # advance cursor
+    jmp obj_delitem_shift  # shift the next slot
+obj_delitem_list_done:  # tail shifted: shrink and return
+    dec qword ptr [rbx + 16]  # len shrinks by one
+    jmp obj_delitem_ret  # join the exit
+obj_delitem_dict:  # dict path: hash, probe, remove the entry
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the lookup
+    mov rdi, rbx  # arg1 = borrowed dict for the lookup
+    mov rdx, r12  # arg3 = borrowed key for the lookup
+    call dict_lookup  # rax = entry address or NULL
+    test rax, rax  # hit?
+    jz abort_key  # missing key is a KeyError, like CPython
+    mov r13, rax  # r13 parks the entry address (divide clobbers rax)
+    mov rax, r13  # rax = entry address again
+    sub rax, [rbx + 40]  # rax = byte offset into the dense buffer
+    xor edx, edx  # clear high half for the divide
+    mov rcx, 24  # divisor = 24 bytes per entry
+    div rcx  # rax = 0-based dense index
+    mov rsi, rax  # arg2 = dense index to remove
+    mov rdi, rbx  # arg1 = borrowed dict
+    call dict_remove_at  # decref key and value, shift, rebuild index
+obj_delitem_ret:  # removal complete, nothing returned
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
 # ---- _start -------------------------------------------------------------------------------
 # Kernel entry: mmap the 64 MiB arena, call the generated main_main,
 # then exit(0). main_main takes no arguments and returns nothing.

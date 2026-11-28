@@ -12,15 +12,19 @@ supported test expression, ``while`` loops (no ``else`` clause),
 ``else`` clause; the target may be a plain name or a flat
 tuple-of-names unpacked per element), ``try``/``except`` (no ``else`` or
 ``finally``, no ``as`` bindings), ``raise <Kind>`` (or ``Kind(...)``),
-top-level ``def`` with positional args and ``return``, and ``Expr``
+``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
+with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
 int/bool/None constants, ASCII-only ``str`` literals, ``List``,
 ``Tuple``, and ``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp``
 (``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``), ``Subscript`` loads and slices,
-``Name`` loads, and calls to ``print``/``len``/``range``/``*.append``
-or to a user-defined function.
+``Name`` loads, and calls to ``print``/``len``/``range``/methods
+(``str``: ``split``/``join``/``find``/``replace``/``strip``;
+``list``: ``append``/``extend``/``pop``/``remove``; ``dict``:
+``get``/``pop``/``keys``/``values``/``items``/``update``/
+``setdefault``) or to a user-defined function.
 """
 
 import ast
@@ -155,6 +159,8 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
         _check_return(node, variables, funcs, scope)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
         _check_for(node, variables, funcs, scope)
+    elif isinstance(node, ast.Delete):
+        _check_delete(node, variables, funcs, scope)
     elif isinstance(node, ast.Try):
         _check_try(node, variables, funcs, scope)
     elif isinstance(node, ast.Raise):
@@ -611,11 +617,13 @@ def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict
 
 
 def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a call to ``print``/``len``/``*.append`` or a user function.
+    """Validate a call to ``print``/``len``/methods or a user function.
 
     Arity is checked at runtime (the callee compares the passed count
     and aborts ``TypeError``), so this only validates that every
-    argument is a supported expression.
+    argument is a supported expression. Method calls accept any
+    receiver type here; a method on the wrong kind of object aborts
+    ``TypeError`` at runtime, like calling ``"s".append`` would.
 
     Args:
         node: The ``Call`` node; keyword arguments are never admitted.
@@ -648,17 +656,102 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
         return
-    if isinstance(func, ast.Attribute) and func.attr == "append":
-        if len(node.args) != 1:
-            raise _unsupported("append arity (exactly one argument)")
-        check_expr(func.value, variables, funcs, scope)
-        check_expr(node.args[0], variables, funcs, scope)
+    if isinstance(func, ast.Attribute):
+        _check_method_call(node, func, variables, funcs, scope)
         return
     if isinstance(func, ast.Name):
         raise _unsupported(f"call {func.id}")
-    if isinstance(func, ast.Attribute):
-        raise _unsupported(f"method {func.attr}")
     raise _unsupported(f"call {type(func).__name__}")
+
+
+# Method names with their admitted positional-argument counts, as
+# (minimum, maximum) pairs. Receivers are untyped here (any object may
+# carry any method name); the runtime aborts ``TypeError`` on a wrong
+# receiver, matching the existing ``append`` behavior.
+METHOD_ARITIES: dict[str, tuple[int, int]] = {
+    "append": (1, 1),
+    "extend": (1, 1),
+    "pop": (0, 2),
+    "remove": (1, 1),
+    "split": (0, 1),
+    "join": (1, 1),
+    "find": (1, 3),
+    "replace": (2, 3),
+    "strip": (0, 1),
+    "get": (1, 2),
+    "keys": (0, 0),
+    "values": (0, 0),
+    "items": (0, 0),
+    "update": (1, 1),
+    "setdefault": (1, 2),
+}
+
+
+def _check_method_call(
+    node: ast.Call,
+    func: ast.Attribute,
+    variables: list[str],
+    funcs: dict[str, list[str]],
+    scope: list[str] | None,
+) -> None:
+    """Validate one method call (receiver plus positional arguments).
+
+    Args:
+        node: The ``Call`` node; keyword arguments are never admitted.
+        func: The ``Attribute`` callee holding the method name.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating receiver and arguments.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On unknown method names or wrong argument counts.
+    """
+    arity = METHOD_ARITIES.get(func.attr)
+    if arity is None:
+        raise _unsupported(f"method {func.attr}")
+    low, high = arity
+    if not low <= len(node.args) <= high:
+        if low == high:
+            wanted = f"exactly {low} argument{'s' if low != 1 else ''}"
+        else:
+            wanted = f"{low} to {high} arguments"
+        raise _unsupported(f"{func.attr} arity ({wanted})")
+    check_expr(func.value, variables, funcs, scope)
+    for argument in node.args:
+        check_expr(argument, variables, funcs, scope)
+
+
+def _check_delete(node: ast.Delete, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate ``del d[k]`` / ``del a[i]`` (single index only).
+
+    The base is read like any other load (no slot is created), so
+    deleting from a never-assigned name is refused as a use-before-
+    assignment, matching a load. Slice deletion is refused; negative
+    indices abort ``IndexError`` at runtime, like loads.
+
+    Args:
+        node: The ``Delete`` node; must hold exactly one subscript.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating base and index.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On multiple targets, non-subscript targets,
+            slices, or non-name bases.
+    """
+    if len(node.targets) != 1:
+        raise _unsupported("multiple delete targets")
+    target = node.targets[0]
+    if not isinstance(target, ast.Subscript):
+        raise _unsupported("del target (only del d[k] / del a[i] supported)")
+    if isinstance(target.slice, ast.Slice):
+        raise _unsupported("del slice (single index only)")
+    if isinstance(target.slice, ast.Tuple):
+        raise _unsupported("multiple indices")
+    if not isinstance(target.value, ast.Name):
+        raise _unsupported("del target on non-name")
+    check_expr(target.value, variables, funcs, scope)
+    check_expr(target.slice, variables, funcs, scope)
 
 
 def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]]) -> None:
