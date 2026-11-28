@@ -16,7 +16,7 @@ uv sync
 
 ## Write a program
 
-Straight lines plus branches, loops, and calls: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, dicts (`{"k": v}`), `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi]` slices, `len(...)`, calls. No `for`, no `and`/`or`, no imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
+Straight lines plus branches, loops, calls, and iteration: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts (keys), and `range(...)`, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, dicts (`{"k": v}`), `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi]` slices, `len(...)`, `range(...)`, calls. No `and`/`or`, no imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
 
 ```python
 # demo.py
@@ -38,6 +38,10 @@ while i < 3:
 print(fib(10)) # 55
 print("py" * 2)          # pypy
 print({"k": [1, 2]}["k"][1:])  # [2]
+for w in ["go", "yo"]:
+    print(w + "!")       # go! / yo!
+for i in range(2, 8, 2):
+    print(i)             # 2 4 6
 ```
 
 Integers are boxed signed 64-bit. Overflow aborts instead of growing a bigint:
@@ -60,6 +64,11 @@ uv run aython run demo.py
 # 55
 # pypy
 # [2]
+# go!
+# yo!
+# 2
+# 4
+# 6
 ```
 
 This writes `demo.s.gen`, `demo.o`, `demo.elf` next to the source, then executes the ELF. Exit status is the program's: `0` on success, `1` on a runtime failure.
@@ -72,7 +81,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 24 runnable programs, 10 runtime-failure cases, 10 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
+`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 30 runnable programs, 12 runtime-failure cases, 10 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
 
 ## Time it against CPython
 

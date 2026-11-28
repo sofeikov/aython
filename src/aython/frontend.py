@@ -7,12 +7,13 @@ variable names in order of first appearance plus the function table.
 Supported statements: ``Assign`` (``Name`` or ``a[i]`` target, single
 target only), ``AugAssign`` (``+=``/``-=``/``*=`` on a ``Name``),
 ``If``/``elif``/``else`` with any supported test expression, ``while``
-loops (no ``else`` clause), top-level ``def`` with positional args and
-``return``, and ``Expr`` holding a ``Call``. Supported expressions:
+loops (no ``else`` clause), ``for`` loops over lists, strings, dicts,
+and ranges (no ``else`` clause), top-level ``def`` with positional args
+and ``return``, and ``Expr`` holding a ``Call``. Supported expressions:
 int/bool/None constants, ASCII-only ``str`` literals, ``List`` and
 ``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
-``not``), single-operator comparisons, ``Subscript`` loads (index only,
-no slices), ``Name`` loads, and calls to ``print``/``len``/``*.append``
+``not``), single-operator comparisons, ``Subscript`` loads and slices,
+``Name`` loads, and calls to ``print``/``len``/``range``/``*.append``
 or to a user-defined function.
 """
 
@@ -147,7 +148,7 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
     elif isinstance(node, ast.Return):
         _check_return(node, variables, funcs, scope)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
-        raise _unsupported("for statement")
+        _check_for(node, variables, funcs, scope)
     elif isinstance(node, (ast.Import, ast.ImportFrom)):
         raise _unsupported("import statement")
     elif isinstance(node, ast.Assert):
@@ -561,6 +562,12 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
             raise _unsupported("len arity (exactly one argument)")
         check_expr(node.args[0], variables, funcs, scope)
         return
+    if isinstance(func, ast.Name) and func.id == "range":
+        if not 1 <= len(node.args) <= 3:
+            raise _unsupported("range arity (one to three arguments)")
+        for argument in node.args:
+            check_expr(argument, variables, funcs, scope)
+        return
     if isinstance(func, ast.Name) and func.id in funcs:
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
@@ -610,7 +617,7 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
             raise _unsupported("def argument annotation")
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
-    if node.name in ("print", "len"):
+    if node.name in ("print", "len", "range"):
         raise _unsupported(f"def {node.name} (builtin name)")
     funcs[node.name] = [arg.arg for arg in node.args.args]
 
@@ -633,6 +640,37 @@ def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, li
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             raise _unsupported("nested def (define functions at top level only)")
         check_statement(stmt, slots, funcs, slots)
+
+
+def _check_for(node: ast.For | ast.AsyncFor, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a ``for x in ...`` loop over a list, str, dict, or range.
+
+    The target must be a plain name (it is rebound every iteration).
+    The iterable may be any supported expression; un-iterables abort
+    ``TypeError`` at runtime, like CPython. ``for``-``else`` is refused,
+    like ``while``-``else``: it runs only when the loop exhausts, which
+    needs completion tracking the MVP does not have.
+
+    Args:
+        node: The ``For`` node with target, iterable, and body.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On non-name targets, ``else`` clauses, async loops.
+    """
+    if isinstance(node, ast.AsyncFor):
+        raise _unsupported("async for")
+    if node.orelse:
+        raise _unsupported("for-else clause")
+    target = node.target
+    if not isinstance(target, ast.Name) or not isinstance(target.ctx, ast.Store):
+        raise _unsupported("for target (plain name only)")
+    check_expr(node.iter, variables, funcs, scope)
+    _remember(variables, target.id)
+    for stmt in node.body:
+        check_statement(stmt, variables, funcs, scope)
 
 
 def _check_return(node: ast.Return, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:

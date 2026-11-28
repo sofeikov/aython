@@ -137,6 +137,8 @@ RUNTIME_OBJ_SLICE = "obj_slice"
 RUNTIME_OBJ_LEN = "obj_len"
 RUNTIME_DICT_NEW = "dict_new"
 RUNTIME_STR_NEW = "str_new"
+RUNTIME_RANGE_NEW = "range_new"
+RUNTIME_DICT_KEY_AT = "dict_key_at"
 RUNTIME_PRINT_OBJ = "aython_print_obj"
 RUNTIME_PRINT_SPACE = "aython_print_space"
 RUNTIME_PRINT_NEWLINE = "aython_print_newline"
@@ -144,6 +146,8 @@ RUNTIME_PRINT_NEWLINE = "aython_print_newline"
 SINGLETON_NONE = "aython_none"
 SINGLETON_TRUE = "aython_true"
 SINGLETON_FALSE = "aython_false"
+# Type markers referenced by generated dispatch code.
+TYPE_DICT = "type_dict"
 
 _BINOP_HELPERS = {
     ast.Add: RUNTIME_INT_ADD,
@@ -441,6 +445,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         return _emit_while(node, frame, depth)
     elif isinstance(node, ast.Return):
         return _emit_return(node, frame, depth)
+    elif isinstance(node, ast.For):
+        return _emit_for(node, frame, depth)
     raise CodegenError(f"unexpected statement {type(node).__name__}")
 
 
@@ -742,6 +748,110 @@ def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return node
     return None
+
+
+def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
+    """Emit ``for x in ...`` over lists, strings, dicts, and ranges.
+
+    The iterable is evaluated once and parked; a raw (unboxed) counter
+    slot walks ``0 .. len-1`` with the length re-read every pass, so a
+    growing list is iterated live, exactly like CPython. Dicts record
+    their length up front and abort ``RuntimeError`` if it changes
+    mid-loop, because CPython raises there instead of iterating garbage.
+    Elements come from ``obj_getitem`` (dicts use ``dict_key_at`` for
+    positional access), and the target slot takes ownership exactly like
+    an assignment. The counter is a plain integer, never an object, so
+    only the iterable, index, and length temps join the ownership
+    discipline.
+
+    Args:
+        node: Validated ``For`` with a plain-``Name`` target.
+        frame: Frame layout for slots and temps.
+        depth: Temp base (iterable, raw counter, length, index).
+
+    Returns:
+        Assembly lines looping over every element in order.
+    """
+    n = _next_label()
+    assert isinstance(node.target, ast.Name)
+    name = node.target.id
+    t_iter, t_ctr, t_len, t_idx = (
+        _temp(frame, depth),
+        _temp(frame, depth + 1),
+        _temp(frame, depth + 2),
+        _temp(frame, depth + 3),
+    )
+    sub = depth + 4
+    lines = [f"# line {_line_no(node)}: for {name} in <iter>: (park iterable, walk 0..len-1)"]
+    lines += _emit_expr(node.iter, frame, sub)
+    lines += [
+        f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
+        f"mov qword ptr {t_ctr}, 0  # raw counter = 0 (plain integer, never an object)",
+        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict-change checks",
+        f"mov {t_len}, rax  # park the snapshot (an owned int object)",
+    ]
+    lines.append(f".Lfor_top_{n}:  # every pass re-reads the live length")
+    lines += [
+        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned live length",
+        f"mov r8, rax  # r8 = live length object (caller-saved: consumed before any call)",
+        f"mov rax, [r8 + 16]  # rax = live length value",
+        f"mov r9, {t_len}  # r9 = snapshot length object (borrowed read)",
+        f"cmp rax, [r9 + 16]  # same size as loop entry?",
+        f"je .Lfor_bound_{n}  # unchanged: skip the dict-change check",
+        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
+        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
+        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
+        f"cmp rcx, rdx  # is the iterable a dict?",
+        f"jne .Lfor_bound_{n}  # not a dict: live iteration stays correct",
+        f"mov rdi, r8  # arg = live length (release before aborting)",
+        f"call {RUNTIME_DECREF}  # drop it; abort paths still clean up",
+        f"jmp abort_runtime  # CPython raises RuntimeError on dict resize mid-loop",
+        f".Lfor_bound_{n}:  # size ok: test the counter against the length",
+        f"mov rax, [r8 + 16]  # rax reloads live length value (uniform on all paths here)",
+        f"mov rcx, {t_ctr}  # rcx = raw counter value",
+        f"cmp rcx, rax  # counter reached length?",
+        f"jae .Lfor_end_{n}  # done: exit with locals and target owned",
+        f"mov rdi, r8  # arg = live length (re-read next pass)",
+        f"call {RUNTIME_DECREF}  # released; the bound test already consumed it",
+        f"mov rdi, {_slot(frame, name)}  # arg = old target value",
+        f"call {RUNTIME_DECREF}  # release it before the new element arrives",
+        f"lea rax, {SINGLETON_NONE}[rip]  # slot must always hold a valid pointer",
+        f"mov {_slot(frame, name)}, rax  # park immortal None until the new element lands",
+        f"mov rdi, {t_ctr}  # arg = raw counter value (reloaded: calls clobbered rcx)",
+        f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
+        f"mov {t_idx}, rax  # park the owned index",
+        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
+        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
+        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
+        f"cmp rcx, rdx  # dicts need positional key access",
+        f"je .Lfor_dict_{n}  # dict path uses dict_key_at",
+        f"mov rdi, {t_iter}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_OBJ_GETITEM}  # rax = owned element (lists/strs/ranges)",
+        f"jmp .Lfor_store_{n}  # join the shared store",
+        f".Lfor_dict_{n}:  # dict path: positional key lookup",
+        f"mov rdi, {t_iter}  # arg1 = dict (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
+        f".Lfor_store_{n}:  # rax = owned element; the slot already waits as None",
+        f"mov {_slot(frame, name)}, rax  # target takes ownership (old value already gone)",
+        f"mov rdi, {t_idx}  # release the index (single-use)",
+        f"call {RUNTIME_DECREF}  # freed here; the element lives on in its slot",
+    ]
+    for stmt in node.body:
+        lines += _emit_stmt(stmt, frame, depth + 4)  # body temps start above the loop's own
+    lines += [
+        f"inc qword ptr {t_ctr}  # advance the raw counter",
+        f"jmp .Lfor_top_{n}  # re-read the (possibly grown) length",
+        f".Lfor_end_{n}:  # exhausted: release what the loop held",
+        f"mov rdi, {t_iter}  # release the parked iterable",
+        f"call {RUNTIME_DECREF}  # (the loop is done with it)",
+        f"mov rdi, {t_len}  # release the length snapshot",
+        f"call {RUNTIME_DECREF}  # (the index died each pass already)",
+    ]
+    return lines
 
 
 def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
@@ -1220,6 +1330,67 @@ def _emit_subscript_slice(node: ast.Subscript, frame: Frame, depth: int) -> list
     return lines
 
 
+def _emit_range_call(args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit ``range(...)`` with 1-3 arguments as a range object.
+
+    Missing bounds default like CPython: ``range(n)`` means
+    ``range(0, n, 1)``, ``range(a, b)`` means ``range(a, b, 1)``.
+    A zero step aborts ``ValueError`` inside the helper.
+
+    Args:
+        args: One to three validated bound expressions.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for argument spills.
+
+    Returns:
+        Assembly lines leaving the owned range in rax.
+    """
+    t_start, t_stop, t_step, t_result = (
+        _temp(frame, depth),
+        _temp(frame, depth + 1),
+        _temp(frame, depth + 2),
+        _temp(frame, depth + 3),
+    )
+    sub = depth + 4
+    lines = [f"# range(...) call ({len(args)} given, rest default like CPython)"]
+    bound_names = ("start", "stop", "step")
+    bound_temps = (t_start, t_stop, t_step)
+    # Align right like CPython: range(n) -> (0, n, 1), range(a, b) -> (a, b, 1).
+    bound_exprs: list = [None, None, None]
+    if len(args) == 1:
+        bound_exprs[1] = args[0]
+    elif len(args) == 2:
+        bound_exprs[0], bound_exprs[1] = args
+    else:
+        bound_exprs = list(args)
+    # Defaults are (0, stop, 1): position 0 defaults to 0, position 2 to 1.
+    defaults = {0: 0, 2: 1}
+    for i, expr in enumerate(bound_exprs):
+        if expr is None:
+            lines += [
+                f"movabs rdi, {defaults[i]}  # default {bound_names[i]} = {defaults[i]}",
+                f"call {RUNTIME_INT_NEW}  # box the default bound",
+            ]
+        else:
+            lines += _emit_expr(expr, frame, sub)
+        lines.append(f"mov {bound_temps[i]}, rax  # park owned {bound_names[i]}")
+    lines += [
+        f"mov rdi, {t_start}  # arg1 = start (helper borrows it)",
+        f"mov rsi, {t_stop}  # arg2 = stop (helper borrows it)",
+        f"mov rdx, {t_step}  # arg3 = step (helper borrows it)",
+        f"call {RUNTIME_RANGE_NEW}  # rax = new owned range (aborts ValueError/TypeError)",
+        f"mov {t_result}, rax  # park the owned range (bounds still own their slots)",
+        f"mov rdi, {t_start}  # release the start bound",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_stop}  # release the stop bound",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_step}  # release the step bound",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rax, {t_result}  # rax = owned range for our caller",
+    ]
+    return lines
+
+
 def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
     """Emit a call used in value position.
 
@@ -1241,6 +1412,8 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
     func = node.func
     if isinstance(func, ast.Name) and func.id in _func_params:
         return _emit_user_call(func.id, node.args, frame, depth)
+    if isinstance(func, ast.Name) and func.id == "range":
+        return _emit_range_call(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "print":
         lines = _emit_print(node.args, node, frame, depth)
         lines += [

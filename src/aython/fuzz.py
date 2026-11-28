@@ -476,6 +476,56 @@ class Fuzzer:
         lines.append(f"    {ctr} = {ctr} + 1")
         return lines
 
+    def for_stmt(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render a ``for`` loop over a fresh anonymous iterable.
+
+        The iterable is always built inline (never a tracked name), so
+        body statements cannot mutate or rebind what is being iterated:
+        every loop terminates after a bounded number of passes. Bodies
+        allow ``if`` and ``while`` (fresh counters); nested ``for`` never
+        appears because ``stmt`` does not offer it.
+
+        Args:
+            env: Tracked names; the fresh target is dropped afterwards
+                (CPython leaks it, but forgetting it is always sound).
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            Source lines for the loop.
+        """
+        r = self.rng
+        kind = r.choice(["list", "str", "range", "dict"])
+        if kind == "list":
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+            iterable = f"[{elts}]"
+        elif kind == "str":
+            iterable = repr(r.choice(STR_LITERALS))
+        elif kind == "dict":
+            pairs = ", ".join(f"{k}: {self.int_expr(env, 1)}" for k in r.sample(range(20), r.randint(1, 3)))
+            iterable = "{" + pairs + "}"
+        else:
+            lo = r.randint(0, 5)
+            hi = lo + r.randint(0, 5)
+            if r.random() < 0.25:
+                step = -r.randint(1, 3)
+                iterable = f"range({hi}, {lo}, {step})"
+            elif lo == 0 and r.random() < 0.5:
+                iterable = f"range({hi})"
+            else:
+                step = r.choice([1, 1, 2, 3])
+                iterable = f"range({lo}, {hi})" if step == 1 else f"range({lo}, {hi}, {step})"
+        target = self.fresh("x")
+        lines = [f"for {target} in {iterable}:"]
+        snap = self.snapshot(env)
+        env.ints.append(target)
+        if scope is not None:
+            scope.append(target)
+        for _ in range(r.randint(1, 3)):
+            for line in self.stmt(env, 1, False, scope):
+                lines.append(f"    {line}")
+        self.restore(env, snap)
+        return lines
+
     def funcdef(self, env: Env, fname: str, nparams: int) -> list[str]:
         """Render one non-recursive function definition.
 
@@ -544,6 +594,8 @@ class Fuzzer:
                 return [f"print({fname}({args}))" if args else f"print({fname}())"]
             call = f"{fname}({args})" if args else f"{fname}()"
             return [call]
+        if r.random() < 0.2:
+            return self.for_stmt(env, None)
         return self.stmt(env, MAX_NEST, False, None)
 
 

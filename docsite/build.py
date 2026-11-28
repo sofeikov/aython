@@ -49,6 +49,7 @@ READER_EXAMPLES = [
     ("pass_seq_ops.py", ["int_add", "int_mul", "obj_len", "aython_print_obj"]),
     ("pass_str_basic.py", ["str_new", "obj_getitem", "obj_slice", "obj_eq", "aython_print_obj"]),
     ("pass_dict_basic.py", ["dict_new", "obj_getitem", "obj_setitem", "obj_eq", "aython_print_obj"]),
+    ("pass_for_range.py", ["obj_getitem", "obj_len", "range_new", "dict_key_at", "aython_print_obj"]),
     ("pass_list_mut.py", ["list_new", "list_append", "obj_getitem", "obj_setitem", "obj_len"]),
     ("pass_alias.py", ["aython_incref", "aython_decref", "list_append"]),
 ]

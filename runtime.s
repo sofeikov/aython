@@ -52,6 +52,9 @@ type_str:  # label for str type tag
 .globl type_dict  # make type_dict visible to linker
 type_dict:  # label for dict type tag
     .quad 0x64696374  # type tag bytes spelling dict
+.globl type_range  # make type_range visible to linker
+type_range:  # label for range type tag
+    .quad 0x72616e6765  # type tag bytes spelling range (truncated to 8)
 
 # Immortal singletons. refcnt = 2^62: real counts never get near it, so
 # incref/decref test `refcnt >= SENTINEL` to detect immortals.
@@ -91,6 +94,8 @@ free_str_hdr:  # head of free 32-byte str headers
     .skip 8  # reserve 8 bytes for str header free list
 free_dict_hdr:  # head of free 48-byte dict headers
     .skip 8  # reserve 8 bytes for dict header free list
+free_range_hdr:  # head of free 48-byte range headers
+    .skip 8  # reserve 8 bytes for range header free list
 print_depth:  # nesting depth guard for printing
     .skip 8  # reserve 8 bytes for print depth
 
@@ -105,6 +110,12 @@ msg_index_end:  # marker for end of IndexError text
 msg_key:  # start of KeyError message for missing dict keys
     .ascii "aython: KeyError\n"  # exact stderr line for a missing dict key
 msg_key_end:  # marker for end of KeyError text
+msg_value:  # start of ValueError message (e.g. range() with step 0)
+    .ascii "aython: ValueError\n"  # exact stderr line for a bad value
+msg_value_end:  # marker for end of ValueError text
+msg_runtime:  # start of RuntimeError message (e.g. dict resized during iteration)
+    .ascii "aython: RuntimeError\n"  # exact stderr line for a state violation
+msg_runtime_end:  # marker for end of RuntimeError text
 msg_zero:  # start of ZeroDivisionError message
     .ascii "aython: ZeroDivisionError\n"  # exact stderr line for // or % by zero
 msg_zero_end:  # marker for end of ZeroDivision text
@@ -123,6 +134,8 @@ word_true:  # start of word True for printing
     .ascii "True"  # spelling printed for True, never "1"
 word_false:  # start of word False for printing
     .ascii "False"  # spelling printed for False, never "0"
+word_range:  # start of word range for printing ranges
+    .ascii "range"  # five bytes, parenthesis written separately
 ch_obrack:  # single open bracket char
     .ascii "["  # list opening bracket
 ch_cbrack:  # single close bracket char
@@ -137,6 +150,10 @@ ch_obrace:  # single open brace char
     .ascii "{"  # dict opening brace
 ch_cbrace:  # single close brace char
     .ascii "}"  # dict closing brace
+ch_oparen:  # single open parenthesis char
+    .ascii "("  # range opening parenthesis
+ch_cparen:  # single close parenthesis char
+    .ascii ")"  # range closing parenthesis
 ch_space:  # single space char
     .ascii " "  # separator between print() arguments
 ch_nl:  # single newline char
@@ -160,6 +177,10 @@ str_int64min:  # literal for most negative int64
 .type abort_index, @function
 .globl abort_key
 .type abort_key, @function
+.globl abort_value
+.type abort_value, @function
+.globl abort_runtime
+.type abort_runtime, @function
 .globl abort_zero
 .type abort_zero, @function
 .globl abort_overflow
@@ -189,6 +210,14 @@ abort_index:  # entry for IndexError abort
 abort_key:  # entry for KeyError abort (missing dict key)
     lea rdi, [rip + msg_key]  # rdi points to KeyError message
     mov rsi, msg_key_end - msg_key  # rsi gets KeyError message length
+    jmp abort_msg  # jump to shared write plus exit
+abort_value:  # entry for ValueError abort (e.g. range() with step 0)
+    lea rdi, [rip + msg_value]  # rdi points to ValueError message
+    mov rsi, msg_value_end - msg_value  # rsi gets ValueError message length
+    jmp abort_msg  # jump to shared write plus exit
+abort_runtime:  # entry for RuntimeError abort (e.g. dict resized during iteration)
+    lea rdi, [rip + msg_runtime]  # rdi points to RuntimeError message
+    mov rsi, msg_runtime_end - msg_runtime  # rsi gets RuntimeError message length
     jmp abort_msg  # jump to shared write plus exit
 abort_zero:  # entry for ZeroDivisionError abort
     lea rdi, [rip + msg_zero]  # rdi points to ZeroDivision message
@@ -305,10 +334,11 @@ incref_single:  # shared path done
 
 # ---- aython_decref ----------------------------------------------------
 # Input: rdi = object being released. At zero, ints go to the 24-byte
-# free list and strs to the 32-byte one; lists first release every
-# element, dicts every key and value, then the header joins its free
-# list. Item, byte, index and entry buffers leak by MVP design
-# (documented): freeing them would need size classes we do not have yet.
+# free list, strs to the 32-byte one, and lists, dicts and ranges to the
+# 40-byte one. Lists first release every element, dicts every key and
+# value; ranges hold no pointers and free bare. Item, byte, index and
+# entry buffers leak by MVP design (documented): freeing them would need
+# size classes we do not have yet.
 .p2align 4  # align function to 16 bytes
 .globl aython_decref  # make aython_decref visible to linker
 .type aython_decref, @function  # declare aython_decref as function
@@ -340,6 +370,9 @@ aython_decref:  # entry, rdi is object released
     lea rcx, [rip + type_dict]  # rcx gets address of dict tag
     cmp rax, rcx  # compare object type with dict
     je decref_free_dict  # go free dict if it matches
+    lea rcx, [rip + type_range]  # rcx gets address of range tag
+    cmp rax, rcx  # compare object type with range
+    je decref_free_range  # go free range if it matches
     jmp decref_unwind  # unknown type, just unwind
 decref_free_int:  # int free path starts here
     mov rax, [rip + free_int_head]  # rax gets int free list head
@@ -350,6 +383,11 @@ decref_free_str:  # str free path: byte buffer leaks, header recycles
     mov rax, [rip + free_str_hdr]  # rax gets str free list head
     mov [rbx + 16], rax  # store old head in length slot
     mov [rip + free_str_hdr], rbx  # push freed block onto str list
+    jmp decref_unwind  # done, go restore registers
+decref_free_range:  # range free path: header only, no buffer ever existed
+    mov rax, [rip + free_range_hdr]  # rax gets 48-byte range free list head
+    mov [rbx + 16], rax  # store old head in length slot
+    mov [rip + free_range_hdr], rbx  # push freed block onto the range list
     jmp decref_unwind  # done, go restore registers
 decref_free_dict:  # dict free path: release every key and value first
     mov r12, [rbx + 16]  # r12 gets entry count at offset 16
@@ -1065,7 +1103,7 @@ str_index:  # rdi = borrowed str, rsi = borrowed int -> new owned 1-char str
 
 # ---- truthiness (shared): al = 0/1 --------------------------------------
 # Input rdi = object. Output al = truth value. Clobbers rcx/rdx.
-# None, False, 0 and empty lists/strings/dicts are false; everything else is true.
+# None, False, 0 and empty lists/strings/dicts/ranges are false; everything else is true.
 truthiness:  # entry: rdi holds borrowed object, returns 0/1 in al
     lea rcx, [rip + aython_none]  # rcx points at immortal None singleton
     cmp rdi, rcx  # check pointer identity against None
@@ -1089,12 +1127,15 @@ truthiness:  # entry: rdi holds borrowed object, returns 0/1 in al
     lea rdx, [rip + type_dict]  # rdx points at dict type marker
     cmp rcx, rdx  # check whether object is a dict
     je truth_list  # dicts test their length too (len lives at +16)
+    lea rdx, [rip + type_range]  # rdx points at range type marker
+    cmp rcx, rdx  # check whether object is a range
+    je truth_list  # ranges test their length too (len lives at +16)
     jmp abort_type  # other types cannot be tested, abort TypeError
 truth_int:  # rdi points at an int box
     cmp qword ptr [rdi + 16], 0  # compare int value at offset 16 to zero
     je truth_false  # zero int is false
     jmp truth_true  # nonzero int is true
-truth_list:  # rdi points at a list/str/dict box: len at offset 16
+truth_list:  # rdi points at a list/str/dict/range box: len at offset 16
     cmp qword ptr [rdi + 16], 0  # compare length at offset 16 to zero
     je truth_false  # empty container is false
 truth_true:  # shared true exit for True/nonzero/nonempty
@@ -1341,11 +1382,32 @@ eq_try_str:  # left is not a list: maybe a str with byte equality
     repe cmpsb  # ZF set iff every byte matched
     je eq_true  # identical bytes means equal
     jmp eq_false  # any differing byte means unequal
-eq_try_dict:  # left is neither list nor str: maybe a dict
+eq_try_dict:  # left is neither list nor str: maybe a dict or range
     mov rax, [rbx + 8]  # rax reloads left type pointer
     lea rcx, [rip + type_dict]  # rcx points at dict type marker
     cmp rax, rcx  # check whether left is a dict
-    jne eq_try_numeric  # not a dict: numeric path or unequal
+    je eq_dict_path  # dicts compare by content, below
+    lea rcx, [rip + type_range]  # rcx points at range type marker
+    cmp rax, rcx  # check whether left is a range
+    jne eq_try_numeric  # neither dict nor range: numeric path or unequal
+    mov rax, [r12 + 8]  # rax loads right type pointer at offset 8
+    cmp rax, rcx  # check whether right is also a range
+    jne eq_false  # range versus non-range is unequal, lenient no abort
+    mov rax, [rbx + 16]  # rax loads left length at offset 16
+    cmp rax, [r12 + 16]  # compare against right length
+    jne eq_false  # different lengths means unequal
+    test rax, rax  # both empty?
+    jz eq_true  # empty ranges are always equal
+    mov rax, [rbx + 24]  # rax loads left start at offset 24
+    cmp rax, [r12 + 24]  # compare against right start
+    jne eq_false  # different first elements means unequal
+    cmp qword ptr [rbx + 16], 1  # single-element ranges have no step to differ in
+    je eq_true  # same lone element means equal whatever the step
+    mov rax, [rbx + 32]  # rax loads left step at offset 32
+    cmp rax, [r12 + 32]  # compare against right step
+    jne eq_false  # different steps over 2+ elements means unequal
+    jmp eq_true  # same length, start and step: identical sequence
+eq_dict_path:  # left is a dict: compare by content, not identity
     mov rax, [r12 + 8]  # rax loads right type pointer at offset 8
     cmp rax, rcx  # check whether right is also a dict
     jne eq_false  # dict versus non-dict is unequal, lenient no abort
@@ -1489,6 +1551,9 @@ obj_len:  # entry: len of borrowed sized object, returns new owned int
     je obj_len_have  # strings have their length at offset 16
     lea rcx, [rip + type_dict]  # rcx holds address of dict type marker
     cmp rax, rcx  # compare object type against dict
+    je obj_len_have  # dicts have their length at offset 16 too
+    lea rcx, [rip + type_range]  # rcx holds address of range type marker
+    cmp rax, rcx  # compare object type against range
     jne abort_type  # ints/bools/None have no length, like CPython
 obj_len_have:  # rbx points at a sized object
     mov rdi, [rbx + 16]  # rdi holds len field at offset 16
@@ -1838,6 +1903,99 @@ dict_grow_test:  # loop while cursor < live length
     pop rbp  # restore caller frame pointer
     ret  # return to caller (dict now roomier, contents identical)
 
+# ---- range_new: range(start, stop, step) as a lazy sequence -------------------
+# A range is a 40-byte header (refcnt/type/len/start/step) with no buffer:
+# elements are computed on access as start + i*step. Length follows
+# CPython exactly: step 0 aborts ValueError, and a range that would run
+# the wrong way is empty (len 0).
+.globl range_new
+.type range_new, @function
+range_new:  # rdi/rsi/rdx = borrowed start/stop/step ints -> new owned range
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed start
+    mov r12, rsi  # r12 keeps borrowed stop
+    mov r13, rdx  # r13 keeps borrowed step
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [rbx + 8]  # rax = start tag at offset 8
+    cmp rax, rcx  # compare start tag against int
+    jne abort_type  # non-int range bounds are a TypeError, like CPython
+    mov rax, [r12 + 8]  # rax = stop tag at offset 8
+    cmp rax, rcx  # compare stop tag against int
+    jne abort_type  # non-int range bounds are a TypeError, like CPython
+    mov rax, [r13 + 8]  # rax = step tag at offset 8
+    cmp rax, rcx  # compare step tag against int
+    jne abort_type  # non-int range bounds are a TypeError, like CPython
+    mov r14, [r13 + 16]  # r14 = raw step value
+    test r14, r14  # step 0 has no meaning, in CPython or here
+    jz abort_value  # range() with step 0 is a ValueError
+    mov rax, [r12 + 16]  # rax = raw stop value
+    sub rax, [rbx + 16]  # rax = span = stop - start (may overflow: checked next)
+    jo abort_overflow  # absurd spans overflow instead of wrapping
+    cmp r14, 0  # which way does this range run?
+    jg range_new_pos  # positive step: nonempty only when span > 0
+    cmp rax, 0  # negative step: nonempty only when span < 0
+    jge range_new_empty  # span >= 0 with a negative step: empty
+    neg rax  # rax = -span as u64 (wraps fine: unsigned view, always exact)
+    mov rcx, r14  # rcx = step for the stride below
+    neg rcx  # rcx = -step as u64 stride (wraps fine: always exact)
+    jmp range_new_div  # divide magnitude by stride, rounding up
+range_new_pos:  # step > 0: nonempty only when span > 0
+    cmp rax, 0  # span > 0?
+    jle range_new_empty  # span <= 0 means an empty range
+    mov rcx, r14  # rcx = positive stride (fits: step > 0 and int-like)
+range_new_div:  # rax = magnitude > 0, rcx = stride >= 1: len = ceil(mag/stride)
+    xor edx, edx  # clear high half for unsigned divide
+    div rcx  # rax = quotient, rdx = remainder (unsigned: always exact here)
+    test rdx, rdx  # exact multiple?
+    jz range_new_have_len  # no remainder: quotient is the length
+    inc rax  # round up: q+1 <= magnitude, so this wraps only for len 2**63
+    jo abort_overflow  # a 2**63-long range does not fit i64: abort like other overflows
+range_new_have_len:  # rax = element count (fits: at most the magnitude + 1)
+    mov r15, rax  # r15 = length
+    jmp range_new_fill  # length settled, build the header
+range_new_empty:  # wrong-way range: canonical empty range
+    xor r15d, r15d  # r15 = 0 elements
+range_new_fill:  # r15 = element count; inputs still owned in rbx/r12/r13
+    mov rax, [r12 + 16]  # rax = raw stop value (kept: stop prints verbatim)
+    sub rsp, 16  # scratch slot for stop (keeps 16-byte alignment: 48+16=64)
+    mov [rsp], rax  # park stop across the header allocation below
+    mov rax, [rip + free_range_hdr]  # rax = recycled 48-byte header, if any
+    test rax, rax  # check whether the free list has one
+    jz range_new_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx = next free header, link lives in len slot
+    mov [rip + free_range_hdr], rcx  # pop used header off the free list
+    jmp range_new_box  # skip bump path, fill the recycled header
+range_new_bump:  # no recycled header, allocate a fresh 48-byte header
+    mov rdi, 48  # arg = header bytes: refcnt type len start stop step
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+range_new_box:  # rax = header; len in r15, stop parked, start/step in objs
+    mov r12, rax  # r12 = new header (stop object dead: value is parked)
+    mov qword ptr [r12], 1  # refcnt = 1: caller owns the new range
+    lea rcx, [rip + type_range]  # range tag
+    mov [r12 + 8], rcx  # store type pointer at offset 8
+    mov [r12 + 16], r15  # store len at offset 16
+    mov rax, [rbx + 16]  # rax = start value (rbx untouched since entry)
+    mov [r12 + 24], rax  # store start at offset 24
+    mov rax, [r13 + 16]  # rax = step value (r13 untouched since entry)
+    mov [r12 + 32], rax  # store step at offset 32
+    mov rax, [rsp]  # rax = parked stop value
+    mov [r12 + 40], rax  # store stop at offset 40
+    mov rax, r12  # rax = new owned range
+    add rsp, 16  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned range in rax
+
 # ---- obj_getitem / obj_setitem: type-dispatched element access --------------
 # The compiler calls these for every `a[i]` and `a[i] = v`, whatever `a`
 # is. Lists bounds-check, dicts hash and look up, strings slice one char;
@@ -1862,6 +2020,9 @@ obj_getitem:  # rdi = borrowed container, rsi = borrowed index/key
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare tag against str
     je obj_getitem_str  # strings slice one char
+    lea rcx, [rip + type_range]  # range tag?
+    cmp rax, rcx  # compare tag against range
+    je obj_getitem_range  # ranges compute start + i*step
     jmp abort_type  # ints/bools/None are not subscriptable, like CPython
 obj_getitem_list:  # list path: int index, 0 <= i < len
     lea rcx, [rip + type_int]  # int tag
@@ -1893,6 +2054,11 @@ obj_getitem_str:  # str path: int index, 0 <= i < len, one-char slice
     mov rdi, rbx  # arg1 = borrowed str for str_index
     mov rsi, r12  # arg2 = borrowed index for str_index
     call str_index  # rax = new owned 1-char str (aborts IndexError/TypeError)
+    jmp obj_getitem_ret  # char owned, join the exit
+obj_getitem_range:  # range path: computed element, same bounds as lists
+    mov rdi, rbx  # arg1 = borrowed range for range_at
+    mov rsi, r12  # arg2 = borrowed index for range_at
+    call range_at  # rax = new owned boxed int (aborts IndexError/TypeError)
 obj_getitem_ret:  # rax = owned element either way
     pop r15  # restore r15
     pop r14  # restore r14
@@ -1922,7 +2088,7 @@ obj_setitem:  # rdi = container, rsi = index/key, rdx = value (all borrowed)
     lea rcx, [rip + type_dict]  # dict tag?
     cmp rax, rcx  # compare tag against dict
     je obj_setitem_dict  # dicts replace or insert
-    jmp abort_type  # strings are immutable (like CPython); rest unsubscriptable
+    jmp abort_type  # strings and ranges are immutable (like CPython); rest unsubscriptable
 obj_setitem_list:  # list path: incref-new before decref-old (self-assign safe)
     lea rcx, [rip + type_int]  # int tag
     mov rax, [r12 + 8]  # rax = index tag at offset 8
@@ -2035,6 +2201,199 @@ dict_insert_found:  # winning bucket in r10: fill the next dense slot
     pop rbx  # restore rbx
     pop rbp  # restore caller frame pointer
     ret  # return to caller (void)
+
+# ---- dict_key_at: positional key access for iteration ----------------------------
+# for k in d walks positions 0..len-1, where CPython yields keys in
+# insertion order. Dense entries already sit in that order, so this is a
+# bounds-checked load plus incref — no hashing, no probing.
+dict_key_at:  # rdi = borrowed dict, rsi = borrowed int index -> new owned key
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed dict
+    mov r12, rsi  # r12 keeps borrowed index object
+    lea rcx, [rip + type_dict]  # dict tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against dict
+    jne abort_type  # dispatch guarantees dict, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = index tag at offset 8
+    cmp rax, rcx  # compare index tag against int
+    jne abort_type  # non-int positions are a TypeError, like CPython
+    mov rax, [r12 + 16]  # rax = raw position value
+    test rax, rax  # positions count from zero, like sequence indices
+    js abort_index  # negative position is an IndexError
+    cmp rax, [rbx + 16]  # compare position against entry count
+    jae abort_index  # past-the-end is an IndexError
+    imul rax, rax, 24  # rax = byte offset of the entry (3 qwords each)
+    add rax, [rbx + 40]  # rax = entry address in the dense buffer
+    mov rdi, [rax + 8]  # rdi = borrowed key at offset 8
+    call aython_incref  # incref key, owned copy returns in rax
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return with new owned key in rax
+.globl dict_key_at
+.type dict_key_at, @function
+
+# ---- range_at: computed element access, no buffer --------------------------------
+# Elements are start + i*step, computed on the fly. The only stored state
+# is (len, start, step) in the header; nothing is ever allocated per read.
+range_at:  # rdi = borrowed range, rsi = borrowed int -> new owned int
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed range
+    mov r12, rsi  # r12 keeps borrowed index object
+    lea rcx, [rip + type_range]  # range tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against range
+    jne abort_type  # dispatch guarantees range, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = index tag at offset 8
+    cmp rax, rcx  # compare index tag against int
+    jne abort_type  # non-int indices are a TypeError, like CPython
+    mov rax, [r12 + 16]  # rax = raw index value
+    test rax, rax  # negative indices abort (MVP rule, like lists)
+    js abort_index  # negative index is an IndexError here
+    cmp rax, [rbx + 16]  # compare index against len
+    jae abort_index  # past-the-end is an IndexError
+    imul rax, [rbx + 32]  # rax = index * step (jo on absurd values)
+    jo abort_overflow  # absurd products overflow instead of wrapping
+    add rax, [rbx + 24]  # rax = start + index * step (jo below)
+    jo abort_overflow  # absurd sums overflow instead of wrapping
+    mov rdi, rax  # arg = raw computed value
+    call int_new  # rax = new owned boxed int
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned int in rax
+.globl range_at
+.type range_at, @function
+
+# ---- range_slice: r[lo:hi] with CPython clamping ----------------------------------
+# Bounds clamp into [0, len] exactly like list and str slices; the result
+# keeps the same step, so slicing never materializes the elements.
+range_slice:  # rdi = range, rsi = lo obj, rdx = hi obj (all borrowed) -> new range
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed range
+    mov r12, rsi  # r12 keeps borrowed lo
+    mov r13, rdx  # r13 keeps borrowed hi
+    lea rcx, [rip + type_range]  # range tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against range
+    jne abort_type  # dispatch guarantees range, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = lo tag at offset 8
+    cmp rax, rcx  # compare lo tag against int
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+    mov rax, [r13 + 8]  # rax = hi tag at offset 8
+    cmp rax, rcx  # compare hi tag against int (rcx still holds int tag)
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+    mov r12, [r12 + 16]  # r12 = raw lo value
+    mov r13, [r13 + 16]  # r13 = raw hi value
+    mov rax, [rbx + 16]  # rax = range length for clamping
+    test r12, r12  # negative lo counts from the end, like CPython
+    jns range_slice_lo_ok  # non-negative lo needs no shift
+    add r12, rax  # lo += len
+range_slice_lo_ok:  # r12 shifted, possibly still negative
+    test r13, r13  # negative hi counts from the end, like CPython
+    jns range_slice_hi_ok  # non-negative hi needs no shift
+    add r13, rax  # hi += len
+range_slice_hi_ok:  # r12/r13 shifted, now clamp both into [0, len]
+    test r12, r12  # lo below zero?
+    jns range_slice_lo_clamped  # non-negative lo is already in range
+    xor r12d, r12d  # lo clamps to 0
+range_slice_lo_clamped:  # lo in [0, ...], now cap it at len
+    cmp r12, rax  # compare lo against length
+    cmova r12, rax  # lo above len clamps to len
+    test r13, r13  # hi below zero?
+    jns range_slice_hi_clamped  # non-negative hi is already in range
+    xor r13d, r13d  # hi clamps to 0
+range_slice_hi_clamped:  # hi in [0, ...], now cap it at len
+    cmp r13, rax  # compare hi against length
+    cmova r13, rax  # hi above len clamps to len
+range_slice_compute:  # r12 = clamped lo, r13 = clamped hi, rbx = range
+    mov r14, [rbx + 32]  # r14 = step (survives everything: callee-saved)
+    mov rax, r12  # rax = lo for the offset math
+    imul rax, r14  # rax = lo * step (jo below)
+    jo abort_overflow  # absurd products overflow instead of wrapping
+    add rax, [rbx + 24]  # rax = new start = start + lo * step (jo below)
+    jo abort_overflow  # absurd sums overflow instead of wrapping
+    mov r15, rax  # r15 = new start value
+    sub r13, r12  # r13 = out count (hi - lo); may be <= 0
+    cmp r13, 0  # empty when lo >= hi
+    jle range_slice_empty  # inverted or empty range: stop = new start
+    mov rax, r13  # rax = out count
+    imul rax, r14  # rax = len * step (jo below)
+    jo abort_overflow  # absurd products overflow instead of wrapping
+    add rax, r15  # rax = stop = new start + len * step (jo below)
+    jo abort_overflow  # absurd sums overflow instead of wrapping
+    mov r12, rax  # r12 = stop value
+    jmp range_slice_build  # fill a header: start=r15, len=r13, step=r14, stop=r12
+range_slice_empty:  # empty or inverted range: length 0, stop = new start
+    mov r12, r15  # stop = new start (CPython shows the clamped position)
+    xor r13d, r13d  # r13 = 0 elements
+range_slice_build:  # r15 = start, r13 = len, r14 = step, r12 = stop: box it
+    sub rsp, 32  # scratch: [rsp+0]=start [rsp+8]=len [rsp+16]=step [rsp+24]=stop
+    mov [rsp], r15  # park start across the alloc call
+    mov [rsp + 8], r13  # park len across the alloc call
+    mov [rsp + 16], r14  # park step across the alloc call
+    mov [rsp + 24], r12  # park stop across the alloc call
+    mov rax, [rip + free_range_hdr]  # rax = recycled 48-byte header, if any
+    test rax, rax  # check whether the free list has one
+    jz range_slice_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx = next free header, link lives in len slot
+    mov [rip + free_range_hdr], rcx  # pop used header off the free list
+    mov rbx, rax  # rbx keeps recycled header (range no longer needed below)
+    jmp range_slice_fill  # skip bump path, fill the recycled header
+range_slice_bump:  # no recycled header, allocate a fresh 48-byte header
+    mov rdi, 48  # arg = header bytes: refcnt type len start stop step
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov rbx, rax  # rbx keeps new header
+range_slice_fill:  # rbx = header; everything else parked on the stack
+    mov qword ptr [rbx], 1  # refcnt = 1: caller owns the new range
+    lea rcx, [rip + type_range]  # range tag
+    mov [rbx + 8], rcx  # store type pointer at offset 8
+    mov rax, [rsp + 8]  # rax = parked len
+    mov [rbx + 16], rax  # store len at offset 16
+    mov rax, [rsp]  # rax = parked start
+    mov [rbx + 24], rax  # store start at offset 24
+    mov rax, [rsp + 16]  # rax = parked step
+    mov [rbx + 32], rax  # store step at offset 32
+    mov rax, [rsp + 24]  # rax = parked stop
+    mov [rbx + 40], rax  # store stop at offset 40
+    mov rax, rbx  # rax = new owned sliced range
+    add rsp, 32  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned range in rax
+.globl range_slice
+.type range_slice, @function
 # ---- list_repeat / list_concat (static helpers for + and *) ------------------
 # Sequence semantics, like CPython: [1,2]*3 repeats, [1]+[2] concatenates.
 # list_repeat takes (list, count-object) in (rdi, rsi); the count must be
@@ -2314,6 +2673,9 @@ obj_slice:  # rdi = container, rsi = lo, rdx = hi (all borrowed) -> new owned
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare tag against str
     je obj_slice_str  # strings slice bytewise
+    lea rcx, [rip + type_range]  # range tag?
+    cmp rax, rcx  # compare tag against range
+    je obj_slice_range  # ranges slice into a new range
     jmp abort_type  # anything else is a TypeError, like CPython
 obj_slice_list:  # list path: bounds-checked slice into a fresh list
     mov rdi, rbx  # arg1 = borrowed list
@@ -2326,6 +2688,12 @@ obj_slice_str:  # str path: bounds-checked slice into a fresh str
     mov rsi, r12  # arg2 = borrowed lo
     mov rdx, r13  # arg3 = borrowed hi
     call str_substr  # rax = new owned sliced str
+    jmp obj_slice_ret  # slice complete, join the exit
+obj_slice_range:  # range path: new range with the same step
+    mov rdi, rbx  # arg1 = borrowed range
+    mov rsi, r12  # arg2 = borrowed lo
+    mov rdx, r13  # arg3 = borrowed hi
+    call range_slice  # rax = new owned sliced range
 obj_slice_ret:  # rax holds the new owned slice either way
     pop r15  # restore r15
     pop r14  # restore r14
@@ -2495,6 +2863,9 @@ aython_print_obj:  # entry: rdi holds borrowed object pointer
     lea rcx, [rip + type_dict]  # dict type marker address
     cmp rax, rcx  # is it a dict box
     je po_dict  # jump to dict path
+    lea rcx, [rip + type_range]  # range type marker address
+    cmp rax, rcx  # is it a range box
+    je po_range  # jump to range path
     jmp abort_type  # unknown type aborts with error
 po_none:  # None spelling path
     mov rdi, 1  # stdout fd
@@ -2599,6 +2970,10 @@ po_end:  # list tail
     mov rdx, 1  # one byte
     call write_all  # write closing bracket
     dec qword ptr [rip + print_depth]  # count leaving one level
+    jmp po_ret  # skip the range path below
+po_range:  # range display path: range(...) in constructor spelling
+    mov rdi, rbx  # arg = borrowed range
+    call print_range_contents  # spell range(start, stop[, step])
 po_ret:  # common exit
     pop r15  # restore r15
     pop r14  # restore r14
@@ -2645,6 +3020,9 @@ print_repr:  # entry: rdi holds borrowed object pointer
     lea rcx, [rip + type_dict]  # dict type marker address
     cmp rax, rcx  # is it a dict box
     je pr_dict  # dicts recurse in repr mode
+    lea rcx, [rip + type_range]  # range type marker address
+    cmp rax, rcx  # is it a range box
+    je pr_range  # ranges spell like their constructor
     jmp abort_type  # unknown type aborts with error
 pr_none:  # None spelling path
     mov rdi, 1  # stdout fd
@@ -2747,7 +3125,64 @@ pr_dict_end:  # dict tail
     mov rdx, 1  # one byte
     call write_all  # write closing brace
     dec qword ptr [rip + print_depth]  # count leaving one level
+    jmp pr_ret  # skip the range path below
+pr_range:  # range display path: constructor spelling, same in both modes
+    mov rdi, rbx  # arg = borrowed range
+    call print_range_contents  # spell range(start, stop[, step])
 pr_ret:  # common exit
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller
+
+# ---- print_range_contents: range(start, stop[, step]) --------------------------
+# Minimal constructor spelling, like CPython repr: two args when the step
+# is 1, three otherwise; stop is recomputed as start + len * step. Ranges
+# are leaves (nothing nests inside), so no depth guard is needed.
+print_range_contents:  # rdi = borrowed range
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed range
+    mov r12, [rbx + 24]  # r12 = start value
+    mov r13, [rbx + 32]  # r13 = step value
+    mov r15, [rbx + 40]  # r15 = stored stop value (verbatim, like CPython)
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + word_range]  # point at the word "range"
+    mov rdx, 5  # five bytes, no parenthesis yet
+    call write_all  # write range
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_oparen]  # point at open parenthesis
+    mov rdx, 1  # one byte
+    call write_all  # write (
+    mov rdi, r12  # arg = raw start value
+    call print_int_value  # spell the start digits
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space separator
+    mov rdx, 2  # two bytes
+    call write_all  # write ", "
+    mov rdi, r15  # arg = raw stop value
+    call print_int_value  # spell the stop digits
+    cmp r13, 1  # default step?
+    je print_range_close  # step 1 stays implicit
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space separator
+    mov rdx, 2  # two bytes
+    call write_all  # write a second ", "
+    mov rdi, r13  # arg = raw step value
+    call print_int_value  # spell the step digits
+print_range_close:  # argument list complete
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_cparen]  # point at close parenthesis
+    mov rdx, 1  # one byte
+    call write_all  # write )
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
