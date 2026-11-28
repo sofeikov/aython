@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import shutil
+import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,8 +95,31 @@ class Site:
     repo: str
     # URL prefix the site is served under ("" = domain root).
     base: str = ""
+    # Cache-buster for static assets (short git SHA, or "dev" off-git).
+    asset_v: str = "dev"
     # Pages in navigation order.
     pages: list[Page] = field(default_factory=list)
+
+
+def _asset_version() -> str:
+    """Derive a cache-busting version for static asset URLs.
+
+    Returns:
+        The short git SHA when the checkout has one, else ``"dev"`` so
+        local builds still produce valid (merely unversioned) URLs.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            cwd=SITE.parent,
+            timeout=10,
+        )
+    except Exception:
+        return "dev"
+    sha = proc.stdout.strip() if proc.returncode == 0 else ""
+    return sha if sha else "dev"
 
 
 def load_config() -> Site:
@@ -110,6 +134,7 @@ def load_config() -> Site:
         tagline=raw.get("tagline", ""),
         repo=raw.get("repo", ""),
         base=raw.get("base", ""),
+        asset_v=_asset_version(),
         pages=[Page(**p) for p in raw.get("page", [])],
     )
 
@@ -234,6 +259,30 @@ def render_page(md: MarkdownIt, env: Environment, site: Site, page: Page, out_di
     log.info("wrote %s", dest)
 
 
+def render_404(env: Environment, site: Site, out_dir: Path) -> None:
+    """Write a standalone ``404.html`` with working site links.
+
+    GitHub Pages serves it for any mistyped path under the project
+    root, so unlike the stock 404 it can point the reader home instead
+    of stranding them. It shares the stylesheet, hence the base prefix.
+
+    Args:
+        env: Jinja environment over the templates directory.
+        site: Site config for base-prefixed links.
+        out_dir: Site output root.
+    """
+    base = site.base
+    body = (
+        "<p>Nothing lives at this URL. The site moved on; the link did not.</p>\n"
+        f'<p><a href="{base}/">Home</a> · <a href="{base}/start/">Get started</a> · '
+        f'<a href="{base}/reader/">Assembly reader</a> · <a href="{site.repo}">Repo</a></p>\n'
+    )
+    html = env.get_template("404.html.j2").render(site=site, body=body)
+    dest = out_dir / "404.html"
+    dest.write_text(html, encoding="utf-8")
+    log.info("wrote %s", dest)
+
+
 def build(out: Path = DEFAULT_OUT) -> None:
     """Build the whole site into static files.
 
@@ -264,6 +313,7 @@ def build(out: Path = DEFAULT_OUT) -> None:
 
     for page in site.pages:
         render_page(md, env, site, page, out)
+    render_404(env, site, out)
 
     css = HtmlFormatter(style=CODE_STYLE).get_style_defs(".highlight")
     (out / "static").mkdir(exist_ok=True)
