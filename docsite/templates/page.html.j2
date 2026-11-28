@@ -5,8 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ page.title }} — {{ site.title }}</title>
 <meta name="description" content="{{ page.summary }}">
-<link rel="stylesheet" href="{{ site.base }}/static/style.css">
-<link rel="stylesheet" href="{{ site.base }}/static/code.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231d2230'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' fill='%239fd0ff' text-anchor='middle'%3Eay%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="{{ site.base }}/static/style.css?v={{ site.asset_v }}">
+<link rel="stylesheet" href="{{ site.base }}/static/code.css?v={{ site.asset_v }}">
 </head>
 <body>
 <header>
@@ -27,7 +28,7 @@
   {{ body }}
 </main>
 <footer><div class="wrap">Built from the repo at site-build time. Plans live in <code>docs/</code>, history in git.</div></footer>
-<script>var DATA_URL = "{{ site.base }}/data/examples.json";</script>
-<script src="{{ site.base }}/static/reader.js"></script>
+<script>var DATA_URL = "{{ site.base }}/data/examples.json?v={{ site.asset_v }}";</script>
+<script src="{{ site.base }}/static/reader.js?v={{ site.asset_v }}"></script>
 </body>
 </html>
