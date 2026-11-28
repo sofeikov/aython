@@ -18,6 +18,7 @@ to bottom teaches the whole runtime contract.
 
 import ast
 import logging
+import struct
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
@@ -143,9 +144,11 @@ def _rodata_lines() -> list[str]:
 
 # Runtime helpers: arithmetic, all borrowed in, new owned reference out.
 RUNTIME_INT_NEW = "int_new"
+RUNTIME_FLOAT_NEW = "float_new"
 RUNTIME_INT_ADD = "int_add"
 RUNTIME_INT_SUB = "int_sub"
 RUNTIME_INT_MUL = "int_mul"
+RUNTIME_FLOAT_DIV = "float_div"
 RUNTIME_INT_FLOORDIV = "int_floordiv"
 RUNTIME_INT_MOD = "int_mod"
 RUNTIME_INT_NEG = "int_neg"
@@ -251,6 +254,7 @@ _BINOP_HELPERS = {
     ast.Add: RUNTIME_INT_ADD,
     ast.Sub: RUNTIME_INT_SUB,
     ast.Mult: RUNTIME_INT_MUL,
+    ast.Div: RUNTIME_FLOAT_DIV,
     ast.FloorDiv: RUNTIME_INT_FLOORDIV,
     ast.Mod: RUNTIME_INT_MOD,
 }
@@ -1526,12 +1530,15 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
 
 
 def _emit_constant(node: ast.Constant) -> list[str]:
-    """Emit an int/bool/None literal as a new owned reference.
+    """Emit an int/float/bool/None literal as a new owned reference.
 
     Integer immediates use ``movabs`` so the full i64 range encodes correctly.
+    Floats box the exact double bits (``struct`` packs the parsed value, so
+    ``0.1`` keeps its real binary value); infinities from overflowed literals
+    like ``1e400`` box the same way.
 
     Args:
-        node: Validated constant holding int, bool, or None.
+        node: Validated constant holding int, float, bool, or None.
 
     Returns:
         Assembly lines leaving the owned literal in rax.
@@ -1551,6 +1558,13 @@ def _emit_constant(node: ast.Constant) -> list[str]:
             "# int literal: box it (movabs covers the full i64 range; small values hit the cache)",
             f"movabs rdi, {value}  # arg = raw integer value (not a pointer yet)",
             f"call {RUNTIME_INT_NEW}  # rax = new owned int box (refcnt 1)",
+        ]
+    elif isinstance(value, float):
+        bits = struct.unpack("<q", struct.pack("<d", value))[0]
+        return [
+            f"# float literal {value!r}: box the exact double bits (no rounding here)",
+            f"movabs rdi, {bits}  # arg = raw f64 bits (not a pointer yet)",
+            f"call {RUNTIME_FLOAT_NEW}  # rax = new owned float box (refcnt 1)",
         ]
     elif isinstance(value, str):
         label = _str_label(value)

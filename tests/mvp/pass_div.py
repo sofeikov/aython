@@ -1,0 +1,12 @@
+# mvp: pass
+a = 7
+b = 2
+print(a / b)
+print(a / -b)
+print(-a / b)
+print(1 / 3)
+print(7.0 / 2)
+print(7 / 2.0)
+print(True / 2)
+print(7 / True)
+print(a + 0.0)
