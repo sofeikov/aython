@@ -316,6 +316,14 @@ def build(out: Path = DEFAULT_OUT) -> None:
     render_404(env, site, out)
 
     css = HtmlFormatter(style=CODE_STYLE).get_style_defs(".highlight")
+    css += (
+        "\n/* Our dialect is Intel-syntax GAS ([base + index*scale]); the "
+        "generic GAS lexer mis-tags every such + as an error token. All "
+        "1000+ err spans in the reader are that one character on valid, "
+        "assembling code, so un-error it here rather than drawing red "
+        "boxes around correct assembly. */\n"
+        ".highlight .err { color: inherit; border: none; }\n"
+    )
     (out / "static").mkdir(exist_ok=True)
     for item in STATIC.iterdir():
         shutil.copy2(item, out / "static" / item.name) if item.is_file() else None
