@@ -10,8 +10,9 @@ unpacking, or ``a[i]`` target, single target only), ``AugAssign``
 supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
-tuple-of-names unpacked per element), ``try``/``except`` (no ``else`` or
-``finally``, no ``as`` bindings), ``raise <Kind>`` (or ``Kind(...)``),
+tuple-of-names unpacked per element), ``try``/``except``/``finally`` (no
+``else``, no ``as`` bindings; bare ``raise`` only re-raising inside an
+``except`` body), ``raise <Kind>`` (or ``Kind(...)``),
 ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
 with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
@@ -123,6 +124,8 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     Raises:
         FrontendError: If any statement or expression is unsupported.
     """
+    global _in_handler_depth
+    _in_handler_depth = 0
     variables: list[str] = []
     funcs: dict[str, list[str]] = {}
     for node in tree.body:
@@ -1029,11 +1032,17 @@ def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, li
             with the function's own scope (params plus assigned names).
     """
     assert isinstance(node, ast.FunctionDef)
-    slots = funcs[node.name]
-    for stmt in node.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            raise _unsupported("nested def (define functions at top level only)")
-        check_statement(stmt, slots, funcs, slots)
+    global _in_handler_depth
+    saved = _in_handler_depth
+    _in_handler_depth = 0
+    try:
+        slots = funcs[node.name]
+        for stmt in node.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                raise _unsupported("nested def (define functions at top level only)")
+            check_statement(stmt, slots, funcs, slots)
+    finally:
+        _in_handler_depth = saved
 
 
 def _check_for(node: ast.For | ast.AsyncFor, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -1111,31 +1120,42 @@ EXC_KINDS: dict[str, int] = {
     "FileNotFoundError": 10,
 }
 
+# Lexical except-handler nesting depth for bare-``raise`` validation.
+# Incremented around each ``except`` body so a bare ``raise`` is admitted
+# only when lexically inside a handler (re-raising that handler's kind);
+# function bodies reset it to zero because a ``def`` is a lexical
+# boundary (a bare raise there cannot name its handler at compile time).
+_in_handler_depth = 0
+
 
 def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a ``try``/``except`` block without ``else`` or ``finally``.
+    """Validate a ``try``/``except``/``finally`` block without ``else``.
 
     Each handler catches one named kind (or everything for a bare
     ``except:`` or ``except Exception:``); ``as`` bindings are refused
     because the runtime carries only a kind id, never an object. Bodies
-    may use every supported statement, including nested ``try``.
+    may use every supported statement, including nested ``try``. A
+    ``finally`` body runs on normal completion and on every unwind path
+    (then the exception continues), and after each handler body.
 
     Args:
-        node: The ``Try`` node with body and handler list.
+        node: The ``Try`` node with body, handler list, and optional
+            finally body. At least one handler or a finally body is
+            required.
         variables: Ordered accumulator of variable names.
         funcs: Function table for validating nested expressions.
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On ``else``/``finally``, ``as`` bindings, or
-            handler kinds outside the supported set.
+        FrontendError: On ``else``, on ``as`` bindings, on handler kinds
+            outside the supported set, or on a bare ``try`` with neither
+            ``except`` nor ``finally``.
     """
+    global _in_handler_depth
     if node.orelse:
         raise _unsupported("try-else clause")
-    if node.finalbody:
-        raise _unsupported("try-finally clause")
-    if not node.handlers:
-        raise _unsupported("try without except (finally not supported)")
+    if not node.handlers and not node.finalbody:
+        raise _unsupported("try without except or finally")
     for handler in node.handlers:
         if handler.name is not None:
             raise _unsupported("except-as binding (plain except only)")
@@ -1148,8 +1168,14 @@ def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]],
     for stmt in node.body:
         check_statement(stmt, variables, funcs, scope)
     for handler in node.handlers:
-        for stmt in handler.body:
-            check_statement(stmt, variables, funcs, scope)
+        _in_handler_depth += 1
+        try:
+            for stmt in handler.body:
+                check_statement(stmt, variables, funcs, scope)
+        finally:
+            _in_handler_depth -= 1
+    for stmt in node.finalbody:
+        check_statement(stmt, variables, funcs, scope)
 
 
 def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -1157,8 +1183,12 @@ def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[st
 
     ``raise <Kind>`` and ``raise <Kind>(...)`` both unwind with that
     kind; constructor arguments are validated but ignored at runtime,
-    because the judge only compares the kind word. ``raise`` without a
-    kind (bare re-raise) and ``raise ... from ...`` are refused.
+    because the judge only compares the kind word. A bare ``raise`` is
+    admitted only lexically inside an ``except`` body, where it
+    re-raises that handler's kind; outside any handler it is refused
+    (CPython would raise ``RuntimeError`` at runtime, but refusing at
+    compile time matches the existing refusal style and names the
+    feature). ``raise ... from ...`` is refused.
 
     Args:
         node: The ``Raise`` node with the raised expression.
@@ -1167,10 +1197,13 @@ def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[st
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On bare raise, causes, or unsupported kinds.
+        FrontendError: On causes, on unsupported kinds, or on a bare
+            raise outside an ``except`` handler.
     """
     if node.exc is None:
-        raise _unsupported("bare raise (name a supported kind)")
+        if _in_handler_depth > 0:
+            return
+        raise _unsupported("bare raise outside except handler (only re-raise inside except allowed)")
     if node.cause is not None:
         raise _unsupported("raise-from cause (plain raise only)")
     exc = node.exc

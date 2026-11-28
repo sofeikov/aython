@@ -1,5 +1,6 @@
-# mvp: reject:try-finally
+# mvp: pass
 try:
     print(1)
 finally:
     print(2)
+print(3)

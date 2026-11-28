@@ -80,6 +80,25 @@ _current_fn: str | None = None
 # before jumping to the shared epilogue; handlers themselves emit at the
 # outer depth because unwinding already popped the inner entry.
 _try_depth = 0
+# Lexical stack of enclosing trys, outer first. Each entry is the
+# ``finalbody`` statement list, or None when the try has no ``finally``.
+# _emit_try pushes before the body and pops after the whole statement, so
+# handler bodies still see their own entry (for return unwinding) while
+# _try_depth already counts only the still-active handlers.
+_try_stack: list[list[ast.stmt] | None] = []
+# Lexical stack of enclosing except handlers, outer first. Each entry is
+# the save-slot level (index into the reserved exc-save area) holding that
+# handler's in-flight kind. _emit_try pushes around each handler body so a
+# bare ``raise`` re-raises the innermost handler's kind.
+_except_stack: list[int] = []
+# Base temp index of the reserved exc-save area (statement temps live
+# below it). Set once per generate() from the node count; save slot for
+# nesting level k is _temp(frame, _exc_base + k).
+_exc_base = 0
+# Reserved temp slots at the top of every frame for saved in-flight kinds,
+# one per possible handler nesting level (matches the runtime's 64-entry
+# handler stack).
+EXC_SAVE_SLOTS = 64
 
 
 def _next_label() -> int:
@@ -332,10 +351,15 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
         CodegenError: If an unexpected node reaches the emitter.
     """
     global _label_seq, _func_params, _current_fn, _str_pool, _str_seq, _try_depth
+    global _try_stack, _except_stack, _exc_base
     _label_seq = 0  # branch labels start over for each program
     _str_pool = {}
     _str_seq = 0  # literal pool likewise starts empty
     _try_depth = 0  # no active try at the top of the program
+    _try_stack = []  # no enclosing try at the top of the program
+    _except_stack = []  # no enclosing handler at the top of the program
+    total_nodes = sum(1 for _ in ast.walk(tree))
+    _exc_base = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS  # save area starts above statement temps
     _func_params = funcs
     frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
     log.debug("codegen: nvars=%d funcs=%d", frame.nvars, len(funcs))
@@ -367,8 +391,22 @@ def _frame_bytes(tree: ast.Module, frame: Frame) -> int:
         16-aligned byte count to subtract from ``rsp`` once.
     """
     total_nodes = sum(1 for _ in ast.walk(tree))
-    temp_slots = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS
+    temp_slots = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS + EXC_SAVE_SLOTS
     return _align_up((frame.nvars + frame.reserved + temp_slots) * WORD_SIZE, FRAME_ALIGN)
+
+
+def _exc_save_temp(frame: Frame, level: int) -> str:
+    """Render the save slot holding one handler's in-flight kind.
+
+    Args:
+        frame: Frame layout for slots and temps.
+        level: Nesting level of the try (0-based, outer first); must be
+            below ``EXC_SAVE_SLOTS``.
+
+    Returns:
+        A string like ``[rbp-...]`` addressing the reserved save slot.
+    """
+    return _temp(frame, _exc_base + level)
 
 
 def _align_up(value: int, align: int) -> int:
@@ -1213,98 +1251,168 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
 
 
 def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
-    """Emit ``try``/``except`` with kind-tagged unwinding.
+    """Emit ``try``/``except``/``finally`` with kind-tagged unwinding.
 
     The entry pushes the handler address (plus current ``rbp``/``rsp``)
-    onto the runtime handler stack; the normal path pops it and skips
-    the handlers. An abort anywhere inside (including inside a callee)
-    restores the entry's ``rbp``/``rsp`` and lands on the handler label
-    with the kind id in ``exc_kind``. Dispatch compares that id against
-    each named handler in order (``except RuntimeError`` also matches
-    ``RecursionError``, mirroring CPython's subclass rule — the only
-    such pair among supported kinds); a bare handler or ``Exception`` matches
-    everything, and a total miss jumps to ``exc_propagate`` to keep
-    unwinding outward. Locals abandoned mid-expression on the throw path
-    leak by design (the frame is discarded whole).
+    onto the runtime handler stack; the normal path pops it, runs the
+    ``finally`` body when present, and skips the handlers. An abort
+    anywhere inside (including inside a callee) restores the entry's
+    ``rbp``/``rsp`` and lands on the handler label with the kind id in
+    ``exc_kind``. The handler entry first spills that kind to a reserved
+    frame slot (so nested trys cannot overwrite it), then dispatches:
+    each named handler compares in order (``except RuntimeError`` also
+    matches ``RecursionError``, mirroring CPython's subclass rule — the
+    only such pair among supported kinds); a bare handler or
+    ``Exception`` matches everything. With ``finally`` a total miss runs
+    the finally body and re-raises the saved kind; without it a miss
+    jumps to ``exc_propagate`` to keep unwinding outward. Each handler
+    body runs the finally body afterwards when present. A ``raise`` (or
+    abort) inside a finally body replaces the in-flight exception: the
+    trailing re-raise is unreachable there. Locals abandoned
+    mid-expression on the throw path leak by design (the frame is
+    discarded whole).
 
     Args:
-        node: Validated ``Try`` with body and one or more handlers.
+        node: Validated ``Try`` with body, zero or more handlers, and an
+            optional finally body. At least one handler or a finally
+            body is present.
         frame: Frame layout for slots and temps.
         depth: Temp base (unused here: no expression spills cross the
             push, so handlers share the statement base).
 
     Returns:
-        Assembly lines running the body or exactly one handler.
+        Assembly lines running the body, exactly one handler, and the
+        finally body on every path that needs it.
     """
     global _try_depth
     n = _next_label()
+    has_finally = bool(node.finalbody)
+    has_handlers = bool(node.handlers)
+    level = len(_try_stack)
+    save = _exc_save_temp(frame, level)
     lines = [f"# line {_line_no(node)}: try: (push handler, run body)"]
     lines += [
         f"lea rdi, [rip + .Ltry_handler_{n}]  # handler address for unwinding",
         f"call {RUNTIME_EXC_PUSH}  # record rbp/rsp/handler (unwind target)",
     ]
+    _try_stack.append(node.finalbody if has_finally else None)
     _try_depth += 1
     for stmt in node.body:
         lines += _emit_stmt(stmt, frame, depth)
     _try_depth -= 1
+    lines.append(f"call {RUNTIME_EXC_POP}  # body ran clean: forget the handler")
+    if has_finally:
+        cur = _try_stack.pop()
+        for stmt in node.finalbody:
+            lines += _emit_stmt(stmt, frame, depth)
+        _try_stack.append(cur)
     lines += [
-        f"call {RUNTIME_EXC_POP}  # body ran clean: forget the handler",
         f"jmp .Ltry_end_{n}  # skip the handlers on the normal path",
         f".Ltry_handler_{n}:  # entered by exc_check with exc_kind set",
+        f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # spill the in-flight kind before nested trys overwrite it",
+        f"mov {save}, rax  # park it in this try's reserved slot",
     ]
-    for i, handler in enumerate(node.handlers):
-        kind = handler.type.id if isinstance(handler.type, ast.Name) else None
-        if kind is None or kind == "Exception":
-            lines.append(f"jmp .Ltry_h{n}_{i}  # catch-all handler {i}: no compare needed")
-        elif kind == "RuntimeError":
-            # CPython hierarchy within our kinds: RecursionError subclasses
-            # RuntimeError, so `except RuntimeError` catches both. No other
-            # supported kind has a supported parent (Overflow/ZeroDivision
-            # derive from ArithmeticError, Index/Key from LookupError, and
-            # neither parent is expressible here), so this is the only pair.
-            lines += [
-                f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
-                f"cmp rax, {EXC_KIND_IDS['RuntimeError']}  # is it RuntimeError?",
-                f"je .Ltry_h{n}_{i}  # match: run handler {i}",
-                f"cmp rax, {EXC_KIND_IDS['RecursionError']}  # ...or its subclass RecursionError?",
-                f"je .Ltry_h{n}_{i}  # match: run handler {i}",
-            ]
+    if has_handlers:
+        for i, handler in enumerate(node.handlers):
+            kind = handler.type.id if isinstance(handler.type, ast.Name) else None
+            if kind is None or kind == "Exception":
+                lines.append(f"jmp .Ltry_h{n}_{i}  # catch-all handler {i}: no compare needed")
+            elif kind == "RuntimeError":
+                # CPython hierarchy within our kinds: RecursionError subclasses
+                # RuntimeError, so `except RuntimeError` catches both. No other
+                # supported kind has a supported parent (Overflow/ZeroDivision
+                # derive from ArithmeticError, Index/Key from LookupError, and
+                # neither parent is expressible here), so this is the only pair.
+                lines += [
+                    f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
+                    f"cmp rax, {EXC_KIND_IDS['RuntimeError']}  # is it RuntimeError?",
+                    f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                    f"cmp rax, {EXC_KIND_IDS['RecursionError']}  # ...or its subclass RecursionError?",
+                    f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                ]
+            else:
+                kind_id = EXC_KIND_IDS[kind]
+                lines += [
+                    f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
+                    f"cmp rax, {kind_id}  # is it {kind}?",
+                    f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                ]
+        if has_finally:
+            lines.append(f"jmp .Ltry_fin_unwind_{n}  # no handler matched: finally, then re-raise")
         else:
-            kind_id = EXC_KIND_IDS[kind]
-            lines += [
-                f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
-                f"cmp rax, {kind_id}  # is it {kind}?",
-                f"je .Ltry_h{n}_{i}  # match: run handler {i}",
-            ]
-    lines.append(f"jmp {RUNTIME_EXC_PROPAGATE}  # no handler matched: keep unwinding")
+            lines.append(f"jmp {RUNTIME_EXC_PROPAGATE}  # no handler matched: keep unwinding")
+    else:
+        lines.append(f"jmp .Ltry_fin_unwind_{n}  # finally-only: run the cleanup, then re-raise")
     for i, handler in enumerate(node.handlers):
         lines.append(f".Ltry_h{n}_{i}:  # handler {i} body (outer trys still active)")
-        for stmt in handler.body:
+        _except_stack.append(level)
+        if has_finally:
+            # A raise/abort inside this handler must still run the
+            # finally body before propagating (it would otherwise skip
+            # the handler-after copy below, which only covers
+            # fallthrough). Wrap the handler body in a synthetic
+            # finally-only try so every unwind path runs the cleanup
+            # exactly once: pop the current entry first so a return
+            # inside does not run the same finally twice (once as the
+            # synthetic cleanup, once as the still-stacked current).
+            cur = _try_stack.pop()
+            synth = ast.Try(body=handler.body, handlers=[], orelse=[], finalbody=node.finalbody)
+            synth.lineno = _line_no(node)
+            lines += _emit_try(synth, frame, depth)
+            _try_stack.append(cur)
+        else:
+            for stmt in handler.body:
+                lines += _emit_stmt(stmt, frame, depth)
+        _except_stack.pop()
+        lines.append(f"jmp .Ltry_end_{n}  # handler done (+finally): join the normal path")
+    if has_finally:
+        lines.append(f".Ltry_fin_unwind_{n}:  # unwind path: cleanup, then continue unwinding")
+        cur = _try_stack.pop()
+        for stmt in node.finalbody:
             lines += _emit_stmt(stmt, frame, depth)
-        lines.append(f"jmp .Ltry_end_{n}  # handler done: join the normal path")
-    lines.append(f".Ltry_end_{n}:  # try complete: body or one handler ran")
+        _try_stack.append(cur)
+        lines += [
+            f"mov rdi, {save}  # reload the saved in-flight kind (finally may have overwritten exc_kind)",
+            f"call {RUNTIME_EXC_RAISE}  # continue unwinding; never falls through",
+        ]
+    _try_stack.pop()
+    lines.append(f".Ltry_end_{n}:  # try complete: body or one handler ran (+finally)")
     return lines
 
 
 def _emit_raise(node: ast.Raise, frame: Frame, depth: int) -> list[str]:
-    """Emit an explicit ``raise <Kind>`` as a tagged unwind.
+    """Emit an explicit ``raise`` as a tagged unwind.
 
-    Constructor arguments (``raise Kind(...)``) were validated by the
-    frontend and are ignored here: the judge only compares the kind
-    word, and handlers dispatch on the id alone.
+    ``raise <Kind>`` (or ``Kind(...)``) unwinds with that kind;
+    constructor arguments were validated by the frontend and are ignored
+    here. A bare ``raise`` re-raises the innermost enclosing handler's
+    saved kind (spilled at handler entry, so nested trys cannot corrupt
+    it); the frontend guarantees one exists.
 
     Args:
-        node: Validated ``Raise`` naming one supported error kind.
-        frame: Frame layout (unused: raising touches no slots).
+        node: Validated ``Raise`` naming one supported error kind, or a
+            bare re-raise inside an ``except`` body.
+        frame: Frame layout for the handler save slots (bare raise only).
         depth: Temp base (unused: no expressions are evaluated).
 
     Returns:
         Assembly lines that never fall through (unwind or exit).
+
+    Raises:
+        CodegenError: On an unexpected raise shape, or a bare raise with
+            no enclosing handler (frontend bug).
     """
-    _ = frame
     _ = depth
     exc = node.exc
-    assert exc is not None
+    if exc is None:
+        if not _except_stack:
+            raise CodegenError("bare raise outside except handler")
+        save = _exc_save_temp(frame, _except_stack[-1])
+        return [
+            f"# line {_line_no(node)}: raise (bare re-raise of the handler's kind)",
+            f"mov rdi, {save}  # reload the handler's saved kind",
+            f"call {RUNTIME_EXC_RAISE}  # unwind or exit; never falls through",
+        ]
     if isinstance(exc, ast.Name):
         kind = exc.id
     elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
@@ -1324,7 +1432,13 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
 
     The value is parked in the reserved return slot and control jumps to
     the function's shared epilogue, which releases every local first so
-    no path leaks. Must only run inside a function body.
+    no path leaks. Must only run inside a function body. Leaving a
+    ``try`` pops its handler first; when the try has a ``finally`` the
+    cleanup runs after each pop, innermost first, so ``return`` inside a
+    try body still runs every enclosing finally (a ``return`` inside a
+    finally body itself overrides, like CPython, because its jump skips
+    the rest). Pops run before their finally body so cleanup that raises
+    cannot re-enter its own handler.
 
     One ownership shortcut keeps the hot path lean: ``return <local>``
     moves the slot's reference instead of incref/decrefing the same
@@ -1341,23 +1455,60 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
     Raises:
         CodegenError: If emitted outside a function (frontend bug).
     """
+    global _try_depth
     if _current_fn is None:
         raise CodegenError("return outside function")
     sym = _fn_sym(_current_fn)
+
+    def _unwind_lines() -> list[str]:
+        """Pop active handlers, running each finally innermost first.
+
+        Trims the global try stack as it goes so a ``return`` inside an
+        emitted finally body sees only the outer trys (no double-run).
+        Never falls through: the caller appends the value parking before
+        it and the epilogue jump after it.
+
+        Returns:
+            Assembly lines popping handlers and running finally bodies.
+        """
+        global _try_depth
+        out: list[str] = []
+        snapshot = list(_try_stack)
+        snap_depth = _try_depth
+        saved_stack = list(_try_stack)
+        saved_depth = _try_depth
+        try:
+            for idx in range(len(snapshot) - 1, -1, -1):
+                finalbody = snapshot[idx]
+                active = idx < snap_depth
+                if active:
+                    out.append(f"call {RUNTIME_EXC_POP}  # pop one active try: return leaves every handler")
+                _try_stack[:] = snapshot[:idx]
+                _try_depth = min(snap_depth, idx)
+                if finalbody is not None:
+                    for stmt in finalbody:
+                        out += _emit_stmt(stmt, frame, depth)
+        finally:
+            _try_stack[:] = saved_stack
+            _try_depth = saved_depth
+        return out
+
     lines = [f"# line {_line_no(node)}: return <expr> (park value, release locals, leave)"]
     if node.value is not None and isinstance(node.value, ast.Name):
         # Return-local forwarding: move the slot's owned reference to the
-        # return slot instead of incref-then-decrefing the same pointer.
-        # The slot keeps a borrowed immortal None so the shared epilogue
-        # still sees a valid pointer (and its decref stays a no-op).
+        # return slot FIRST (CPython evaluates the value before running
+        # finally), then unwind. Parking first keeps the value safe while
+        # finally bodies clobber rax, and a finally assignment to the same
+        # name cannot change the already-moved result.
         name = node.value.id
-        for _ in range(_try_depth):
-            lines.append(f"call {RUNTIME_EXC_POP}  # pop one active try: return leaves every handler")
         lines += [
             f"mov rax, {_slot(frame, name)}  # take over {name}'s owned ref (no incref: ownership moves)",
             f"lea rcx, {SINGLETON_NONE}[rip]  # rcx = immortal None (borrowed, never freed)",
             f"mov {_slot(frame, name)}, rcx  # slot waits as None; its epilogue decref is a no-op",
-            f"mov {_ret_slot(frame)}, rax  # park the moved value where nothing else touches it",
+            f"mov {_ret_slot(frame)}, rax  # park the moved value before finally bodies clobber rax",
+        ]
+        lines += _unwind_lines()
+        lines += [
             f"jmp .Lret_{sym}  # shared epilogue releases locals, returns the parked value",
         ]
         return lines
@@ -1369,10 +1520,11 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
             "mov rdi, rax  # arg = None singleton",
             f"call {RUNTIME_INCREF}  # own the returned None",
         ]
-    for _ in range(_try_depth):
-        lines.append(f"call {RUNTIME_EXC_POP}  # pop one active try: return leaves every handler")
     lines += [
-        f"mov {_ret_slot(frame)}, rax  # park the owned value where decrefs cannot touch it",
+        f"mov {_ret_slot(frame)}, rax  # park the owned value before finally bodies clobber rax",
+    ]
+    lines += _unwind_lines()
+    lines += [
         f"jmp .Lret_{sym}  # shared epilogue releases locals, returns the parked value",
     ]
     return lines
