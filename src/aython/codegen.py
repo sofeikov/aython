@@ -161,6 +161,12 @@ RUNTIME_CMP_IS = "obj_is"
 RUNTIME_CMP_ISNOT = "obj_isnot"
 RUNTIME_CMP_IN = "obj_contains"
 RUNTIME_CMP_NOTIN = "obj_ncontains"
+# Ordering-against-raw-int helpers: same result as the matching ``obj_*``
+# with a boxed int right side, minus the box (bound travels in ``rsi``).
+RUNTIME_CMP_LT_IMM = "obj_lt_imm"
+RUNTIME_CMP_LE_IMM = "obj_le_imm"
+RUNTIME_CMP_GT_IMM = "obj_gt_imm"
+RUNTIME_CMP_GE_IMM = "obj_ge_imm"
 RUNTIME_ABORT_VALUE = "abort_value"
 # Runtime helpers: objects and output.
 RUNTIME_INCREF = "aython_incref"
@@ -259,6 +265,16 @@ _CMP_HELPERS = {
     ast.IsNot: RUNTIME_CMP_ISNOT,
     ast.In: RUNTIME_CMP_IN,
     ast.NotIn: RUNTIME_CMP_NOTIN,
+}
+# Ordering helpers taking a raw-i64 bound (no right-side box). Fires
+# only for exact-``int`` constants: ``bool`` is a subclass, so an
+# ``isinstance`` test would admit ``True``; the raw bound must be a
+# genuine int for the helper's payload compare to match ``obj_*``.
+_CMP_IMM_HELPERS = {
+    ast.Lt: RUNTIME_CMP_LT_IMM,
+    ast.LtE: RUNTIME_CMP_LE_IMM,
+    ast.Gt: RUNTIME_CMP_GT_IMM,
+    ast.GtE: RUNTIME_CMP_GE_IMM,
 }
 _AUG_HELPERS = {
     ast.Add: RUNTIME_INT_ADD,
@@ -1287,6 +1303,10 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
     the function's shared epilogue, which releases every local first so
     no path leaks. Must only run inside a function body.
 
+    One ownership shortcut keeps the hot path lean: ``return <local>``
+    moves the slot's reference instead of incref/decrefing the same
+    pointer (the slot waits as borrowed ``None``).
+
     Args:
         node: Validated ``Return``; value may be None.
         frame: Function frame layout with one reserved slot.
@@ -1302,6 +1322,22 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
         raise CodegenError("return outside function")
     sym = _fn_sym(_current_fn)
     lines = [f"# line {_line_no(node)}: return <expr> (park value, release locals, leave)"]
+    if node.value is not None and isinstance(node.value, ast.Name):
+        # Return-local forwarding: move the slot's owned reference to the
+        # return slot instead of incref-then-decrefing the same pointer.
+        # The slot keeps a borrowed immortal None so the shared epilogue
+        # still sees a valid pointer (and its decref stays a no-op).
+        name = node.value.id
+        for _ in range(_try_depth):
+            lines.append(f"call {RUNTIME_EXC_POP}  # pop one active try: return leaves every handler")
+        lines += [
+            f"mov rax, {_slot(frame, name)}  # take over {name}'s owned ref (no incref: ownership moves)",
+            f"lea rcx, {SINGLETON_NONE}[rip]  # rcx = immortal None (borrowed, never freed)",
+            f"mov {_slot(frame, name)}, rcx  # slot waits as None; its epilogue decref is a no-op",
+            f"mov {_ret_slot(frame)}, rax  # park the moved value where nothing else touches it",
+            f"jmp .Lret_{sym}  # shared epilogue releases locals, returns the parked value",
+        ]
+        return lines
     if node.value is not None:
         lines += _emit_expr(node.value, frame, depth)
     else:
@@ -1682,8 +1718,47 @@ def _emit_compare(node: ast.Compare, frame: Frame, depth: int) -> list[str]:
     Returns:
         Assembly lines leaving the owned bool result in rax.
     """
+    helper = _CMP_IMM_HELPERS.get(type(node.ops[0]))
+    right = node.comparators[0]
+    if (
+        helper is not None
+        and isinstance(node.left, ast.Name)
+        and isinstance(right, ast.Constant)
+        and type(right.value) is int
+    ):
+        return _emit_compare_imm(helper, node.left.id, right.value, frame)
     helper = _CMP_HELPERS[type(node.ops[0])]
     return _emit_binary(helper, node.left, node.comparators[0], frame, depth)
+
+
+def _emit_compare_imm(helper: str, name: str, bound: int, frame: Frame) -> list[str]:
+    """Emit ``<local> <op> <int>`` via a raw-bound helper, borrowing the slot.
+
+    The bound travels in ``rsi`` as a raw i64 (no ``int_new`` box, no
+    right-operand decref), and the helper borrows the slot pointer
+    without consuming it, so the usual eval-incref/decref pair around a
+    ``Name`` operand is pure overhead too: the slot keeps its reference
+    the whole time. Sound because the helper never stores, frees, or
+    otherwise retains its input (it only reads the tag and payload, or
+    aborts the process), and no slot access can interleave with the
+    call. Every loop-bound test in the bench corpus (``n < 2``,
+    ``i < 5000000``) takes this path.
+
+    Args:
+        helper: Raw-bound runtime symbol, e.g. ``obj_lt_imm``.
+        name: Local slot name holding the left operand.
+        bound: Exact-``int`` constant bound, already range-checked to i64
+            by the frontend (``movabs`` covers the full range).
+        frame: Frame layout for the slot address.
+
+    Returns:
+        Assembly lines leaving the immortal bool result in rax.
+    """
+    return [
+        f"mov rdi, {_slot(frame, name)}  # borrow {name} directly (helper never consumes it; slot keeps ownership)",
+        f"movabs rsi, {bound}  # raw bound in rsi: no box, no right-side cleanup",
+        f"call {helper}  # rax = immortal bool (or aborts TypeError, like the boxed form)",
+    ]
 
 
 def _emit_list(node: ast.List, frame: Frame, depth: int) -> list[str]:

@@ -1826,6 +1826,85 @@ cmp_ret_common:  # rax holds owned immortal bool result
     pop rbp  # restore old frame pointer
     ret  # return owned bool pointer in rax
 
+# ---- ordering against a raw int: obj_lt/le/gt/ge_imm -------------------------
+# Same result as the matching obj_* helper with a boxed int right side,
+# minus the box: rsi carries the bound as a raw i64, so the caller skips
+# both the int_new call and the right-operand decref. Borrow rdi and
+# return the immortal bool directly (incref would be a no-op on it, so
+# the owned/borrowed distinction collapses, like everywhere immortals
+# cross the boundary). Ints and bools compare by payload (bool payloads
+# are 0/1, like numeric_value); anything else aborts TypeError, exactly
+# like obj_* with an int right side (sequences need a same-tag partner,
+# strs/dicts/ranges fail numeric_value there). Leaf functions: no frame,
+# no calls on the compare path, only caller-saved registers touched, so
+# rsp stays aligned and rbx/rbp/r12-r15 survive untouched.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_lt_imm  # export less-than-against-int helper
+.type obj_lt_imm, @function  # mark symbol as a function
+obj_lt_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
+    mov rax, [rdi + 8]  # rax = object tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare tag against int
+    je .Lltimm_compute  # int payload compares directly below
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare tag against bool
+    jne abort_type  # anything else is unorderable against an int, like CPython
+.Lltimm_compute:  # left int-like: payload against the raw bound
+    cmp qword ptr [rdi + 16], rsi  # left payload vs bound
+    jl .Limm_true  # less means True
+    jmp .Limm_false  # otherwise False
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_le_imm  # export less-or-equal-against-int helper
+.type obj_le_imm, @function  # mark symbol as a function
+obj_le_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
+    mov rax, [rdi + 8]  # rax = object tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare tag against int
+    je .Lleimm_compute  # int payload compares directly below
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare tag against bool
+    jne abort_type  # anything else is unorderable against an int, like CPython
+.Lleimm_compute:  # left int-like: payload against the raw bound
+    cmp qword ptr [rdi + 16], rsi  # left payload vs bound
+    jle .Limm_true  # less-or-equal means True
+    jmp .Limm_false  # otherwise False
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_gt_imm  # export greater-than-against-int helper
+.type obj_gt_imm, @function  # mark symbol as a function
+obj_gt_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
+    mov rax, [rdi + 8]  # rax = object tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare tag against int
+    je .Lgtimm_compute  # int payload compares directly below
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare tag against bool
+    jne abort_type  # anything else is unorderable against an int, like CPython
+.Lgtimm_compute:  # left int-like: payload against the raw bound
+    cmp qword ptr [rdi + 16], rsi  # left payload vs bound
+    jg .Limm_true  # greater means True
+    jmp .Limm_false  # otherwise False
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_ge_imm  # export greater-or-equal-against-int helper
+.type obj_ge_imm, @function  # mark symbol as a function
+obj_ge_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
+    mov rax, [rdi + 8]  # rax = object tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare tag against int
+    je .Lgeimm_compute  # int payload compares directly below
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare tag against bool
+    jne abort_type  # anything else is unorderable against an int, like CPython
+.Lgeimm_compute:  # left int-like: payload against the raw bound
+    cmp qword ptr [rdi + 16], rsi  # left payload vs bound
+    jge .Limm_true  # greater-or-equal means True
+    jmp .Limm_false  # otherwise False
+.Limm_true:  # shared imm-compare success path (no frame to restore)
+    lea rax, [rip + aython_true]  # rax = immortal True (no incref: no-op on immortals)
+    ret  # return to caller
+.Limm_false:  # shared imm-compare failure path (no frame to restore)
+    lea rax, [rip + aython_false]  # rax = immortal False (no incref: no-op on immortals)
+    ret  # return to caller
+
 # ---- seq_compare: lexicographic ordering for lists and tuples (internal) ----
 # rdi/rsi = borrowed sequences (caller verified both share one tag). Returns rax = -1/0/+1.
 # Both layouts keep length at +16 and items at +32, so one loop serves both.

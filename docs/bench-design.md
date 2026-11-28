@@ -155,6 +155,89 @@ moved ~7%: its remaining cost is per-call frame build/teardown and
 epilogue decrefs, which no callee-side tweak removes — inlining or
 call-site specialization is the next track, not another helper trim.
 
+## Fourth optimization: the call tax (return forwarding, raw-bound tests)
+
+With calls in registers and helpers int-first, the remaining per-call
+costs were ownership traffic the program never observes: `return n`
+did an `incref` plus an epilogue `decref` on the same pointer (net
+zero, two calls), and every loop-bound test (`n < 2`, `i < 5000000`)
+boxed its constant (`int_new`), borrowed both sides, then decref'd
+both (six calls per test). Two contained changes, both
+semantics-preserving:
+
+- **Return-local forwarding.** `return <local>` moves the slot's owned
+  reference into the return slot instead of incref-then-decrefing the
+  same pointer. The slot waits as borrowed immortal `None`, so the
+  shared epilogue still sees a valid pointer and its `decref` stays a
+  no-op. Net refcount effect is zero either way (one ref moves); the
+  win is two fewer calls on every such return (`fib` base cases,
+  `ident`, anywhere a function hands back a local).
+- **Ordering against a raw bound.** `<local> <op> <int>` (all four of
+  `<`, `<=`, `>`, `>=`, exact-`int` constants only — `True` is excluded
+  by an exact-type test) goes to a new leaf helper `obj_<op>_imm`
+  that takes the bound as a raw i64 in `rsi` and borrows the slot
+  pointer directly: no `int_new` box, no right-side `decref`, and no
+  eval-`incref`/release pair on the left (the slot keeps its reference
+  throughout; the helper only reads the tag and payload, or aborts).
+  Non-int-like left sides abort `TypeError`, exactly like the boxed
+  form with an int right side (sequences need a same-tag partner;
+  strs/dicts/ranges fail the numeric path there). Every loop-bound
+  test in the corpus takes this path.
+
+What was tried and what moved:
+
+- Arity-check specialization was re-measured before dismissing, as
+  required — and dismissed again, this time with evidence. Hand-editing
+  the generated `callnull` to delete just `cmp r10d, 1; jne` slowed it
+  ~29% on a pinned core, while replacing those 10 bytes with 10 `nop`
+  bytes timed identically to base. The check's execution cost is nil
+  (one compare plus one never-taken branch); the deltas are fetch
+  layout, not work. Same verdict as before, now measured.
+- The last-argument shortcut (leave the final arg in `rax` instead of
+  round-tripping through a temp) measured exactly flat on `fib30`
+  (hand-patch, pinned core, 9 rounds: identical medians) and was
+  dropped — fewer memory ops that all hit L1 anyway.
+- The frameless-leaf fast path was rejected on analysis: slots must
+  live somewhere addressable across helper calls, functions containing
+  `try` need a real `rbp` (the unwinder restores the recorded
+  `rbp`/`rsp` directly), and the saving is three instructions per
+  call — not worth reworking every slot address in the emitter.
+- Epilogue `decref` specialization landed halfway: forwarded slots
+  provably hold immortal `None` at `.Lret`, so their epilogue `decref`
+  is a no-op — but the call itself stays, because the epilogue is
+  shared by all return paths. Params are owned heap and never
+  skippable. Only a per-return-site epilogue could remove the call,
+  which is code bloat, not a fast path.
+- A note on method: the `callnull` loop on this machine proved
+  pathologically layout-sensitive (byte shifts with identical execution
+  swing it ±30% on a fetch-limited core), so every attribution above
+  was re-checked with hand-edited assemblies (single-feature deltas)
+  and zero-cost `nop` controls, then confirmed with medians over
+  interleaved pinned-core rounds — not just best-of-N.
+
+Result on this machine (i5-14600KF, CPython 3.14.4, best of 5,
+same machine state for both columns — base measured with the slice
+stashed, opt with it applied):
+
+| Program | ELF before (s) | ELF after (s) | Ratio before → after |
+|---|---|---|---|
+| `fib30.py` | 0.063 | 0.045 | 1.17x → 0.84x |
+| `callnull.py` | 0.111 | 0.072 | 0.47x → 0.30x |
+| `callargs4.py` | 0.159 | 0.138 | 0.72x → 0.63x |
+| `sum10m.py` | 0.253 | 0.210 | 0.53x → 0.44x |
+| `dictlookup.py` | 0.176 | 0.150 | 0.92x → 0.74x |
+
+`fib30` crossed into ELF-faster (the ≤1.1x target, by margin); every
+call-heavy and loop-test program moved with it, because the second
+change fires on every `<local> <op> <int>` test, not just calls.
+`sum10m` moved too (its loop bound is `i < 10000000`) — no user calls
+at all, pure test traffic removed. Nothing regressed: the two changes
+delete provably net-zero calls and shrink every path they touch. (An
+earlier same-author run on a pre-`read_file` tree measured larger
+absolute deltas with the same pattern; the table above is the
+same-state rerun on current `main`, kept because fetch layout makes
+absolute bests drift day to day — relative movement is the signal.)
+
 ## Discriminating programs
 
 The second batch of programs isolates one cost each, so the next
