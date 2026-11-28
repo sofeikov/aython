@@ -35,6 +35,14 @@ fails below N accepted files, which is the CI regression floor.
 | annotations / decorated `def` | 45 |
 | `async def`, classes, misc | 16 |
 
+## 2026-11-28: docstrings skipped (+4, floor 22)
+
+Bare string-literal statements are skipped at all five layers
+(frontend, codegen, sexp, parser, emitter). 22/637 files accepted
+(3.5%). The `bare expression` blocker is gone; the wall is now
+`def` argument defaults (152), then `import` (second-order counts
+pending the re-scan).
+
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
