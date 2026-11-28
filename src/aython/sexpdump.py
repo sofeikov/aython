@@ -17,6 +17,18 @@ still diff clean. The one intentional over-refusal shared here is
 whether they decode to ASCII; the reference refuses any literal whose
 decoded value is non-ASCII).
 
+Annotations are parsed and discarded: the canonical sexp has no
+annotation nodes. A valued ``x: T = v`` spells ``(assign ...)``
+exactly like ``x = v``, and ``def`` params/returns spell the bare
+names, because the sexp spells the program's runtime behavior and
+annotations never affect it. (CPython evaluates module-level and
+``def``-time annotations, but the subset defines no annotation
+semantics — ignoring them is leniency, not divergence.) A bare
+``x: T`` binds nothing, so it spells no line at all; the assembly
+printer skips it the same way, keeping both outputs line-aligned.
+Only plain-``Name`` targets are admitted; annotated tuple, subscript,
+and attribute targets are refused on both sides.
+
 Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
 ``except``)::
 
@@ -206,7 +218,8 @@ def dump_source(source: str, filename: str) -> list[str]:
         filename: Name used in syntax-error line numbers only.
 
     Returns:
-        One sexp string per top-level statement.
+        One sexp string per top-level statement (bare ``x: T``
+        annotations spell no line and are dropped).
 
     Raises:
         SexpError: On the first refusal with its line number.
@@ -217,7 +230,12 @@ def dump_source(source: str, filename: str) -> list[str]:
         raise _bad_token(exc.lineno or 1) from exc
     lines = source.splitlines()
     dumper = _Dumper(lines)
-    return [dumper.statement(node, 0) for node in tree.body]
+    out: list[str] = []
+    for node in tree.body:
+        rendered = dumper.statement(node, 0)
+        if rendered is not None:
+            out.append(rendered)
+    return out
 
 
 class _Dumper:
@@ -271,7 +289,7 @@ class _Dumper:
                 return idx + 1
         return after_lineno
 
-    def statement(self, node: ast.stmt, depth: int) -> str:
+    def statement(self, node: ast.stmt, depth: int) -> str | None:
         """Render one statement node as a sexp string.
 
         Args:
@@ -279,7 +297,8 @@ class _Dumper:
             depth: Function-nesting depth (``def`` only at zero).
 
         Returns:
-            The canonical sexp for the statement.
+            The canonical sexp for the statement, or None for a bare
+            ``x: T`` annotation, which binds nothing and spells no line.
 
         Raises:
             SexpError: On any shape outside the syntactic subset.
@@ -287,6 +306,8 @@ class _Dumper:
         line = getattr(node, "lineno", 1)
         if isinstance(node, ast.Assign):
             return self._assign(node)
+        if isinstance(node, ast.AnnAssign):
+            return self._annassign(node)
         if isinstance(node, ast.AugAssign):
             return self._augassign(node)
         if isinstance(node, ast.Expr):
@@ -325,9 +346,10 @@ class _Dumper:
             depth: Function-nesting depth for the statements.
 
         Returns:
-            The inline block sexp.
+            The inline block sexp (bare ``x: T`` lines contribute
+            nothing; an all-annotation block spells ``(block)``).
         """
-        inner = " ".join(self.statement(stmt, depth) for stmt in stmts)
+        inner = " ".join(s for s in (self.statement(stmt, depth) for stmt in stmts) if s is not None)
         if inner:
             return f"(block {inner})"
         return "(block)"
@@ -377,6 +399,31 @@ class _Dumper:
                 names.append(f"(name {element.id})")
             return f"(tuple {' '.join(names)})"
         raise _unsupported(line)
+
+    def _annassign(self, node: ast.AnnAssign) -> str | None:
+        """Render an annotated assignment, dropping the annotation.
+
+        A valued ``x: T = v`` spells ``(assign ...)`` exactly like
+        ``x = v``; a bare ``x: T`` binds nothing and spells no line.
+
+        Args:
+            node: The ``AnnAssign`` node; only a plain-``Name`` target
+                is admitted.
+
+        Returns:
+            The ``(assign ...)`` sexp, or None for a bare annotation.
+
+        Raises:
+            SexpError: On any non-name target.
+        """
+        line = node.lineno
+        target = node.target
+        if not isinstance(target, ast.Name):
+            raise _unsupported(line)
+        if node.value is None:
+            return None
+        value = self.expr(node.value)
+        return f"(assign (name {target.id}) {value})"
 
     def _augassign(self, node: ast.AugAssign) -> str:
         """Render an augmented assignment.
@@ -488,7 +535,8 @@ class _Dumper:
 
         Raises:
             SexpError: On nested defs, decorators, defaults, varargs,
-                keyword-only args, or annotations.
+                or keyword-only args. Parameter and return annotations
+                are parsed and ignored (never evaluated).
         """
         line = node.lineno
         if depth != 0:
@@ -503,12 +551,8 @@ class _Dumper:
             raise _unsupported(line)
         if node.args.defaults or node.args.kw_defaults:
             raise _unsupported(line)
-        if node.returns is not None:
-            raise _unsupported(line)
         params: list[str] = []
         for arg in node.args.args:
-            if arg.annotation is not None:
-                raise _unsupported(line)
             params.append(arg.arg)
         body = self._block(node.body, depth + 1)
         return f"(def {node.name} ({' '.join(params)}) {body})"

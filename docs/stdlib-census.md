@@ -43,6 +43,15 @@ Bare string-literal statements are skipped at all five layers
 `def` argument defaults (152), then `import` (second-order counts
 pending the re-scan).
 
+## 2026-11-28: annotations ignored (+1, floor 23)
+
+Parameter, return, and variable annotations are parsed and ignored
+(never evaluated, never stored); `x: T = v` lowers exactly as `x = v`.
+23/637 files accepted (3.6%). The re-scan shows the expected
+second-order movement: `import` jumps to 309 as files behind the two
+fallen walls reach it, defaults tick to 157, and `class definition`
+emerges (13) — the deep wall, now visible.
+
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;

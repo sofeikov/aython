@@ -108,7 +108,19 @@ and `postfix` (so `-2**2` is `-4` while `(-2)**2` is `4`), spelling
 id 4. The tokenizer never fuses stars, so `**` is two adjacent
 single-`*` `OP` tokens and `**=` is `*` plus an adjacent two-byte `*=`;
 `2 * * 3` stays two multiplies (refused, like CPython) because the
-second star must start where the first ends.
+second star must start where the first ends. Annotations landed after
+slice 3 the same way: each `:` type (one per parameter, one after
+`->`, one in `AnnAssign`) parses a single `.Pexpr` and discards it,
+so only subset-shaped annotations are admitted and no new sexp node
+exists — a valued `x: T = v` spells `(assign ...)` exactly like
+`x = v`, and a bare `x: T` spells no line at all. The bare form
+returns a `-1` skip sentinel from `.Pstmt`; all three statement
+collectors (top-level, indented suite, same-line suite — the last
+spelling an empty `(block)`) advance the cursor without pushing. The
+`-`/`>` of `->` are two adjacent single-byte `OP` tokens, checked
+like `**` adjacency; annotated tuple/subscript targets stay
+`unsupported`. `parser/emit.s` is unaffected: no new sexp shape
+exists, so `emitdiff.sh` still passes unmodified.
 
 ## Slice 5 (done)
 

@@ -14,7 +14,9 @@ tuple-of-names unpacked per element), ``try``/``except``/``finally`` (no
 ``else``, no ``as`` bindings; bare ``raise`` only re-raising inside an
 ``except`` body), ``raise <Kind>`` (or ``Kind(...)``),
 ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
-with positional args and ``return``, and ``Expr``
+with positional args and ``return`` (parameter, return, and variable
+annotations are parsed and ignored — never evaluated, never stored),
+and ``Expr``
 holding a ``Call`` (or a bare ``str`` literal, which is a docstring
 and is skipped silently). Supported expressions:
 int/float/bool/None constants, ASCII-only ``str`` literals, ``List``,
@@ -166,6 +168,8 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
     """
     if isinstance(node, ast.Assign):
         _check_assign(node, variables, funcs, scope)
+    elif isinstance(node, ast.AnnAssign):
+        _check_annassign(node, variables, funcs, scope)
     elif isinstance(node, ast.AugAssign):
         _check_augassign(node, variables, funcs, scope)
     elif isinstance(node, ast.Expr):
@@ -244,6 +248,39 @@ def _check_assign(node: ast.Assign, variables: list[str], funcs: dict[str, list[
     else:
         raise _unsupported(f"assignment target {type(target).__name__}")
     check_expr(node.value, variables, funcs, scope)
+
+
+def _check_annassign(node: ast.AnnAssign, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate an annotated assignment (``x: T`` or ``x: T = v``).
+
+    Annotations are parsed and ignored: the annotation expression is
+    never evaluated and never validated, so even names or shapes the
+    subset would otherwise refuse may appear there. (CPython evaluates
+    module-level and ``def``-time annotations, but the subset has no
+    annotation semantics — ignoring them is leniency, not divergence,
+    since annotations never affect runtime behavior.) A bare ``x: T``
+    is a no-op: it binds nothing and reserves no slot, so a later read
+    still reports use-before-assignment. A valued ``x: T = v`` behaves
+    exactly like ``x = v``.
+
+    Args:
+        node: The ``AnnAssign`` node; only a plain-``Name`` target is
+            admitted.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating the value expression.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On any non-name target (annotated tuple,
+            subscript, and attribute targets stay refused).
+    """
+    target = node.target
+    if not isinstance(target, ast.Name) or not isinstance(target.ctx, ast.Store):
+        raise _unsupported("annotated assignment target (plain name only)")
+    if node.value is None:
+        return
+    check_expr(node.value, variables, funcs, scope)
+    _remember(variables, target.id)
 
 
 def _check_unpack_target(node: ast.Tuple) -> list[str]:
@@ -1092,7 +1129,8 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
 
     Raises:
         FrontendError: On async defs, decorators, defaults, ``*args``,
-            keyword-only args, annotations, or duplicate definitions.
+            keyword-only args, or duplicate definitions. Parameter and
+            return annotations are parsed and ignored (never evaluated).
     """
     if isinstance(node, ast.AsyncFunctionDef):
         raise _unsupported("async def")
@@ -1104,11 +1142,6 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
         raise _unsupported("keyword-only def arguments")
     if node.args.defaults or node.args.kw_defaults:
         raise _unsupported("def argument defaults")
-    if node.returns is not None:
-        raise _unsupported("def return annotation")
-    for arg in node.args.args:
-        if arg.annotation is not None:
-            raise _unsupported("def argument annotation")
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
     if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):

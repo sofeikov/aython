@@ -632,7 +632,7 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
     """Emit code for one validated statement.
 
     Args:
-        node: ``Assign``, ``AugAssign``, ``Expr``-of-call, bare-``str``
+        node: ``Assign``, ``AnnAssign`` (valued only), ``AugAssign``, ``Expr``-of-call, bare-``str``
             docstring (skipped silently), ``If``,
             ``While``, ``For``, ``Try``, ``Raise``, or ``Return``.
         frame: Frame layout for slots and temps.
@@ -655,6 +655,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
             return _emit_assign_unpack(names, node.value, node, frame, depth)
         if isinstance(target, ast.Subscript):
             return _emit_assign_subscript(target, node.value, node, frame, depth)
+    elif isinstance(node, ast.AnnAssign):
+        return _emit_annassign(node, frame, depth)
     elif isinstance(node, ast.Delete):
         return _emit_delete(node, frame, depth)
     elif isinstance(node, ast.AugAssign):
@@ -813,6 +815,29 @@ def _emit_assign_unpack(names: list[str], value: ast.expr, node: ast.stmt, frame
         f"call {RUNTIME_DECREF}  # (every element was increfed out of it already)",
     ]
     return lines
+
+
+def _emit_annassign(node: ast.AnnAssign, frame: Frame, depth: int) -> list[str]:
+    """Emit an annotated assignment, ignoring the annotation.
+
+    A valued ``x: T = v`` lowers exactly like ``x = v`` (the frontend
+    validated the target and the value; the annotation was never
+    evaluated). A bare ``x: T`` binds nothing, so it emits no code at
+    all — not even a slot init, which the prologue already covers.
+
+    Args:
+        node: Validated ``AnnAssign`` with a plain-``Name`` target.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for this statement.
+
+    Returns:
+        Assembly lines performing the assignment, or nothing for a
+        bare annotation.
+    """
+    if node.value is None:
+        return []
+    assert isinstance(node.target, ast.Name)
+    return _emit_assign_name(node.target.id, node.value, node, frame, depth)
 
 
 def _emit_delete(node: ast.Delete, frame: Frame, depth: int) -> list[str]:
