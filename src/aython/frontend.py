@@ -15,12 +15,12 @@ tuple-of-names unpacked per element), ``try``/``except`` (no ``else`` or
 ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
 with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
-int/bool/None constants, ASCII-only ``str`` literals, ``List``,
+int/float/bool/None constants, ASCII-only ``str`` literals, ``List``,
 ``Tuple``, and ``Dict`` displays, list/dict comprehensions with one
 ``for`` plus optional ``if`` filters (desugared to ``for`` +
 ``append``/setitem), ``f"..."`` strings with plain ``{expr}``
 interpolation over int/str/bool/None (no conversions or format specs),
-``BinOp`` (``+ - * // %``), ``UnaryOp``
+``BinOp`` (``+ - * / // %``), ``UnaryOp``
 (``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``), ``Subscript`` loads and slices,
@@ -28,9 +28,6 @@ single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
 ``zip``/``reversed``, methods
 (``str``: ``split``/``join``/``find``/``replace``/``strip``;
-``Name`` loads, and calls to ``print``/``len``/``range``/``sorted``/
-``min``/``max``/``sum``/``abs``/``enumerate``/``zip``/``reversed``,
-methods (``str``: ``split``/``join``/``find``/``replace``/``strip``;
 ``list``: ``append``/``extend``/``pop``/``remove``; ``dict``:
 ``get``/``pop``/``keys``/``values``/``items``/``update``/
 ``setdefault``) or to a user-defined function.
@@ -431,11 +428,13 @@ def _check_constant(node: ast.Constant) -> None:
     """Validate a literal constant.
 
     Args:
-        node: The ``Constant`` node; only int/bool/None are admitted,
-            and ints must fit the boxed i64 model.
+        node: The ``Constant`` node; int/bool/None/float/str are admitted.
+            Ints must fit the boxed i64 model; floats are boxed as IEEE-754
+            doubles exactly as parsed (``1e400`` parses to inf, which the
+            runtime prints and computes with, like CPython).
 
     Raises:
-        FrontendError: On str/float/bytes literals or out-of-range ints.
+        FrontendError: On bytes literals or out-of-range ints.
     """
     value = node.value
     if value is None or isinstance(value, bool):
@@ -449,7 +448,7 @@ def _check_constant(node: ast.Constant) -> None:
             raise _unsupported("non-ascii str literal (bytes == chars only)")
         return
     if isinstance(value, float):
-        raise _unsupported("float literal")
+        return
     raise _unsupported(f"literal {type(value).__name__}")
 
 
@@ -479,7 +478,11 @@ def _check_name_load(node: ast.Name, variables: list[str], scope: list[str] | No
 
 
 def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a binary operation (``+ - * // %`` only).
+    """Validate a binary operation (``+ - * / // %`` only).
+
+    True division (``/``) always yields a float, like CPython (``7 / 2``
+    is ``3.5``); the runtime promotes mixed int/float operands and aborts
+    ``ZeroDivisionError`` on a zero divisor.
 
     Args:
         node: The ``BinOp`` node whose operands are checked recursively.
@@ -487,9 +490,9 @@ def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[st
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On division, power, bitwise, or other operators.
+        FrontendError: On power, bitwise, or other operators.
     """
-    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)):
+    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
         raise _unsupported(f"binary operator {type(node.op).__name__}")
     check_expr(node.left, variables, funcs, scope)
     check_expr(node.right, variables, funcs, scope)

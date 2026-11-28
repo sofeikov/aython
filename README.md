@@ -16,7 +16,7 @@ uv sync
 
 ## Write a program
 
-Straight lines plus branches, loops, calls, iteration, unpacking, exceptions, deletion, and program I/O: assignment (including `a, b = ...` unpacking, `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, tuples, strings, dicts (keys), and `range(...)` (targets may unpack: `for k, v in pairs:`), `try`/`except` (named kinds, bare, or `Exception`; no `else`, `finally`, or `as`), `raise <Kind>` (or `Kind(...)`), `del d[k]` / `del a[i]`, top-level `def` with positional args and `return`, `print`, `len`, `read_file(path)` (whole file as `str`), `argv()` (process args as list of `str`), `exit(n)` (exit status), `sorted`/`min`/`max`/`sum`/`abs`/`enumerate`/`zip`/`reversed` (iterable forms only), methods (`str`: `split`/`join`/`find`/`replace`/`strip`; `list`: `append`/`extend`/`pop`/`remove`; `dict`: `get`/`pop`/`keys`/`values`/`items`/`update`/`setdefault`). Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, tuples, dicts (`{"k": v}`), list/dict comprehensions with one `for` plus `if` filters, `f"..."` with plain `{expr}` over int/str/bool/None, `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons (string ordering by bytes, list/tuple lexicographic, dict ordering aborts `TypeError`; equality, `is`/`is not`, `in`/`not in`), `a[i]`, `a[lo:hi:step]` slices, `len(...)`, `range(...)`, `x and y` / `x or y` chains (short-circuiting, deciding operand), calls. No imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
+Straight lines plus branches, loops, calls, iteration, unpacking, exceptions, deletion, and program I/O: assignment (including `a, b = ...` unpacking, `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, tuples, strings, dicts (keys), and `range(...)` (targets may unpack: `for k, v in pairs:`), `try`/`except` (named kinds, bare, or `Exception`; no `else`, `finally`, or `as`), `raise <Kind>` (or `Kind(...)`), `del d[k]` / `del a[i]`, top-level `def` with positional args and `return`, `print`, `len`, `read_file(path)` (whole file as `str`), `argv()` (process args as list of `str`), `exit(n)` (exit status), `sorted`/`min`/`max`/`sum`/`abs`/`enumerate`/`zip`/`reversed` (iterable forms only), methods (`str`: `split`/`join`/`find`/`replace`/`strip`; `list`: `append`/`extend`/`pop`/`remove`; `dict`: `get`/`pop`/`keys`/`values`/`items`/`update`/`setdefault`). Expressions: ints, floats, `True`/`False`/`None`, ASCII strings, lists, tuples, dicts (`{"k": v}`), list/dict comprehensions with one `for` plus `if` filters, `f"..."` with plain `{expr}` over int/str/bool/None, `+ - * / // %` (Python floor semantics; `/` always yields a float; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons (string ordering by bytes, list/tuple lexicographic, dict ordering aborts `TypeError`; equality, `is`/`is not`, `in`/`not in`), `a[i]`, `a[lo:hi:step]` slices, `len(...)`, `range(...)`, `x and y` / `x or y` chains (short-circuiting, deciding operand), calls. No imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
 
 ```python
 # demo.py
@@ -53,6 +53,8 @@ Integers are boxed signed 64-bit. Overflow aborts instead of growing a bigint. S
 ```python
 x = 4611686018427387904 * 4   # aborts: aython: OverflowError (CPython prints 18446744073709551616)
 ```
+
+Floats are boxed IEEE-754 doubles with full CPython semantics: mixed int/float arithmetic promotes (`7 / 2` is `3.5`), `//` and `%` follow CPython exactly (including `inf // 1.0` is `nan`), comparisons across int and float are exact, and printing is shortest-round-trip `repr` (byte-identical on every finite double, plus `inf`/`-inf`/`nan`). `int()`/`float()` conversions are refused, and `/=`, `//=`, `%=`, `**` are outside the subset.
 
 ## Run it
 
@@ -116,7 +118,7 @@ $ uv run aython run oops.py   # where oops.py is: x = 1 // 0
 
 ## Limits (MVP)
 
-No first-class functions, no slice stores. Integers never exceed 64 bits. Strings are ASCII-only. Methods on the wrong receiver abort `TypeError` (CPython raises `AttributeError` there); Explicit `pop`/`del` indices count from the end like loads. `enumerate`/`zip`/`reversed` materialize fresh lists (not iterators); `f"..."` spells only int/str/bool/None (other types abort `TypeError`); `min`/`max` take iterable form only; `sorted` takes one iterable with no key/reverse; `zip` takes exactly two iterables; dict ordering aborts `TypeError`. Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
+The corpus lives in `tests/mvp/` — 54 runnable programs, 34 runtime-failure cases (27 `error`, 7 `abort`), 29 refusal cases.
 
 ## Layout
 
