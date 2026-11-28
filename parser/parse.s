@@ -794,6 +794,12 @@ s_handler:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(handler"  # handler head
 s_raise:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(raise"  # raise head
+s_import:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(import"  # import head
+s_from:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(from"  # from-import head
+s_as:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(as"  # alias head
 s_binop:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(binop"  # binop head
 s_unary:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -953,7 +959,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # ===== slice 3: recursive-descent parser plus canonical sexp printer =====
 .text  # back to executable code (the .bss block above is data)
 # Node layout (bump-allocated in the arena, 8-byte aligned):
-# +0  tag  : u64 node kind (1 BLOCK .. 46 DSTAR, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
+# +0  tag  : u64 node kind (1 BLOCK .. 49 FROM, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
 #            low 32 = source line of the leading token
 # +16 nch  : u64 child count
 # +24 ch[] : u64 child pointers (nch entries); leaves carry text
@@ -1209,12 +1215,12 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov edx, 6  # six bytes
     call .Ptok_is  # rax = 1 for an import
     test eax, eax  # "import"?
-    jnz .Pstmt_unsup  # yes: recognized but refused
+    jnz .Pimport  # yes: parse the module list
     lea rsi, [rip + k_from]  # compare against "from"
     mov edx, 4  # four bytes
     call .Ptok_is  # rax = 1 for a from-import
     test eax, eax  # "from"?
-    jnz .Pstmt_unsup  # yes: recognized but refused
+    jnz .Pfrom  # yes: parse the from-import
     lea rsi, [rip + k_assert]  # compare against "assert"
     mov edx, 6  # six bytes
     call .Ptok_is  # rax = 1 for an assertion
@@ -6150,6 +6156,199 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back up the chain with 0 (rdx untouched)
+.Pimport:  # "import" at rdi: one or more plain module aliases
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # r13 keeps the temp-stack mark
+    push r14  # r14 keeps the current alias node
+    push r15  # r15d keeps the statement mode (0 = import)
+    call .Ptmp_mark  # rax = temp depth for the aliases
+    mov r13, rax  # r13 = mark for the alias pointers
+    xor r15d, r15d  # r15d = 0: plain import (star is junk here)
+    lea rbx, [rdi + 32]  # rbx = cursor past "import"
+    jmp .Pial_loop  # parse the alias list
+.Pfrom:  # "from" at rdi: a plain module plus plain import names
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # r13 keeps the temp-stack mark
+    push r14  # r14 keeps the current alias node
+    push r15  # r15d keeps the statement mode (1 = from)
+    call .Ptmp_mark  # rax = temp depth for the module plus aliases
+    mov r13, rax  # r13 = mark for the collected pointers
+    mov r15d, 1  # r15d = 1: from-import (star is refused here)
+    lea rbx, [rdi + 32]  # rbx = cursor past "from"
+    cmp qword ptr [rbx], 4  # OP kind (a leading dot)?
+    jne .Pf_modname  # no: a module name must follow
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pf_modname  # no: a module name must follow
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2e  # "." dot (relative import)?
+    je .Pial_unsup  # yes: relative imports are refused
+.Pf_modname:  # module name at rbx
+    cmp qword ptr [rbx], 1  # NAME kind?
+    jne .Pial_bad  # no: junk where the module goes
+    call .Pi_name  # rax = module NAME leaf (rbx survives)
+    mov r14, rax  # r14 keeps the module leaf
+    add rbx, 32  # rbx = cursor past the module
+    mov rdi, r14  # rdi = module leaf to collect
+    call .Ptmp_push  # stash it as the first FROM child
+    cmp qword ptr [rbx], 4  # OP kind (a dotted module)?
+    jne .Pf_keyword  # no: the "import" keyword must follow
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pf_keyword  # no: the "import" keyword must follow
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2e  # "." dot?
+    je .Pial_unsup  # yes: dotted modules are refused
+.Pf_keyword:  # "import" keyword at rbx
+    cmp qword ptr [rbx], 1  # NAME kind?
+    jne .Pial_bad  # no: junk where "import" goes
+    mov rdi, rbx  # rdi = candidate token
+    lea rsi, [rip + k_import]  # compare against "import"
+    mov edx, 6  # six bytes
+    call .Ptok_is  # rax = 1 for the keyword (rdi survives)
+    test eax, eax  # "import"?
+    jz .Pial_bad  # no: junk where "import" goes
+    add rbx, 32  # rbx = cursor past "import"
+    jmp .Pial_loop  # parse the alias list
+.Pial_loop:  # one alias at rbx: a NAME, maybe "as NAME"
+    cmp qword ptr [rbx], 1  # NAME kind?
+    jne .Pial_noname  # no: dot, star, or junk
+    call .Pi_name  # rax = NAME leaf (rbx survives)
+    mov r14, rax  # r14 keeps the alias leaf
+    add rbx, 32  # rbx = cursor past the name
+    cmp qword ptr [rbx], 1  # NAME kind (maybe "as")?
+    jne .Pial_push  # no: a bare alias
+    mov rdi, rbx  # rdi = candidate token
+    lea rsi, [rip + k_as]  # compare against "as"
+    mov edx, 2  # two bytes
+    call .Ptok_is  # rax = 1 for "as" (rdi survives)
+    test eax, eax  # "as"?
+    jz .Pial_push  # no: a bare alias
+    add rbx, 32  # rbx = cursor past "as"
+    cmp qword ptr [rbx], 1  # NAME kind?
+    jne .Pial_bad  # no: junk where the local name goes
+    push r14  # stash the module leaf across the build
+    call .Pi_name  # rax = local NAME leaf (rbx survives)
+    push rax  # stash the local leaf across the allocation
+    mov esi, [r14 + 8]  # esi = module line (low half of info)
+    mov rdi, 47  # rdi = tag AS
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = AS node (clobbers rdi/rsi/rdx/rcx only)
+    pop rcx  # rcx = local name leaf
+    mov [rax + 32], rcx  # child 1 = local name
+    pop rcx  # rcx = module name leaf
+    mov [rax + 24], rcx  # child 0 = module name
+    mov r14, rax  # r14 = AS node
+    add rbx, 32  # rbx = cursor past the local name
+.Pial_push:  # alias complete in r14
+    mov rdi, r14  # rdi = alias node to collect
+    call .Ptmp_push  # stash it above the mark
+    cmp qword ptr [rbx], 5  # NEWLINE kind?
+    je .Pial_done  # yes: the statement ends here
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pial_bad  # no: junk after the alias
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pial_bad  # no: junk after the alias
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x2c  # "," comma?
+    je .Pial_comma  # yes: another alias follows
+    cmp al, 0x2e  # "." dot?
+    je .Pial_unsup  # yes: dotted names are refused
+    cmp al, 0x2a  # "*" star?
+    jne .Pial_bad  # no: junk after the alias
+    test r15d, r15d  # from-import mode?
+    jnz .Pial_unsup  # yes: "from m import *" is refused
+    jmp .Pial_bad  # no: a star opens no plain import
+.Pial_comma:  # "," at rbx: another alias follows
+    add rbx, 32  # rbx = cursor past ","
+    jmp .Pial_loop  # parse it
+.Pial_noname:  # no NAME at rbx: dot, star, or junk
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pial_bad  # no: NEWLINE, EOF, or a literal starts nothing here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pial_bad  # no: junk where the alias goes
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x2e  # "." dot?
+    je .Pial_unsup  # yes: dotted or relative imports are refused
+    cmp al, 0x2a  # "*" star?
+    jne .Pial_bad  # no: junk where the alias goes
+    test r15d, r15d  # from-import mode?
+    jnz .Pial_unsup  # yes: "from m import *" is refused
+    jmp .Pial_bad  # no: a star opens no plain import
+.Pial_done:  # NEWLINE at rbx: wrap the collected children
+    mov rax, [rip + tmp_off]  # rax = depth now
+    sub rax, r13  # rax = child count (module plus aliases, or aliases)
+    mov r14, rax  # r14 = count for the node
+    mov rdi, r13  # rdi = mark
+    xor esi, esi  # rsi = index 0
+    call .Ptmp_get  # rax = first child (leaf: regs survive)
+    mov esi, [rax + 8]  # esi = first-child line (low half of info)
+    test r15d, r15d  # from-import mode?
+    jz .Pial_is_import  # no: an IMPORT node
+    mov rdi, 49  # rdi = tag FROM
+    jmp .Pial_alloc  # share the allocation
+.Pial_is_import:  # plain-import mode: an IMPORT node
+    mov rdi, 48  # rdi = tag IMPORT
+.Pial_alloc:  # rdi = tag, rsi = line, r14 = count
+    xor edx, edx  # rdx = aux 0
+    mov rcx, r14  # rcx = child count
+    call .Palloc  # rax = node (clobbers rdi/rsi/rdx/rcx only)
+    mov r15, rax  # r15 keeps the node across .Ptmp_get calls
+    xor r14d, r14d  # r14 = fill index (the node itself holds the count)
+.Pial_fill:  # copy one pointer per pass
+    cmp r14, [r15 + 16]  # index past the children?
+    jae .Pial_filled  # no: every slot filled
+    mov rdi, r13  # rdi = mark
+    mov rsi, r14  # rsi = index
+    call .Ptmp_get  # rax = child node (leaf: regs survive)
+    mov [r15 + 24 + r14*8], rax  # child[index] = child
+    inc r14  # next slot
+    jmp .Pial_fill  # fill it
+.Pial_filled:  # statement node complete
+    mov rdi, r13  # rdi = mark
+    call .Ptmp_reset  # forget the temp pointers
+    mov rax, r15  # rax = node
+    add rbx, 32  # rbx = cursor past NEWLINE
+    mov rdx, rbx  # rdx = cursor past NEWLINE
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the IMPORT/FROM node
+.Pial_unsup:  # a refused import shape at rbx
+    mov rdx, rbx  # rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    jmp .Pfail_unsup  # refuse with "unsupported"
+.Pial_bad:  # junk in the import at rbx
+    mov rdx, rbx  # rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    jmp .Pfail_bad  # refuse with "bad token"
+.Pi_name:  # build a NAME leaf for the token at rbx: rax = node
+    mov eax, [rbx + 8]  # eax = name line (low half of info)
+    mov rsi, rax  # rsi = line for the NAME node
+    mov rdi, 14  # rdi = tag NAME
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (pointer, length)
+    call .Palloc  # rax = NAME node (rbx survives: callee-saved)
+    mov rcx, [rbx + 24]  # rcx = name text pointer
+    mov [rax + 24], rcx  # child 0 = text pointer
+    mov rcx, [rbx + 16]  # rcx = name text length
+    mov [rax + 32], rcx  # child 1 = text length
+    ret  # back to the alias parser with the leaf
 .Pfstring:  # parse an f-string at rdi (rdi = "f" NAME token)
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
@@ -6850,7 +7049,13 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_kwarg  # yes: a **kwargs param
     cmp rax, 46  # DSTAR tag?
     je .Ppr_dstar  # yes: a ** unpacking
-    ud2  # unreachable: the parser only builds tags 1..46
+    cmp rax, 47  # AS tag?
+    je .Ppr_as  # yes: an import alias
+    cmp rax, 48  # IMPORT tag?
+    je .Ppr_import  # yes: an import statement
+    cmp rax, 49  # FROM tag?
+    je .Ppr_from  # yes: a from-import statement
+    ud2  # unreachable: the parser only builds tags 1..49
 .Ppr_name:  # a NAME leaf: "(name TEXT)"
     lea rsi, [rip + s_name]  # "(name " with the trailing space
     call .Pemit_c  # write the head
@@ -7453,6 +7658,42 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     xor r13d, r13d  # r13 = first child index
     mov r14, [rbx + 16]  # r14 = child count
     call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_import:  # "(import ALIAS...)"
+    lea rsi, [rip + s_import]  # "(import" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_from:  # "(from (name MOD) ALIAS...)"
+    lea rsi, [rip + s_from]  # "(from" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_as:  # "(as MOD LOCAL)"
+    lea rsi, [rip + s_as]  # "(as" head
+    call .Pemit_c  # write the head
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    mov rax, [rbx + 24]  # rax = child 0 (module NAME leaf)
+    mov rsi, [rax + 24]  # rsi = module text pointer
+    mov rdx, [rax + 32]  # rdx = module text length
+    call .Pemit  # write the module bytes
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    mov rax, [rbx + 32]  # rax = child 1 (local NAME leaf)
+    mov rsi, [rax + 24]  # rsi = local text pointer
+    mov rdx, [rax + 32]  # rdx = local text length
+    call .Pemit  # write the local bytes
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
     jmp .Pprint_out  # done with this node

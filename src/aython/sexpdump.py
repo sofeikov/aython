@@ -50,6 +50,14 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     A tuple handler spells its kinds as a ``(tuple ...)`` of ``(name
     ...)`` leaves (``(tuple)`` when empty), mirroring expression tuples.
     (raise <Kind>)  (raise <Kind> <args>)
+    (import <alias> ...)         alias: (name <mod>) | (as <mod> <local>)
+    (from (name <mod>) <alias> ...)   alias: (name <f>) | (as <f> <local>)
+
+    Dotted module names (``import a.b``), relative imports (``from .
+    import x``), and star imports (``from m import *``) are refused on
+    both sides with ``unsupported``; parenthesized name lists
+    (``from m import (a, b)``) are refused on both sides with ``bad
+    token``. The sexp spells only plain single-name imports.
 
     (num <digits>)  (float <text>)  (str "<escaped>")
     (name <id>)  (bool True|False)  (none)
@@ -330,6 +338,10 @@ class _Dumper:
             return self._for(node, depth)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return self._def(node, depth)
+        if isinstance(node, ast.Import):
+            return self._import(node)
+        if isinstance(node, ast.ImportFrom):
+            return self._from(node)
         if isinstance(node, ast.Return):
             if depth == 0:
                 raise _unsupported(line)
@@ -597,6 +609,62 @@ class _Dumper:
             params.append(f"(kwarg (name {node.args.kwarg.arg}))")
         body = self._block(node.body, depth + 1)
         return f"(def {node.name} ({' '.join(params)}) {body})"
+
+    def _import(self, node: ast.Import) -> str:
+        """Render an ``import m [, n [as l]]`` statement.
+
+        Args:
+            node: The ``Import`` node with one or more aliases.
+
+        Returns:
+            The ``(import ...)`` sexp with one child per alias.
+
+        Raises:
+            SexpError: On dotted module names or dotted aliases.
+        """
+        line = node.lineno
+        parts: list[str] = []
+        for alias in node.names:
+            if "." in alias.name or (alias.asname is not None and "." in alias.asname):
+                raise _unsupported(line)
+            if alias.asname is not None:
+                parts.append(f"(as {alias.name} {alias.asname})")
+            else:
+                parts.append(f"(name {alias.name})")
+        return f"(import {' '.join(parts)})"
+
+    def _from(self, node: ast.ImportFrom) -> str:
+        """Render a ``from m import f [as g]`` statement.
+
+        Args:
+            node: The ``ImportFrom`` node with a plain module and names.
+
+        Returns:
+            The ``(from (name <mod>) ...)`` sexp with one child per name.
+
+        Raises:
+            SexpError: On relative imports, dotted modules, star
+                imports, dotted names (``unsupported``), or
+                parenthesized lists (``bad token``).
+        """
+        line = node.lineno
+        if node.level != 0 or node.module is None:
+            raise _unsupported(line)
+        if "." in node.module:
+            raise _unsupported(line)
+        if "(" in self._segment(node):
+            raise _bad_token(line)
+        parts = [f"(name {node.module})"]
+        for alias in node.names:
+            if alias.name == "*":
+                raise _unsupported(line)
+            if "." in alias.name or (alias.asname is not None and "." in alias.asname):
+                raise _unsupported(line)
+            if alias.asname is not None:
+                parts.append(f"(as {alias.name} {alias.asname})")
+            else:
+                parts.append(f"(name {alias.name})")
+        return f"(from {' '.join(parts)})"
 
     def _delete(self, node: ast.Delete) -> str:
         """Render ``del d[k]`` (single index only).

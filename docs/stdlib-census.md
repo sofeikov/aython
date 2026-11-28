@@ -61,6 +61,18 @@ owned pos-list plus keyword dict). Accepted stays 23/637 (3.6%):
 the 200+ freed files pile onto the `import` wall, now 491 — the
 next slice. Second-order blockers surfacing: `except` kinds (4),
 `except`-`as` (3), `try`-`else` (3), positional-only params (20).
+
+## 2026-11-28: imports (+2, floor 25)
+
+Sibling-module flattening (`import m`, `from m import f [as g]`,
+per-module `__name__`): top-level defs gain an `m__` prefix, module
+statements execute at the import point, from-imports bind locals.
+25/637 files accepted (3.9%): the move is small by construction
+(closure rule — an importing file counts only if its siblings also
+pass), and the wall is now precise: missing C-extension/stdlib
+modules (`_abc`, `sys`, `_io`, `_ast`, `_types`), relative imports
+(24), dotted imports (7), in-function imports (6). `class`
+definition (13) is the next wall after imports.
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
@@ -70,5 +82,5 @@ updates this page and bumps the CI floor.
 ## CI
 
 `.github/workflows/ci.yml` runs the census with the current floor
-(`--min-accepted 18`). The floor moves up with the slices above; the
+(`--min-accepted 25`). The floor moves up with the slices above; the
 report itself is regenerated, never committed.
