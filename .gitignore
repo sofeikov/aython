@@ -9,3 +9,6 @@ dist/
 .DS_Store
 .prog.elf
 *.s.gen
+*.leak.s
+*.leak.o
+*.leak.elf

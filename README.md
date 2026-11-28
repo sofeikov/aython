@@ -88,7 +88,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-The corpus lives in `tests/mvp/` — 51 runnable programs, 33 runtime-failure cases (26 `error`, 7 `abort`), 28 refusal cases.
+The corpus lives in `tests/mvp/` — 55 runnable programs, 35 runtime-failure cases (27 `error`, 8 `abort`), 29 refusal cases.
 
 ## Time it against CPython
 
@@ -118,7 +118,7 @@ $ uv run aython run oops.py   # where oops.py is: x = 1 // 0
 
 ## Limits (MVP)
 
-The corpus lives in `tests/mvp/` — 54 runnable programs, 34 runtime-failure cases (27 `error`, 7 `abort`), 29 refusal cases.
+No first-class functions, no slice stores. Integers never exceed 64 bits. Strings are ASCII-only. Methods on the wrong receiver abort `TypeError` (CPython raises `AttributeError` there); Explicit `pop`/`del` indices count from the end like loads. `enumerate`/`zip`/`reversed` materialize fresh lists (not iterators); `f"..."` spells only int/str/bool/None (other types abort `TypeError`); `min`/`max` take iterable form only; `sorted` takes one iterable with no key/reverse; `zip` takes exactly two iterables; dict ordering aborts `TypeError`. No `int()`/`float()` conversions. NaN hashes to 0 (CPython uses a nondeterministic pointer hash instead; observably equivalent since `nan != nan`). Reference cycles leak instead of being collected. These are documented in the design doc under Non-goals and Later.
 
 ## Layout
 

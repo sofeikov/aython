@@ -129,10 +129,13 @@ small_ints:  # base of the cache; entry i holds value i - 5
 # ------------------------------------------------------------------ bss
 .section .bss  # zeroed writable section for globals
 .p2align 3  # align next global to 8 bytes
+.globl arena_base  # make arena_base visible to probe harnesses
 arena_base:  # start address of memory arena
     .skip 8  # reserve 8 bytes for arena base
+.globl arena_ptr  # make arena_ptr visible to probe harnesses
 arena_ptr:  # current bump pointer of arena
     .skip 8  # reserve 8 bytes for arena cursor
+.globl arena_end  # make arena_end visible to probe harnesses
 arena_end:  # end limit of memory arena
     .skip 8  # reserve 8 bytes for arena end
 free_int_head:  # head of free 24-byte int objects
@@ -480,6 +483,20 @@ alloc_raw:  # entry for raw bump allocator, rdi size
     ja abort_memory  # abort MemoryError if past the end
     mov [rip + arena_ptr], rcx  # save new cursor back to arena
     ret  # return fresh address in rax
+
+# ---- internal: arena_used -------------------------------------------
+# Input: none. Output: rax = arena bytes consumed since mmap.
+# Lets the leak probe compare usage across runs: calling main_main
+# twice must not move the bump pointer when every header recycles
+# through the free lists (buffers leak by design, so probe programs
+# stay header-only). Read-only: touches no allocator state.
+.p2align 4  # align function to 16 bytes
+.globl arena_used  # make arena_used visible to probe harnesses
+.type arena_used, @function  # declare arena_used as function
+arena_used:  # entry for arena usage query, no inputs
+    mov rax, [rip + arena_ptr]  # rax gets current arena cursor
+    sub rax, [rip + arena_base]  # rax drops the base, leaving bytes used
+    ret  # return byte count in rax
 
 # ---- internal: write_all --------------------------------------------
 # Input: rdi = fd, rsi = buf, rdx = len. Loops until all bytes written.
