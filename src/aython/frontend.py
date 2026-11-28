@@ -8,7 +8,7 @@ Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
 unpacking, or ``a[i]`` target, single target only), ``AugAssign``
 (``+=``/``-=``/``*=`` on a ``Name``), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
-``for`` loops over lists, tuples, strings, dicts, and ranges (no
+``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
 tuple-of-names unpacked per element), ``try``/``except`` (no ``else`` or
 ``finally``, no ``as`` bindings), ``raise <Kind>`` (or ``Kind(...)``),
@@ -16,19 +16,21 @@ tuple-of-names unpacked per element), ``try``/``except`` (no ``else`` or
 with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
 int/float/bool/None constants, ASCII-only ``str`` literals, ``List``,
-``Tuple``, and ``Dict`` displays, list/dict comprehensions with one
+``Tuple``, ``Dict``, and ``Set`` displays, list/dict comprehensions with one
 ``for`` plus optional ``if`` filters (desugared to ``for`` +
 ``append``/setitem), ``f"..."`` strings with plain ``{expr}``
 interpolation over int/str/bool/None (no conversions or format specs),
-``BinOp`` (``+ - * / // %``), ``UnaryOp``
+``BinOp`` (``+ - * / // %``; ``-`` on two sets is the difference),
+``UnaryOp``
 (``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
-``in``/``not in``), ``Subscript`` loads and slices,
+``in``/``not in``; set ordering is the subset test), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
-``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
+``write_file``/``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
 ``zip``/``reversed``, methods
 (``str``: ``split``/``join``/``find``/``replace``/``strip``;
-``list``: ``append``/``extend``/``pop``/``remove``; ``dict``:
+``list``: ``append``/``extend``/``pop``/``remove``;
+``set``: ``add``/``remove``/``discard``/``pop``; ``dict``:
 ``get``/``pop``/``keys``/``values``/``items``/``update``/
 ``setdefault``) or to a user-defined function.
 """
@@ -406,7 +408,8 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
     elif isinstance(node, ast.FormattedValue):
         raise _unsupported("f-string placeholder outside f-string")
     elif isinstance(node, ast.Set):
-        raise _unsupported("set literal")
+        for element in node.elts:
+            check_expr(element, variables, funcs, scope)
     elif isinstance(node, ast.Tuple):
         for element in node.elts:
             check_expr(element, variables, funcs, scope)
@@ -635,18 +638,18 @@ def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict
 
 
 def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a call to print/len/range/read_file/argv/exit, everyday builtins, methods, or a user function.
+    """Validate a call to print/len/range/read_file/write_file/argv/exit, everyday builtins, methods, or a user function.
 
     Arity is checked at runtime (the callee compares the passed count
     and aborts ``TypeError``), so this only validates that every
     argument is a supported expression. Method calls accept any
     receiver type here; a method on the wrong kind of object aborts
     ``TypeError`` at runtime, like calling ``"s".append`` would.
-    Everyday builtins (``sorted``/``min``/``max``/``sum``/``abs``/
-    ``enumerate``/``zip``/``reversed``) take only positional arguments;
-    keyword forms are refused like all other calls, and multi-arg
-    ``min``/``max`` plus ``sorted`` key/reverse are refused (iterable
-    form only, documented).
+    Set operators ``|``/``&``/``^`` never reach this check: they parse
+    as ``BinOp`` with ``BitOr``/``BitAnd``/``BitXor``, which
+    ``_check_binop`` refuses, so set union/intersection stay refused
+    with a message naming the operator. Set difference reuses ``-``,
+    which ``_check_binop`` already admits and the runtime dispatches.
 
     Args:
         node: The ``Call`` node; keyword arguments are never admitted.
@@ -679,6 +682,12 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
         if len(node.args) != 1:
             raise _unsupported("read_file arity (exactly one argument)")
         check_expr(node.args[0], variables, funcs, scope)
+        return
+    if isinstance(func, ast.Name) and func.id == "write_file":
+        if len(node.args) != 2:
+            raise _unsupported("write_file arity (exactly two arguments)")
+        for argument in node.args:
+            check_expr(argument, variables, funcs, scope)
         return
     if isinstance(func, ast.Name) and func.id == "argv":
         if node.args:
@@ -733,12 +742,17 @@ BUILTIN_ARITIES: dict[str, tuple[int, int]] = {
 # Method names with their admitted positional-argument counts, as
 # (minimum, maximum) pairs. Receivers are untyped here (any object may
 # carry any method name); the runtime aborts ``TypeError`` on a wrong
-# receiver, matching the existing ``append`` behavior.
+# receiver, matching the existing ``append`` behavior. Set ``pop`` takes
+# no arguments while list/dict ``pop`` takes up to two: the frontend
+# admits the union (0-2) and the runtime aborts a set pop with arguments,
+# like CPython.
 METHOD_ARITIES: dict[str, tuple[int, int]] = {
     "append": (1, 1),
     "extend": (1, 1),
     "pop": (0, 2),
     "remove": (1, 1),
+    "add": (1, 1),
+    "discard": (1, 1),
     "split": (0, 1),
     "join": (1, 1),
     "find": (1, 3),
@@ -997,7 +1011,7 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
             raise _unsupported("def argument annotation")
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
-    if node.name in ("print", "len", "range", "read_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
+    if node.name in ("print", "len", "range", "read_file", "write_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
         raise _unsupported(f"def {node.name} (builtin name)")
     funcs[node.name] = [arg.arg for arg in node.args.args]
 

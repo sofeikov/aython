@@ -100,6 +100,11 @@ class Env:
         strs: String variables mapped to their exact byte length.
         dicts: Dict variables mapped to (length, set of present keys
             over int/str values).
+        sets: Set variables mapped to their exact contents (small
+            ints, bools, floats, None, and int tuples only, so every
+            order-observable operation stays deterministic on both
+            sides; strings are excluded because CPython randomizes
+            their hashes per run).
         funcs: Defined functions mapped to parameter counts.
     """
 
@@ -109,6 +114,7 @@ class Env:
     tuples: dict[str, int] = field(default_factory=dict)
     strs: dict[str, int] = field(default_factory=dict)
     dicts: dict[str, tuple[int, set]] = field(default_factory=dict)
+    sets: dict[str, set] = field(default_factory=dict)
     funcs: dict[str, int] = field(default_factory=dict)
 
 
@@ -339,6 +345,9 @@ class Fuzzer:
         if len(env.dicts) >= 2 and roll < 0.16:
             names = sorted(env.dicts)
             return f"{names[0]} {r.choice(['==', '!='])} {names[1]}"
+        if len(env.sets) >= 2 and roll < 0.20:
+            names = sorted(env.sets)
+            return f"{names[0]} {r.choice(['==', '!=', '<', '<=', '>', '>='])} {names[1]}"
         if env.tuples and roll < 0.24:
             names = sorted(env.tuples)
             a = r.choice(names + [self.tuple_literal(env)])
@@ -402,6 +411,8 @@ class Fuzzer:
             options.append("str")
         if env.dicts:
             options.append("dict")
+        if env.sets:
+            options.append("set")
         if r.random() < 0.3:
             options.append("range")
         if not options:
@@ -433,6 +444,14 @@ class Fuzzer:
             pool += [str(r.randint(0, 19)), repr(r.choice(STR_LITERALS))]
             needle = r.choice(pool)
             return f"{needle} {op} {name}"
+        if kind == "set":
+            name = r.choice(sorted(env.sets))
+            cur = env.sets[name]
+            if cur and r.random() < 0.7:
+                needle = self._set_text(r.choice(sorted(cur, key=repr)))
+            else:
+                needle, _ = self._set_value()
+            return f"{needle} {op} {name}"
         lo = r.randint(0, 5)
         hi = lo + r.randint(0, 5)
         # NOTE: integral floats in ranges diverge (3.0 in range(0,5) is
@@ -456,7 +475,7 @@ class Fuzzer:
         """
         r = self.rng
         op = r.choice(["is", "is not"])
-        objs: list[str] = sorted(env.lists) + sorted(env.tuples)
+        objs: list[str] = sorted(env.lists) + sorted(env.tuples) + sorted(env.sets)
         objs += sorted(env.dicts) + sorted(env.strs)
         roll = r.random()
         if objs and roll < 0.5:
@@ -513,6 +532,8 @@ class Fuzzer:
             choices.append("str")
         if env.dicts:
             choices.append("dict")
+        if env.sets:
+            choices.append("set")
         if r.random() < 0.2:
             choices.append("const")
         if r.random() < 0.1:
@@ -535,6 +556,9 @@ class Fuzzer:
             return repr(r.choice(STR_LITERALS))
         if kind == "dict":
             name = r.choice(sorted(env.dicts))
+            return name if r.random() < 0.7 else f"len({name})"
+        if kind == "set":
+            name = r.choice(sorted(env.sets))
             return name if r.random() < 0.7 else f"len({name})"
         if kind == "range":
             lo = r.randint(0, 5)
@@ -568,7 +592,7 @@ class Fuzzer:
             Source lines for the statement.
         """
         r = self.rng
-        kinds = ["assign", "fassign", "print", "listop", "strop", "dictop", "tupleop", "builtinop", "comp", "io"]
+        kinds = ["assign", "fassign", "print", "listop", "strop", "dictop", "tupleop", "builtinop", "comp", "io", "setop"]
         if nest > 0 and not in_loop:
             kinds.append("if")
             kinds.append("try")
@@ -588,6 +612,8 @@ class Fuzzer:
             return self.strop(env, scope)
         if kind == "dictop":
             return self.dictop(env, scope)
+        if kind == "setop":
+            return self.setop(env, scope)
         if kind == "tupleop":
             return self.tupleop(env, scope)
         if kind == "builtinop":
@@ -656,7 +682,7 @@ class Fuzzer:
             env.ints.remove(target)
         return f"{target} = {value}"
 
-    def snapshot(self, env: Env) -> tuple[list[str], list[str], dict[str, int], dict[str, int], dict[str, int], dict[str, tuple[int, set]]]:
+    def snapshot(self, env: Env) -> tuple[list[str], list[str], dict[str, int], dict[str, int], dict[str, int], dict[str, tuple[int, set]], dict[str, set]]:
         """Copy the readable pool for branch-local restoration.
 
         Args:
@@ -672,9 +698,10 @@ class Fuzzer:
             dict(env.tuples),
             dict(env.strs),
             {k: (n, set(ks)) for k, (n, ks) in env.dicts.items()},
+            {k: set(vs) for k, vs in env.sets.items()},
         )
 
-    def restore(self, env: Env, snap: tuple[list[str], list[str], dict[str, int], dict[str, int], dict[str, int], dict[str, tuple[int, set]]]) -> None:
+    def restore(self, env: Env, snap: tuple[list[str], list[str], dict[str, int], dict[str, int], dict[str, int], dict[str, tuple[int, set]], dict[str, set]]) -> None:
         """Restore the readable pool, dropping branch-born names.
 
         Slots created inside the branch keep existing (the frontend
@@ -687,7 +714,7 @@ class Fuzzer:
             env: Tracked names to restore in place.
             snap: Snapshot taken before the branch.
         """
-        ints, floats, lists, tuples, strs, dicts = snap
+        ints, floats, lists, tuples, strs, dicts, sets = snap
         env.ints[:] = ints
         env.floats[:] = floats
         env.lists.clear()
@@ -698,6 +725,8 @@ class Fuzzer:
         env.strs.update(strs)
         env.dicts.clear()
         env.dicts.update({k: (n, set(ks)) for k, (n, ks) in dicts.items()})
+        env.sets.clear()
+        env.sets.update({k: set(vs) for k, vs in sets.items()})
 
     def listop(self, env: Env, scope: list[str] | None) -> list[str]:
         """Render a list display, append, store, load, pop, remove, extend, del, or length print.
@@ -1044,6 +1073,157 @@ class Fuzzer:
             return [f"print(({needle} {neg} {name}))"]
         return [f"print(len({name}))"]
 
+    def _set_text(self, value: object) -> str:
+        """Render a tracked set element back to source text.
+
+        Args:
+            value: An int, bool, float, None, or tuple thereof, drawn
+                from the generator pool below.
+
+        Returns:
+            Source spelling of the value (``1e400`` for infinity, which
+            has no ``repr`` literal spelling).
+        """
+        if value is True:
+            return "True"
+        if value is False:
+            return "False"
+        if value is None:
+            return "None"
+        if isinstance(value, float):
+            if value == float("inf"):
+                return "1e400"
+            if value == float("-inf"):
+                return "-1e400"
+            return repr(value)
+        if isinstance(value, tuple):
+            inner = ", ".join(self._set_text(item) for item in value)
+            return f"({inner},)" if len(value) == 1 else f"({inner})"
+        return str(value)
+
+    def _set_value(self) -> tuple[str, object]:
+        """Draw one random set element as (source text, value).
+
+        The pool stays inside deterministic-hash types (ints, bools, a
+        few floats, None, small int tuples), so every order-observable
+        operation matches CPython exactly. Strings are excluded: their
+        hashes are randomized per CPython run.
+
+        Returns:
+            The element spelling plus its Python value for tracking.
+        """
+        r = self.rng
+        pick = r.random()
+        if pick < 0.6:
+            value: object = r.randint(-5, 20)
+        elif pick < 0.7:
+            value = r.choice([True, False])
+        elif pick < 0.8:
+            value = r.choice([1.5, -2.5, 0.5, float("inf")])
+        elif pick < 0.85:
+            value = None
+        else:
+            value = (r.randint(0, 5), r.randint(0, 5))
+        return self._set_text(value), value
+
+    def _set_ints_only(self, values: set) -> bool:
+        """Decide whether every member is int-like (int or bool).
+
+        ``sorted``/``min``/``max``/``sum`` are only generated over such
+        sets, keeping the results (and their kinds) obviously sound;
+        floats and tuples still get ``print``/``in``/``len`` coverage.
+
+        Args:
+            values: Tracked contents of one set variable.
+
+        Returns:
+            True when every member is an int or a bool.
+        """
+        return all(type(v) is int or type(v) is bool for v in values)
+
+    def setop(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render a set display, mutation, query, or derived set.
+
+        Membership is tracked exactly with a real Python set, so every
+        ``in``/``==``/subset verdict, length, and pop target is known.
+        ``pop`` only fires on singletons (the result is deterministic
+        there and the statement form drops it); ``remove`` only fires on
+        present members, while ``discard`` takes anything. Difference
+        assigns a fresh tracked set. Order-observable output (``print``
+        of the set itself) only ever covers deterministic-hash members.
+
+        Args:
+            env: Tracked names with exact set contents; updated in place.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One or two source lines.
+        """
+        r = self.rng
+        if not env.sets or r.random() < 0.4:
+            name = self.fresh("e")
+            vals = [self._set_value() for _ in range(r.randint(0, 4))]
+            env.sets[name] = {value for _, value in vals}
+            if scope is not None:
+                scope.append(name)
+            elts = ", ".join(text for text, _ in vals)
+            # `{}` is a dict display, never a set: spell an empty set as
+            # a difference instead, so the value always has set type.
+            return [f"{name} = {{{elts}}}" if elts else f"{name} = {{0}} - {{0}}"]
+        name = r.choice(sorted(env.sets))
+        cur = env.sets[name]
+        choices = ["add", "discard", "remove", "pop", "len", "contains", "eq", "subset", "diff", "print"]
+        if cur and self._set_ints_only(cur):
+            choices += ["sorted", "minmax", "sum"]
+        op = r.choice(choices)
+        if op == "add":
+            text, value = self._set_value()
+            cur.add(value)
+            return [f"{name}.add({text})"]
+        if op == "discard":
+            if cur and r.random() < 0.7:
+                value = r.choice(sorted(cur, key=repr))
+            else:
+                _, value = self._set_value()
+            cur.discard(value)
+            return [f"{name}.discard({self._set_text(value)})"]
+        if op == "remove" and cur:
+            value = r.choice(sorted(cur, key=repr))
+            cur.remove(value)
+            return [f"{name}.remove({self._set_text(value)})"]
+        if op == "pop" and len(cur) == 1:
+            cur.pop()
+            return [f"{name}.pop()"]
+        if op == "contains":
+            if cur and r.random() < 0.7:
+                value = r.choice(sorted(cur, key=repr))
+            else:
+                _, value = self._set_value()
+            probe = r.choice(["in", "not in"])
+            return [f"print(({self._set_text(value)} {probe} {name}))"]
+        if op == "eq" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            return [f"print(({name} {r.choice(['==', '!='])} {other}))"]
+        if op == "subset" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            return [f"print(({name} {r.choice(['<', '<=', '>', '>='])} {other}))"]
+        if op == "diff" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur) - env.sets[other]
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name} - {other}"]
+        if op == "print":
+            return [f"print({name})"]
+        if op == "sorted":
+            return [f"print(sorted({name}))"]
+        if op == "minmax":
+            return [f"print({r.choice(['min', 'max'])}({name}))"]
+        if op == "sum":
+            return [f"print(sum({name}))"]
+        return [f"print(len({name}))"]
+
     def sound_iterable(self, env: Env) -> tuple[str, str]:
         """Render one small bounded iterable with its element kind.
 
@@ -1353,7 +1533,7 @@ class Fuzzer:
             Source lines for the loop.
         """
         r = self.rng
-        kind = r.choice(["list", "str", "range", "dict", "tuple", "enumerate", "zip", "reversed"])
+        kind = r.choice(["list", "str", "range", "dict", "tuple", "enumerate", "zip", "reversed", "set"])
         if kind == "list":
             elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
             iterable = f"[{elts}]"
@@ -1406,6 +1586,10 @@ class Fuzzer:
                 hi = lo + r.randint(0, 5)
                 iterable = f"reversed(range({lo}, {hi}))"
                 elem = "int"
+        elif kind == "set":
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+            iterable = "{" + elts + "}" if elts else "{0} - {0}"
+            elem = "int"
         else:
             lo = r.randint(0, 5)
             hi = lo + r.randint(0, 5)

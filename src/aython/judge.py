@@ -201,19 +201,20 @@ def run_elf(elf_path: Path, argv: list[str] | None = None) -> tuple[bytes, bytes
     return run_capture([str(elf_path)] + list(argv or []), ELF_TIMEOUT_S)
 
 
-# Calls the frontend refuses to compile (``read_file``/``argv`` have no
-# CPython builtin), detected so the oracle can shim them in.
-SHIM_CALL_RE = re.compile(r"\b(argv|read_file)\s*\(")
+# Calls the frontend refuses to compile (``read_file``/``write_file``/
+# ``argv`` have no CPython builtin), detected so the oracle can shim them in.
+SHIM_CALL_RE = re.compile(r"\b(argv|read_file|write_file)\s*\(")
 
 # Driver for corpus files needing the shim: resets ``sys.argv`` to the
 # source plus extras (``-c`` would otherwise leave ``-c`` at [0]), then
-# installs ``argv``/``read_file`` builtins with ELF-matching semantics
-# and execs the source under its own path for tracebacks.
+# installs ``argv``/``read_file``/``write_file`` builtins with ELF-matching
+# semantics and execs the source under its own path for tracebacks.
 SHIM_DRIVER = (
     "import sys,builtins;"
     "sys.argv=[sys.argv[1]]+sys.argv[2:];"
     "builtins.argv=lambda: list(sys.argv);"
     "builtins.read_file=lambda p: open(p).read();"
+    "builtins.write_file=lambda p,d: open(p,'w').write(d);"
     "_src=sys.argv[0];"
     "exec(compile(open(_src,encoding='utf-8').read(),_src,'exec'))"
 )
