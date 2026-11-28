@@ -2061,7 +2061,27 @@ obj_lt_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
     je .Lltimm_compute  # int payload compares directly below
     lea rcx, [rip + type_bool]  # True/False carry int payloads too
     cmp rax, rcx  # compare tag against bool
-    jne abort_type  # anything else is unorderable against an int, like CPython
+    jne .Lltimm_float  # float left: exactness lives in the generic path
+.Lltimm_float:  # float left: box the bound, delegate to generic
+    push rbp  # frame for the two calls below (3 pushes keep 16-alignment)
+    mov rbp, rsp  # anchor the frame
+    push rbx  # save borrowed-left holder
+    push r12  # save bound holder
+    mov rbx, rdi  # park borrowed left (no calls ran yet)
+    mov rdi, rsi  # arg = raw bound
+    call int_new  # rax = owned boxed bound
+    mov r12, rax  # park owned bound across the compare
+    mov rsi, rax  # arg2 = boxed bound (helper borrows it)
+    mov rdi, rbx  # arg1 = borrowed left
+    call obj_lt  # exact generic compare, owned immortal bool out
+    mov rbx, rax  # park owned bool (decref below clobbers rax)
+    mov rdi, r12  # arg = owned bound to release
+    call aython_decref  # drop it (no-op on cached small ints)
+    mov rax, rbx  # return the owned bool
+    pop r12  # restore bound holder
+    pop rbx  # restore left holder
+    pop rbp  # restore caller frame
+    ret  # return owned bool in rax
 .Lltimm_compute:  # left int-like: payload against the raw bound
     cmp qword ptr [rdi + 16], rsi  # left payload vs bound
     jl .Limm_true  # less means True
@@ -2076,7 +2096,27 @@ obj_le_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
     je .Lleimm_compute  # int payload compares directly below
     lea rcx, [rip + type_bool]  # True/False carry int payloads too
     cmp rax, rcx  # compare tag against bool
-    jne abort_type  # anything else is unorderable against an int, like CPython
+    jne .Lleimm_float  # float left: exactness lives in the generic path
+.Lleimm_float:  # float left: box the bound, delegate to generic
+    push rbp  # frame for the two calls below (3 pushes keep 16-alignment)
+    mov rbp, rsp  # anchor the frame
+    push rbx  # save borrowed-left holder
+    push r12  # save bound holder
+    mov rbx, rdi  # park borrowed left (no calls ran yet)
+    mov rdi, rsi  # arg = raw bound
+    call int_new  # rax = owned boxed bound
+    mov r12, rax  # park owned bound across the compare
+    mov rsi, rax  # arg2 = boxed bound (helper borrows it)
+    mov rdi, rbx  # arg1 = borrowed left
+    call obj_le  # exact generic compare, owned immortal bool out
+    mov rbx, rax  # park owned bool (decref below clobbers rax)
+    mov rdi, r12  # arg = owned bound to release
+    call aython_decref  # drop it (no-op on cached small ints)
+    mov rax, rbx  # return the owned bool
+    pop r12  # restore bound holder
+    pop rbx  # restore left holder
+    pop rbp  # restore caller frame
+    ret  # return owned bool in rax
 .Lleimm_compute:  # left int-like: payload against the raw bound
     cmp qword ptr [rdi + 16], rsi  # left payload vs bound
     jle .Limm_true  # less-or-equal means True
@@ -2091,7 +2131,27 @@ obj_gt_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
     je .Lgtimm_compute  # int payload compares directly below
     lea rcx, [rip + type_bool]  # True/False carry int payloads too
     cmp rax, rcx  # compare tag against bool
-    jne abort_type  # anything else is unorderable against an int, like CPython
+    jne .Lgtimm_float  # float left: exactness lives in the generic path
+.Lgtimm_float:  # float left: box the bound, delegate to generic
+    push rbp  # frame for the two calls below (3 pushes keep 16-alignment)
+    mov rbp, rsp  # anchor the frame
+    push rbx  # save borrowed-left holder
+    push r12  # save bound holder
+    mov rbx, rdi  # park borrowed left (no calls ran yet)
+    mov rdi, rsi  # arg = raw bound
+    call int_new  # rax = owned boxed bound
+    mov r12, rax  # park owned bound across the compare
+    mov rsi, rax  # arg2 = boxed bound (helper borrows it)
+    mov rdi, rbx  # arg1 = borrowed left
+    call obj_gt  # exact generic compare, owned immortal bool out
+    mov rbx, rax  # park owned bool (decref below clobbers rax)
+    mov rdi, r12  # arg = owned bound to release
+    call aython_decref  # drop it (no-op on cached small ints)
+    mov rax, rbx  # return the owned bool
+    pop r12  # restore bound holder
+    pop rbx  # restore left holder
+    pop rbp  # restore caller frame
+    ret  # return owned bool in rax
 .Lgtimm_compute:  # left int-like: payload against the raw bound
     cmp qword ptr [rdi + 16], rsi  # left payload vs bound
     jg .Limm_true  # greater means True
@@ -2106,7 +2166,27 @@ obj_ge_imm:  # entry: rdi = borrowed object, rsi = raw i64 bound
     je .Lgeimm_compute  # int payload compares directly below
     lea rcx, [rip + type_bool]  # True/False carry int payloads too
     cmp rax, rcx  # compare tag against bool
-    jne abort_type  # anything else is unorderable against an int, like CPython
+    jne .Lgeimm_float  # float left: exactness lives in the generic path
+.Lgeimm_float:  # float left: box the bound, delegate to generic
+    push rbp  # frame for the two calls below (3 pushes keep 16-alignment)
+    mov rbp, rsp  # anchor the frame
+    push rbx  # save borrowed-left holder
+    push r12  # save bound holder
+    mov rbx, rdi  # park borrowed left (no calls ran yet)
+    mov rdi, rsi  # arg = raw bound
+    call int_new  # rax = owned boxed bound
+    mov r12, rax  # park owned bound across the compare
+    mov rsi, rax  # arg2 = boxed bound (helper borrows it)
+    mov rdi, rbx  # arg1 = borrowed left
+    call obj_ge  # exact generic compare, owned immortal bool out
+    mov rbx, rax  # park owned bool (decref below clobbers rax)
+    mov rdi, r12  # arg = owned bound to release
+    call aython_decref  # drop it (no-op on cached small ints)
+    mov rax, rbx  # return the owned bool
+    pop r12  # restore bound holder
+    pop rbx  # restore left holder
+    pop rbp  # restore caller frame
+    ret  # return owned bool in rax
 .Lgeimm_compute:  # left int-like: payload against the raw bound
     cmp qword ptr [rdi + 16], rsi  # left payload vs bound
     jge .Limm_true  # greater-or-equal means True
@@ -2638,17 +2718,32 @@ contains_dict:  # dict path: hash the needle, then probe
     jz contains_false  # empty bucket: absent
     jmp contains_true  # key present
 contains_range:  # range path: arithmetic, no allocation
+    cmp qword ptr [r12 + 16], 0  # empty range?
+    je contains_false  # nothing is in an empty range
     mov rax, [rbx + 8]  # rax = needle tag at offset 8
     lea rcx, [rip + type_int]  # int tag?
     cmp rax, rcx  # compare needle tag against int
     je contains_range_have  # plain int needle, read its value
     lea rcx, [rip + type_bool]  # True/False count as 1/0
     cmp rax, rcx  # compare needle tag against bool
-    jne contains_false  # non-int needles are absent, like CPython
+    je contains_range_have  # bool needle, read its payload below
+    lea rcx, [rip + type_float]  # float tag?
+    cmp rax, rcx  # compare needle tag against float
+    jne contains_false  # non-numeric needles are absent, like CPython
+    # Float needle: present iff integral (CPython: 3.0 in range(5) hits,
+    # 3.5 does not). Truncate toward zero and round-trip: equality means
+    # integral *and* in i64 range (out-of-range converts to INT64_MIN
+    # and never round-trips; NaN takes the unordered branch below).
+    movsd xmm0, [rbx + 16]  # xmm0 = needle payload
+    cvttsd2si r13, xmm0  # r13 = truncated value (or INT64_MIN)
+    cvtsi2sd xmm1, r13  # xmm1 = truncated value back in f64
+    ucomisd xmm1, xmm0  # round-trip equal?
+    jp contains_false  # NaN is never in any range, like CPython
+    jne contains_false  # fractional (or out-of-range) floats are absent
+    jmp contains_range_valued  # r13 already holds the exact value
 contains_range_have:  # needle is int-like
-    cmp qword ptr [r12 + 16], 0  # empty range?
-    je contains_false  # nothing is in an empty range
     mov r13, [rbx + 16]  # r13 = needle value
+contains_range_valued:  # r13 holds the exact needle value; bounds below
     mov r14, [r12 + 24]  # r14 = start value
     mov r15, [r12 + 32]  # r15 = step value
     cmp r15, 0  # which way does this range run?

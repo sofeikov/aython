@@ -1,0 +1,18 @@
+# mvp: pass
+x = 1.5
+print(x < 2)
+print(x > 2)
+print(x <= 1)
+print(x >= 2)
+print(2.0 < 3)
+print(-0.5 >= -1)
+print(True < 1.5)
+print(2 > False)
+print(3.0 in range(5))
+print(3.5 in range(5))
+print(1e300 in range(5))
+print(-0.0 in range(5))
+print(4.0 in range(2, 10, 3))
+print(5.0 in range(2, 10, 3))
+print(2.0 in range(0))
+print(True in range(5))
