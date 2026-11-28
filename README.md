@@ -16,7 +16,7 @@ uv sync
 
 ## Write a program
 
-Straight lines plus branches, loops, calls, and iteration: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts (keys), and `range(...)`, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, dicts (`{"k": v}`), `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi]` slices, `len(...)`, `range(...)`, calls. No `and`/`or`, no imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
+Straight lines plus branches, loops, calls, iteration, and exceptions: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts (keys), and `range(...)`, `try`/`except` (named kinds, bare, or `Exception`; no `else`, `finally`, or `as`), `raise <Kind>` (or `Kind(...)`), top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`. Expressions: ints, `True`/`False`/`None`, ASCII strings, lists, dicts (`{"k": v}`), `+ - * // %` (Python floor semantics; `+` concats and `*` repeats sequences), unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi]` slices, `len(...)`, `range(...)`, calls. No `and`/`or`, no imports. Function bodies see only params and their own locals — no globals, no closures, no nested `def`.
 
 ```python
 # demo.py
@@ -42,6 +42,10 @@ for w in ["go", "yo"]:
     print(w + "!")       # go! / yo!
 for i in range(2, 8, 2):
     print(i)             # 2 4 6
+try:
+    print(1 // 0)
+except ZeroDivisionError:
+    print("caught")      # caught
 ```
 
 Integers are boxed signed 64-bit. Overflow aborts instead of growing a bigint:
@@ -69,6 +73,7 @@ uv run aython run demo.py
 # 2
 # 4
 # 6
+# caught
 ```
 
 This writes `demo.s.gen`, `demo.o`, `demo.elf` next to the source, then executes the ELF. Exit status is the program's: `0` on success, `1` on a runtime failure.
@@ -81,7 +86,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 31 runnable programs, 12 runtime-failure cases, 10 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
+`check` builds each file, runs the ELF and `python3` on the same source, and compares. The corpus lives in `tests/mvp/` — 34 runnable programs, 14 runtime-failure cases, 13 refusal cases. Each file carries its expectation in a `# mvp:` marker (`pass`, `error:<Kind>`, `abort:<Kind>`, `reject:<substr>`).
 
 ## Time it against CPython
 

@@ -98,6 +98,16 @@ free_range_hdr:  # head of free 48-byte range headers
     .skip 8  # reserve 8 bytes for range header free list
 print_depth:  # nesting depth guard for printing
     .skip 8  # reserve 8 bytes for print depth
+exc_depth:  # active try-handler count (0 means uncaught aborts exit)
+    .skip 8  # reserve 8 bytes for handler depth
+exc_kind:  # kind id of the in-flight exception (1..9, see below)
+    .skip 8  # reserve 8 bytes for the propagated kind
+exc_stack_rbp:  # saved frame bases, one per active try (max 64)
+    .skip 512  # reserve 64 qwords for saved rbp values
+exc_stack_rsp:  # saved stack pointers, one per active try (max 64)
+    .skip 512  # reserve 64 qwords for saved rsp values
+exc_stack_rip:  # handler addresses, one per active try (max 64)
+    .skip 512  # reserve 64 qwords for handler rips
 
 # --------------------------------------------------------------- rodata
 .section .rodata  # read-only bytes for messages
@@ -200,41 +210,159 @@ abort_msg:  # shared abort entry point
     syscall  # exit process with status 1
     ud2  # trap in case exit ever returns
 abort_type:  # entry for TypeError abort
-    lea rdi, [rip + msg_type]  # rdi points to TypeError message
-    mov rsi, msg_type_end - msg_type  # rsi gets TypeError message length
-    jmp abort_msg  # jump to shared write plus exit
+    mov eax, 1  # kind 1 = TypeError (see exc kinds below)
+    jmp exc_check  # unwind to a handler if any, else exit below
 abort_index:  # entry for IndexError abort
-    lea rdi, [rip + msg_index]  # rdi points to IndexError message
-    mov rsi, msg_index_end - msg_index  # rsi gets IndexError message length
-    jmp abort_msg  # jump to shared write plus exit
+    mov eax, 2  # kind 2 = IndexError
+    jmp exc_check  # unwind to a handler if any, else exit below
 abort_key:  # entry for KeyError abort (missing dict key)
-    lea rdi, [rip + msg_key]  # rdi points to KeyError message
-    mov rsi, msg_key_end - msg_key  # rsi gets KeyError message length
-    jmp abort_msg  # jump to shared write plus exit
+    mov eax, 3  # kind 3 = KeyError
+    jmp exc_check  # unwind to a handler if any, else exit below
 abort_value:  # entry for ValueError abort (e.g. range() with step 0)
-    lea rdi, [rip + msg_value]  # rdi points to ValueError message
-    mov rsi, msg_value_end - msg_value  # rsi gets ValueError message length
-    jmp abort_msg  # jump to shared write plus exit
+    mov eax, 4  # kind 4 = ValueError
+    jmp exc_check  # unwind to a handler if any, else exit below
 abort_runtime:  # entry for RuntimeError abort (e.g. dict resized during iteration)
+    mov eax, 5  # kind 5 = RuntimeError
+    jmp exc_check  # unwind to a handler if any, else exit below
+abort_zero:  # entry for ZeroDivisionError abort
+    mov eax, 6  # kind 6 = ZeroDivisionError
+    jmp exc_check  # unwind to a handler if any, else exit below
+abort_overflow:  # entry for OverflowError abort
+    mov eax, 7  # kind 7 = OverflowError
+    jmp exc_check  # unwind to a handler if any, else exit below
+abort_memory:  # entry for MemoryError abort
+    mov eax, 8  # kind 8 = MemoryError
+    jmp exc_check  # unwind to a handler if any, else exit below
+abort_recursion:  # entry for RecursionError abort
+    mov eax, 9  # kind 9 = RecursionError
+    jmp exc_check  # unwind to a handler if any, else exit below
+
+# ---- try/except machinery: handler stack plus kind-tagged unwind ----------------
+# Exception kinds are small integers so generated dispatch is a compare:
+# 1 TypeError, 2 IndexError, 3 KeyError, 4 ValueError, 5 RuntimeError,
+# 6 ZeroDivisionError, 7 OverflowError, 8 MemoryError, 9 RecursionError.
+# `except Exception` (or bare `except:`) matches every kind, like CPython.
+# Unwinding restores the try-entry rbp/rsp and jumps to its handler with
+# the kind in exc_kind. Locals and temporaries abandoned mid-expression
+# leak by design on the exceptional path (documented): the frame is
+# discarded whole, so nothing double-frees, but nothing is released either.
+.globl exc_depth  # generated code never touches this directly (helpers do)
+.globl exc_kind  # generated handler dispatch reads the in-flight kind
+.globl exc_push  # make handler-push visible to generated code
+.type exc_push, @function
+.globl exc_pop  # make handler-pop visible to generated code
+.type exc_pop, @function
+.globl exc_raise  # make explicit raise visible to generated code
+.type exc_raise, @function
+.globl exc_check  # abort_* entries jump here with the kind in eax
+.type exc_check, @function
+.globl exc_propagate  # handler mismatch jumps here to keep unwinding
+.type exc_propagate, @function
+exc_push:  # rdi = handler rip: record caller rbp/rsp plus handler
+    mov rax, [rip + exc_depth]  # rax = active handler count
+    cmp rax, 64  # room for one more?
+    jae exc_push_full  # 64 nested trys is a state violation, abort directly
+    mov rcx, rbp  # rcx = caller frame base (call preserves rbp)
+    lea rdx, [rip + exc_stack_rbp]  # rdx = rbp-slot base (rip+index is illegal)
+    mov [rdx + rax*8], rcx  # save rbp at slot depth
+    lea rcx, [rsp + 8]  # rcx = caller rsp (skip our return address)
+    lea rdx, [rip + exc_stack_rsp]  # rdx = rsp-slot base
+    mov [rdx + rax*8], rcx  # save rsp at slot depth
+    lea rdx, [rip + exc_stack_rip]  # rdx = rip-slot base
+    mov [rdx + rax*8], rdi  # save handler rip at slot depth
+    inc qword ptr [rip + exc_depth]  # one more active handler
+    ret  # return to the try entry
+exc_push_full:  # handler stack overflow: abort without unwinding (no recursion)
     lea rdi, [rip + msg_runtime]  # rdi points to RuntimeError message
     mov rsi, msg_runtime_end - msg_runtime  # rsi gets RuntimeError message length
-    jmp abort_msg  # jump to shared write plus exit
-abort_zero:  # entry for ZeroDivisionError abort
+    jmp abort_msg  # exit directly; routing via exc_check would recurse
+exc_pop:  # drop the top handler on the normal (no-exception) path
+    cmp qword ptr [rip + exc_depth], 0  # anything to pop?
+    je exc_pop_empty  # popping nothing is a codegen bug, abort directly
+    dec qword ptr [rip + exc_depth]  # forget the handler we just passed
+    ret  # return to the normal path
+exc_pop_empty:  # unbalanced pop: abort without unwinding (no recursion)
+    lea rdi, [rip + msg_runtime]  # rdi points to RuntimeError message
+    mov rsi, msg_runtime_end - msg_runtime  # rsi gets RuntimeError message length
+    jmp abort_msg  # exit directly; routing via exc_check would recurse
+exc_raise:  # rdi = kind id 1..9: explicit raise from generated code
+    mov rax, rdi  # rax = kind for the shared check below
+    jmp exc_check  # same unwind-or-exit as the abort_* entries
+exc_check:  # rax = kind id: unwind to a handler, or exit when none
+    cmp qword ptr [rip + exc_depth], 0  # any active handler?
+    je exc_abort_uncaught  # none: exit with the kind's message
+    mov [rip + exc_kind], rax  # remember the kind for handler dispatch
+    mov rcx, [rip + exc_depth]  # rcx = count before popping
+    dec rcx  # rcx = index of the top entry
+    mov [rip + exc_depth], rcx  # pop it before restoring (reentry-safe)
+    lea rdx, [rip + exc_stack_rbp]  # rdx = rbp-slot base (rip+index is illegal)
+    mov rbp, [rdx + rcx*8]  # restore the try-entry frame base
+    lea rdx, [rip + exc_stack_rsp]  # rdx = rsp-slot base
+    mov rsp, [rdx + rcx*8]  # discard frames above the try
+    lea rdx, [rip + exc_stack_rip]  # rdx = rip-slot base
+    mov rcx, [rdx + rcx*8]  # rcx = handler address
+    jmp rcx  # enter the handler with exc_kind set
+exc_propagate:  # handler did not match: keep unwinding with the same kind
+    mov rax, [rip + exc_kind]  # rax reloads the in-flight kind
+    jmp exc_check  # pop the next handler, or exit when none remain
+exc_abort_uncaught:  # rax = kind id with no handler: spell it and exit
+    cmp rax, 1  # kind 1?
+    je exc_abort_type  # TypeError message
+    cmp rax, 2  # kind 2?
+    je exc_abort_index  # IndexError message
+    cmp rax, 3  # kind 3?
+    je exc_abort_key  # KeyError message
+    cmp rax, 4  # kind 4?
+    je exc_abort_value  # ValueError message
+    cmp rax, 5  # kind 5?
+    je exc_abort_runtime  # RuntimeError message
+    cmp rax, 6  # kind 6?
+    je exc_abort_zero  # ZeroDivisionError message
+    cmp rax, 7  # kind 7?
+    je exc_abort_overflow  # OverflowError message
+    cmp rax, 8  # kind 8?
+    je exc_abort_memory  # MemoryError message
+    cmp rax, 9  # kind 9?
+    je exc_abort_recursion  # RecursionError message
+    lea rdi, [rip + msg_runtime]  # unknown kind: blame RuntimeError
+    mov rsi, msg_runtime_end - msg_runtime  # rsi gets message length
+    jmp abort_msg  # exit with the fallback message
+exc_abort_type:  # uncaught kind 1
+    lea rdi, [rip + msg_type]  # rdi points to TypeError message
+    mov rsi, msg_type_end - msg_type  # rsi gets TypeError message length
+    jmp abort_msg  # exit with TypeError
+exc_abort_index:  # uncaught kind 2
+    lea rdi, [rip + msg_index]  # rdi points to IndexError message
+    mov rsi, msg_index_end - msg_index  # rsi gets IndexError message length
+    jmp abort_msg  # exit with IndexError
+exc_abort_key:  # uncaught kind 3
+    lea rdi, [rip + msg_key]  # rdi points to KeyError message
+    mov rsi, msg_key_end - msg_key  # rsi gets KeyError message length
+    jmp abort_msg  # exit with KeyError
+exc_abort_value:  # uncaught kind 4
+    lea rdi, [rip + msg_value]  # rdi points to ValueError message
+    mov rsi, msg_value_end - msg_value  # rsi gets ValueError message length
+    jmp abort_msg  # exit with ValueError
+exc_abort_runtime:  # uncaught kind 5
+    lea rdi, [rip + msg_runtime]  # rdi points to RuntimeError message
+    mov rsi, msg_runtime_end - msg_runtime  # rsi gets RuntimeError message length
+    jmp abort_msg  # exit with RuntimeError
+exc_abort_zero:  # uncaught kind 6
     lea rdi, [rip + msg_zero]  # rdi points to ZeroDivision message
     mov rsi, msg_zero_end - msg_zero  # rsi gets ZeroDivision message length
-    jmp abort_msg  # jump to shared write plus exit
-abort_overflow:  # entry for OverflowError abort
+    jmp abort_msg  # exit with ZeroDivisionError
+exc_abort_overflow:  # uncaught kind 7
     lea rdi, [rip + msg_overflow]  # rdi points to Overflow message
     mov rsi, msg_overflow_end - msg_overflow  # rsi gets Overflow message length
-    jmp abort_msg  # jump to shared write plus exit
-abort_memory:  # entry for MemoryError abort
-    lea rdi, [rip + msg_memory]  # rdi points to MemoryError message
+    jmp abort_msg  # exit with OverflowError
+exc_abort_memory:  # uncaught kind 8
+    lea rdi, [rip + msg_memory]  # rdi points to Memory message
     mov rsi, msg_memory_end - msg_memory  # rsi gets Memory message length
-    jmp abort_msg  # jump to shared write plus exit
-abort_recursion:  # entry for RecursionError abort
+    jmp abort_msg  # exit with MemoryError
+exc_abort_recursion:  # uncaught kind 9
     lea rdi, [rip + msg_recursion]  # rdi points to Recursion message
     mov rsi, msg_recursion_end - msg_recursion  # rsi gets Recursion message length
-    jmp abort_msg  # jump to shared write plus exit
+    jmp abort_msg  # exit with RecursionError
 # ---- shared int-or-bool operand check --------------------------------------
 # CPython treats True/False as 1/0 in arithmetic, and their payload layout
 # matches int boxes (+16 holds the value), so every arithmetic helper

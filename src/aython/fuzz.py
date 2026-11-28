@@ -71,6 +71,8 @@ class Env:
 
 # ASCII-only pool for generated literals (non-ASCII is refused outright).
 STR_LITERALS = ["hi", "hey", "abc", "x", "yo!", "a b", "", "q"]
+# Exception kinds the fuzzer may raise or catch (runtime-supported subset).
+TRY_KINDS = ["TypeError", "IndexError", "KeyError", "ValueError", "RuntimeError", "ZeroDivisionError", "OverflowError"]
 
 
 class Fuzzer:
@@ -206,6 +208,7 @@ class Fuzzer:
         kinds = ["assign", "print", "listop", "strop", "dictop"]
         if nest > 0 and not in_loop:
             kinds.append("if")
+            kinds.append("try")
         if nest > 0:
             kinds.append("while")
         kind = r.choice(kinds)
@@ -222,6 +225,8 @@ class Fuzzer:
             return self.dictop(env, scope)
         if kind == "if":
             return self.if_stmt(env, nest, scope)
+        if kind == "try":
+            return self.try_stmt(env, nest, scope)
         return self.while_stmt(env, nest, scope)
 
     def assign(self, env: Env, scope: list[str] | None) -> str:
@@ -530,6 +535,45 @@ class Fuzzer:
             for line in self.stmt(env, 1, False, scope):
                 lines.append(f"    {line}")
         self.restore(env, snap)
+        return lines
+
+    def try_stmt(self, env: Env, nest: int, scope: list[str] | None) -> list[str]:
+        """Render a ``try``/``except`` around generated bodies.
+
+        Handler kinds are sampled from the runtime's supported set plus
+        catch-alls; bodies use straight-line statements at one nesting
+        level lower, so ``try`` never nests in itself here (nested
+        ``try`` still gets corpus coverage). Names bound inside are
+        forgotten afterwards, exactly like ``if`` branches.
+
+        Args:
+            env: Tracked names shared by the body and handlers.
+            nest: Remaining nesting budget; bodies emit at ``nest - 1``.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            Source lines for the whole statement.
+        """
+        r = self.rng
+        sub = max(nest - 1, 0)
+        lines = ["try:"]
+        snap = self.snapshot(env)
+        for _ in range(r.randint(1, 3)):
+            if r.random() < 0.15:
+                lines.append(f"    raise {r.choice(TRY_KINDS)}")
+            else:
+                for line in self.stmt(env, sub, False, scope):
+                    lines.append(f"    {line}")
+        self.restore(env, snap)
+        kinds = [k for k in TRY_KINDS if r.random() < 0.4]
+        if not kinds or r.random() < 0.25:
+            kinds.append(r.choice(["", "Exception"]))
+        for kind in kinds[:2]:
+            lines.append(f"except {kind}:" if kind else "except:")
+            for _ in range(r.randint(1, 2)):
+                for line in self.stmt(env, 0, False, scope):
+                    lines.append(f"    {line}")
+            self.restore(env, snap)
         return lines
 
     def funcdef(self, env: Env, fname: str, nparams: int) -> list[str]:

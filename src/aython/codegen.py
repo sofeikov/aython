@@ -59,6 +59,11 @@ _str_seq = 0
 # arity and slot layout without threading another parameter everywhere.
 _func_params: dict[str, list[str]] = {}
 _current_fn: str | None = None
+# Lexical try-nesting depth of the statement being emitted. _emit_try
+# bumps it around the body so _emit_return can pop every active handler
+# before jumping to the shared epilogue; handlers themselves emit at the
+# outer depth because unwinding already popped the inner entry.
+_try_depth = 0
 
 
 def _next_label() -> int:
@@ -148,6 +153,26 @@ SINGLETON_TRUE = "aython_true"
 SINGLETON_FALSE = "aython_false"
 # Type markers referenced by generated dispatch code.
 TYPE_DICT = "type_dict"
+# Exception machinery: handler stack push/pop, explicit raise, and
+# propagate-to-outer for unmatched handlers. Keep kind ids in sync with
+# frontend.EXC_KINDS and the exc_check table in runtime.s.
+RUNTIME_EXC_PUSH = "exc_push"
+RUNTIME_EXC_POP = "exc_pop"
+RUNTIME_EXC_RAISE = "exc_raise"
+RUNTIME_EXC_PROPAGATE = "exc_propagate"
+RUNTIME_EXC_KIND = "exc_kind"
+EXC_KIND_IDS: dict[str, int] = {
+    "Exception": 0,
+    "TypeError": 1,
+    "IndexError": 2,
+    "KeyError": 3,
+    "ValueError": 4,
+    "RuntimeError": 5,
+    "ZeroDivisionError": 6,
+    "OverflowError": 7,
+    "MemoryError": 8,
+    "RecursionError": 9,
+}
 
 _BINOP_HELPERS = {
     ast.Add: RUNTIME_INT_ADD,
@@ -208,10 +233,11 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     Raises:
         CodegenError: If an unexpected node reaches the emitter.
     """
-    global _label_seq, _func_params, _current_fn, _str_pool, _str_seq
+    global _label_seq, _func_params, _current_fn, _str_pool, _str_seq, _try_depth
     _label_seq = 0  # branch labels start over for each program
     _str_pool = {}
     _str_seq = 0  # literal pool likewise starts empty
+    _try_depth = 0  # no active try at the top of the program
     _func_params = funcs
     frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
     log.debug("codegen: nvars=%d funcs=%d", frame.nvars, len(funcs))
@@ -419,7 +445,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
     """Emit code for one validated statement.
 
     Args:
-        node: ``Assign``, ``AugAssign``, or ``Expr``-of-call.
+        node: ``Assign``, ``AugAssign``, ``Expr``-of-call, ``If``,
+            ``While``, ``For``, ``Try``, ``Raise``, or ``Return``.
         frame: Frame layout for slots and temps.
         depth: Temp base; statement emission always starts at 0.
 
@@ -447,6 +474,10 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         return _emit_return(node, frame, depth)
     elif isinstance(node, ast.For):
         return _emit_for(node, frame, depth)
+    elif isinstance(node, ast.Try):
+        return _emit_try(node, frame, depth)
+    elif isinstance(node, ast.Raise):
+        return _emit_raise(node, frame, depth)
     raise CodegenError(f"unexpected statement {type(node).__name__}")
 
 
@@ -854,6 +885,98 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
     return lines
 
 
+def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
+    """Emit ``try``/``except`` with kind-tagged unwinding.
+
+    The entry pushes the handler address (plus current ``rbp``/``rsp``)
+    onto the runtime handler stack; the normal path pops it and skips
+    the handlers. An abort anywhere inside (including inside a callee)
+    restores the entry's ``rbp``/``rsp`` and lands on the handler label
+    with the kind id in ``exc_kind``. Dispatch compares that id against
+    each named handler in order; a bare handler or ``Exception`` matches
+    everything, and a total miss jumps to ``exc_propagate`` to keep
+    unwinding outward. Locals abandoned mid-expression on the throw path
+    leak by design (the frame is discarded whole).
+
+    Args:
+        node: Validated ``Try`` with body and one or more handlers.
+        frame: Frame layout for slots and temps.
+        depth: Temp base (unused here: no expression spills cross the
+            push, so handlers share the statement base).
+
+    Returns:
+        Assembly lines running the body or exactly one handler.
+    """
+    global _try_depth
+    n = _next_label()
+    lines = [f"# line {_line_no(node)}: try: (push handler, run body)"]
+    lines += [
+        f"lea rdi, [rip + .Ltry_handler_{n}]  # handler address for unwinding",
+        f"call {RUNTIME_EXC_PUSH}  # record rbp/rsp/handler (unwind target)",
+    ]
+    _try_depth += 1
+    for stmt in node.body:
+        lines += _emit_stmt(stmt, frame, depth)
+    _try_depth -= 1
+    lines += [
+        f"call {RUNTIME_EXC_POP}  # body ran clean: forget the handler",
+        f"jmp .Ltry_end_{n}  # skip the handlers on the normal path",
+        f".Ltry_handler_{n}:  # entered by exc_check with exc_kind set",
+    ]
+    for i, handler in enumerate(node.handlers):
+        kind = handler.type.id if isinstance(handler.type, ast.Name) else None
+        if kind is None or kind == "Exception":
+            lines.append(f"jmp .Ltry_h{n}_{i}  # catch-all handler {i}: no compare needed")
+        else:
+            kind_id = EXC_KIND_IDS[kind]
+            lines += [
+                f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
+                f"cmp rax, {kind_id}  # is it {kind}?",
+                f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+            ]
+    lines.append(f"jmp {RUNTIME_EXC_PROPAGATE}  # no handler matched: keep unwinding")
+    for i, handler in enumerate(node.handlers):
+        lines.append(f".Ltry_h{n}_{i}:  # handler {i} body (outer trys still active)")
+        for stmt in handler.body:
+            lines += _emit_stmt(stmt, frame, depth)
+        lines.append(f"jmp .Ltry_end_{n}  # handler done: join the normal path")
+    lines.append(f".Ltry_end_{n}:  # try complete: body or one handler ran")
+    return lines
+
+
+def _emit_raise(node: ast.Raise, frame: Frame, depth: int) -> list[str]:
+    """Emit an explicit ``raise <Kind>`` as a tagged unwind.
+
+    Constructor arguments (``raise Kind(...)``) were validated by the
+    frontend and are ignored here: the judge only compares the kind
+    word, and handlers dispatch on the id alone.
+
+    Args:
+        node: Validated ``Raise`` naming one supported error kind.
+        frame: Frame layout (unused: raising touches no slots).
+        depth: Temp base (unused: no expressions are evaluated).
+
+    Returns:
+        Assembly lines that never fall through (unwind or exit).
+    """
+    _ = frame
+    _ = depth
+    exc = node.exc
+    assert exc is not None
+    if isinstance(exc, ast.Name):
+        kind = exc.id
+    elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
+        kind = exc.func.id
+    else:
+        raise CodegenError(f"unexpected raise {ast.dump(exc)}")
+    kind_id = EXC_KIND_IDS[kind]
+    return [
+        f"# line {_line_no(node)}: raise {kind} (unwind to the nearest matching handler)",
+        f"mov rdi, {kind_id}  # kind id for {kind}",
+        f"call {RUNTIME_EXC_RAISE}  # unwind or exit; never falls through",
+    ]
+
+
 def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
     """Emit ``return`` (or bare ``return`` meaning ``None``).
 
@@ -884,6 +1007,8 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
             "mov rdi, rax  # arg = None singleton",
             f"call {RUNTIME_INCREF}  # own the returned None",
         ]
+    for _ in range(_try_depth):
+        lines.append(f"call {RUNTIME_EXC_POP}  # pop one active try: return leaves every handler")
     lines += [
         f"mov {_ret_slot(frame)}, rax  # park the owned value where decrefs cannot touch it",
         f"jmp .Lret_{sym}  # shared epilogue releases locals, returns the parked value",

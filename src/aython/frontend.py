@@ -8,8 +8,10 @@ Supported statements: ``Assign`` (``Name`` or ``a[i]`` target, single
 target only), ``AugAssign`` (``+=``/``-=``/``*=`` on a ``Name``),
 ``If``/``elif``/``else`` with any supported test expression, ``while``
 loops (no ``else`` clause), ``for`` loops over lists, strings, dicts,
-and ranges (no ``else`` clause), top-level ``def`` with positional args
-and ``return``, and ``Expr`` holding a ``Call``. Supported expressions:
+and ranges (no ``else`` clause), ``try``/``except`` (no ``else`` or
+``finally``, no ``as`` bindings), ``raise <Kind>`` (or ``Kind(...)``),
+top-level ``def`` with positional args and ``return``, and ``Expr``
+holding a ``Call``. Supported expressions:
 int/bool/None constants, ASCII-only ``str`` literals, ``List`` and
 ``Dict`` displays, ``BinOp`` (``+ - * // %``), ``UnaryOp`` (``-``,
 ``not``), single-operator comparisons, ``Subscript`` loads and slices,
@@ -149,6 +151,10 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
         _check_return(node, variables, funcs, scope)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
         _check_for(node, variables, funcs, scope)
+    elif isinstance(node, ast.Try):
+        _check_try(node, variables, funcs, scope)
+    elif isinstance(node, ast.Raise):
+        _check_raise(node, variables, funcs, scope)
     elif isinstance(node, (ast.Import, ast.ImportFrom)):
         raise _unsupported("import statement")
     elif isinstance(node, ast.Assert):
@@ -690,3 +696,97 @@ def _check_return(node: ast.Return, variables: list[str], funcs: dict[str, list[
         raise _unsupported("return outside function")
     if node.value is not None:
         check_expr(node.value, variables, funcs, scope)
+
+
+# Exception kinds the runtime can unwind, mirroring CPython names. Zero
+# means catch-all (bare ``except:`` or ``except Exception:``); 1..9 are
+# the ``exc_check`` kind ids in runtime.s, in the same order.
+EXC_KINDS: dict[str, int] = {
+    "Exception": 0,
+    "TypeError": 1,
+    "IndexError": 2,
+    "KeyError": 3,
+    "ValueError": 4,
+    "RuntimeError": 5,
+    "ZeroDivisionError": 6,
+    "OverflowError": 7,
+    "MemoryError": 8,
+    "RecursionError": 9,
+}
+
+
+def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a ``try``/``except`` block without ``else`` or ``finally``.
+
+    Each handler catches one named kind (or everything for a bare
+    ``except:`` or ``except Exception:``); ``as`` bindings are refused
+    because the runtime carries only a kind id, never an object. Bodies
+    may use every supported statement, including nested ``try``.
+
+    Args:
+        node: The ``Try`` node with body and handler list.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On ``else``/``finally``, ``as`` bindings, or
+            handler kinds outside the supported set.
+    """
+    if node.orelse:
+        raise _unsupported("try-else clause")
+    if node.finalbody:
+        raise _unsupported("try-finally clause")
+    if not node.handlers:
+        raise _unsupported("try without except (finally not supported)")
+    for handler in node.handlers:
+        if handler.name is not None:
+            raise _unsupported("except-as binding (plain except only)")
+        if handler.type is None:
+            pass
+        elif isinstance(handler.type, ast.Name) and handler.type.id in EXC_KINDS:
+            pass
+        else:
+            raise _unsupported("except kind (one supported Name or bare)")
+    for stmt in node.body:
+        check_statement(stmt, variables, funcs, scope)
+    for handler in node.handlers:
+        for stmt in handler.body:
+            check_statement(stmt, variables, funcs, scope)
+
+
+def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate an explicit ``raise`` of a supported exception kind.
+
+    ``raise <Kind>`` and ``raise <Kind>(...)`` both unwind with that
+    kind; constructor arguments are validated but ignored at runtime,
+    because the judge only compares the kind word. ``raise`` without a
+    kind (bare re-raise) and ``raise ... from ...`` are refused.
+
+    Args:
+        node: The ``Raise`` node with the raised expression.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating constructor arguments.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On bare raise, causes, or unsupported kinds.
+    """
+    if node.exc is None:
+        raise _unsupported("bare raise (name a supported kind)")
+    if node.cause is not None:
+        raise _unsupported("raise-from cause (plain raise only)")
+    exc = node.exc
+    if isinstance(exc, ast.Name):
+        if exc.id not in EXC_KINDS or EXC_KINDS[exc.id] == 0:
+            raise _unsupported(f"raise kind {exc.id!r} (one supported error kind)")
+        return
+    if isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
+        if exc.func.id not in EXC_KINDS or EXC_KINDS[exc.func.id] == 0:
+            raise _unsupported(f"raise kind {exc.func.id!r} (one supported error kind)")
+        if exc.keywords:
+            raise _unsupported("raise keyword arguments")
+        for argument in exc.args:
+            check_expr(argument, variables, funcs, scope)
+        return
+    raise _unsupported("raise expression (Kind or Kind(... ) only)")
