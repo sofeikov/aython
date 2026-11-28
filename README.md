@@ -88,7 +88,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-The corpus lives in `tests/mvp/` — 55 runnable programs, 35 runtime-failure cases (27 `error`, 8 `abort`), 29 refusal cases.
+The corpus lives in `tests/mvp/` — 56 runnable programs, 35 runtime-failure cases (27 `error`, 8 `abort`), 29 refusal cases.
 
 ## Time it against CPython
 

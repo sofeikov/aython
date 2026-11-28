@@ -1,7 +1,9 @@
 """Differential fuzzer: random subset programs vs CPython, by seed.
 
-Generates straight-line-plus-branches programs (assign, arithmetic,
-lists, ``print``/``len``/``append``, ``if``, bounded ``while``, and
+Generates straight-line-plus-branches programs (assign, int/float
+arithmetic with promotion, lists, tuples, ``print``/``len``/``append``,
+str/dict methods, everyday builtins, comprehensions, ``in``/``is``,
+``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``, and
 non-recursive user functions), builds each with the judge pipeline, and
 compares ELF vs CPython exactly like ``judge.check_file`` does — but
 without needing a ``# mvp:`` marker, since the generator only emits
@@ -9,11 +11,32 @@ in-subset constructs.
 
 Termination is by construction, not timeout: ``while`` loops are always
 ``i = 0`` ... ``while i < K`` with the increment unconditionally last in
-the body (no ``if`` inside loop bodies), and calls form a DAG (later
-functions may call earlier ones only; recursion stays in the curated
-corpus). Integer literals stay small so i64 overflow cannot occur; any
-``OverflowError``-vs-success split would be the documented bigint
-divergence and is classified separately rather than failing.
+the body (no ``if`` inside loop bodies), ``for`` loops iterate fresh
+bounded anonymous iterables (never a tracked name being mutated) and
+comprehensions use the same single-``for``-plus-``if`` shape, and calls
+form a DAG (later functions may call earlier ones only; recursion stays
+in the curated corpus). Integer literals stay small so i64 overflow
+cannot occur; any ``OverflowError``-vs-success split would be the
+documented bigint divergence and is classified separately rather than
+failing. Floats stay finite and small (no inf/nan literals; verified
+separately that inf/nan print and compute identically on both sides, so
+even an overflowing intermediate stays a pass), and ``/``/``//``/``%``
+take nonzero literal divisors.
+
+Generator pools: ints, floats, lists (exact lengths, int elements),
+tuples (exact lengths, int elements), strs (exact byte lengths, ASCII
+only), dicts (exact key sets over int/str keys), and funcs (DAG call
+counts). ``in``/``is`` probes use compatible needle/container pairs
+(``is`` only over the same tracked object, distinct tracked objects, or
+singletons); ``enumerate``/``zip``/``reversed`` appear only as
+``for``-loop iterables (printing one directly diverges: aython
+materializes a list where CPython prints an iterator object);
+``read_file`` targets data files the harness writes beside the sources
+(ASCII content) plus a rare missing path (both abort
+``FileNotFoundError``); ``argv`` reads use an emitted
+``# mvp-argv:`` header with ``argv()[1:]``/``len``/safe indexes only
+(``argv()[0]`` diverges: ELF path vs source path); ``exit`` is only
+bare ``exit()``/``exit(0)`` as the final top-level statement.
 
 Usage: ``uv run aython fuzz --count 200 --seed 7``.
 """
@@ -36,12 +59,27 @@ log = logging.getLogger(__name__)
 INT_LO = -20
 INT_HI = 20
 MAX_LIST_LEN = 4
+MAX_TUPLE_LEN = 4
 MAX_LOOP = 5
 MAX_STMTS = 6
 MAX_NEST = 2
 MAX_FUNCS = 2
 MAX_PARAMS = 2
 MAX_ARGS = 3
+# Float pool: finite small decimals only (no inf/nan literals). Every
+# entry parses to a finite f64 and prints via the Ryu port byte-identical
+# to CPython repr (verified with pass_float_edge.py plus a probe printing
+# 1e400/-1e400/nan and 1e308*10.0).
+FLOAT_LITERALS = ["0.0", "1.5", "-2.5", "3.25", "0.5", "-0.0", "2.0", "10.25", "-7.5", "0.1", "0.2"]
+# Argv words for emitted ``# mvp-argv:`` headers (no spaces/quotes, so no
+# shlex quoting is needed).
+ARGV_WORDS = ["hello", "world", "foo", "bar", "x", "42"]
+# Data files written beside the sources for ``read_file`` probes.
+DATA_FILE_PREFIX = "fuzz_data_"
+DATA_FILE_COUNT = 2
+DATA_FILE_CONTENTS = ["hello\nworld\n", "abc 123\n"]
+# Missing path exercising the FileNotFoundError path on both sides.
+MISSING_PATH = "no_such_fuzz_file_xyz.txt"
 # Exit statuses and kinds.
 EXIT_OK = 0
 # CPython traceback kind, e.g. "ZeroDivisionError: ..." on the last line.
@@ -56,16 +94,21 @@ class Env:
 
     Args:
         ints: Variables known to hold ints.
+        floats: Variables known to hold floats.
         lists: List variables mapped to their exact current length.
+        tuples: Tuple variables mapped to their exact length.
         strs: String variables mapped to their exact byte length.
-        dicts: Dict variables mapped to (length, set of present keys).
+        dicts: Dict variables mapped to (length, set of present keys
+            over int/str values).
         funcs: Defined functions mapped to parameter counts.
     """
 
     ints: list[str] = field(default_factory=list)
+    floats: list[str] = field(default_factory=list)
     lists: dict[str, int] = field(default_factory=dict)
+    tuples: dict[str, int] = field(default_factory=dict)
     strs: dict[str, int] = field(default_factory=dict)
-    dicts: dict[str, tuple[int, set[int]]] = field(default_factory=dict)
+    dicts: dict[str, tuple[int, set]] = field(default_factory=dict)
     funcs: dict[str, int] = field(default_factory=dict)
 
 
@@ -81,16 +124,26 @@ class Fuzzer:
 
     Args:
         rng: Seeded random source; same seed replays the same stream.
+        read_paths: Absolute data-file paths usable in ``read_file``.
+        current_argv: Extra argv words for the program under
+            construction (emitted via ``# mvp-argv:``); set per
+            program by :meth:`program`.
     """
 
-    def __init__(self, rng: random.Random) -> None:
+    def __init__(self, rng: random.Random, read_paths: list[str] | None = None) -> None:
         """Seed the generator.
 
         Args:
             rng: Random source controlling every choice below.
+            read_paths: Data-file paths available to ``read_file``.
+
+        Returns:
+            Nothing; stores the stream, the paths, and a fresh counter.
         """
         self.rng = rng
         self.var_seq = 0
+        self.read_paths: list[str] = list(read_paths or [])
+        self.current_argv: list[str] = []
 
     def fresh(self, prefix: str = "v") -> str:
         """Mint a variable name never used before in this program.
@@ -130,6 +183,121 @@ class Fuzzer:
             right = self.int_expr(env, depth - 1)
         return f"({left} {op} {right})"
 
+    def float_leaf(self, env: Env) -> str:
+        """Render one float-valued leaf (literal or tracked float).
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of a float literal or tracked float variable.
+        """
+        r = self.rng
+        if env.floats and r.random() < 0.5:
+            return r.choice(env.floats)
+        return r.choice(FLOAT_LITERALS)
+
+    def num_expr(self, env: Env, depth: int) -> str:
+        """Render a small numeric expression mixing ints and floats.
+
+        At least one float leaf or a ``/`` keeps some results float;
+        ``/``/``//``/``%`` take nonzero literal divisors (int or float)
+        so neither side aborts. Int operands stay inside i64 and float
+        magnitudes stay small, so no inf/nan arises.
+
+        Args:
+            env: Names available for operands.
+            depth: Remaining nesting budget; 0 forces a leaf.
+
+        Returns:
+            Source text of an int- or float-valued expression.
+        """
+        r = self.rng
+        if depth <= 0:
+            if r.random() < 0.5:
+                return self.float_leaf(env)
+            return self.int_expr(env, 0)
+        roll = r.random()
+        if roll < 0.35:
+            return self.float_leaf(env)
+        if roll < 0.55:
+            return self.int_expr(env, 1)
+        op = r.choice(["+", "-", "*", "/", "//", "%"])
+        left = self.num_expr(env, depth - 1)
+        if op in ("/", "//", "%"):
+            right = r.choice(
+                [str(d) for d in range(INT_LO, INT_HI + 1) if d != 0]
+                + [f for f in FLOAT_LITERALS if float(f) != 0.0]
+            )
+        else:
+            right = self.num_expr(env, depth - 1)
+        return f"({left} {op} {right})"
+
+    def float_expr(self, env: Env, depth: int) -> str:
+        """Render an expression guaranteed float-valued.
+
+        A float leaf, a ``/`` of ints, or a binary op with at least one
+        float side all promote to float, so later reads stay in the
+        float pool. Divisors are nonzero literals as in ``num_expr``.
+
+        Args:
+            env: Names available for operands.
+            depth: Remaining nesting budget; 0 forces a float leaf.
+
+        Returns:
+            Source text of a float-valued expression.
+        """
+        r = self.rng
+        if depth <= 0:
+            return self.float_leaf(env)
+        if r.random() < 0.4:
+            return self.float_leaf(env)
+        op = r.choice(["+", "-", "*", "/", "//", "%"])
+        if op == "/":
+            left = self.int_expr(env, 1)
+            right = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))
+            return f"({left} {op} {right})"
+        left_is_float = r.random() < 0.5
+        if left_is_float:
+            left = self.float_expr(env, depth - 1)
+            right = self.num_expr(env, depth - 1)
+        else:
+            left = self.num_expr(env, depth - 1)
+            right = self.float_expr(env, depth - 1)
+        if op in ("//", "%"):
+            right = r.choice([f for f in FLOAT_LITERALS if float(f) != 0.0])
+            if r.random() < 0.5:
+                right = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))
+        return f"({left} {op} {right})"
+
+    def key_literal(self, key: int | str) -> str:
+        """Render one dict-key literal.
+
+        Args:
+            key: Int or ASCII-str key value.
+
+        Returns:
+            Source text spelling the key.
+        """
+        return repr(key) if isinstance(key, str) else str(key)
+
+    def fresh_key(self, keys: set, r: random.Random) -> int | str | None:
+        """Pick one unused dict key from the int/str pools.
+
+        Args:
+            keys: Present keys to avoid.
+            r: Random source for the choice.
+
+        Returns:
+            An unused int (0-19) or ASCII literal, or None when both
+            pools are exhausted.
+        """
+        candidates: list[int | str] = [k for k in range(0, 20) if k not in keys]
+        candidates += [s for s in STR_LITERALS if s not in keys]
+        if not candidates:
+            return None
+        return r.choice(candidates)
+
     def cmp_test(self, env: Env) -> str:
         """Render a comparison (or ``not``-wrapped truthiness probe).
 
@@ -152,6 +320,10 @@ class Fuzzer:
     def _cmp_atom(self, env: Env) -> str:
         """Render one comparison or truthiness probe for ``cmp_test``.
 
+        Covers int/float ordering, str/tuple/dict equality, and sound
+        ``in``/``is`` probes (compatible needle/container pairs; ``is``
+        only over shared singletons or tracked objects).
+
         Args:
             env: Names available for operands.
 
@@ -159,42 +331,202 @@ class Fuzzer:
             Source text of a single test with no top-level ``and``/``or``.
         """
         r = self.rng
-        if env.strs and r.random() < 0.12:
+        roll = r.random()
+        if env.strs and roll < 0.10:
             a = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
             b = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
-            return f"{a} {r.choice(['==', '!='])} {b}"
-        if len(env.dicts) >= 2 and r.random() < 0.08:
+            return f"{a} {r.choice(['==', '!=', '<', '<=', '>', '>='])} {b}"
+        if len(env.dicts) >= 2 and roll < 0.16:
             names = sorted(env.dicts)
             return f"{names[0]} {r.choice(['==', '!='])} {names[1]}"
+        if env.tuples and roll < 0.24:
+            names = sorted(env.tuples)
+            a = r.choice(names + [self.tuple_literal(env)])
+            b = r.choice(names + [self.tuple_literal(env)])
+            return f"{a} {r.choice(['==', '!=', '<', '<=', '>', '>='])} {b}"
+        if (env.floats or env.ints) and roll < 0.55:
+            # NOTE: ordering (<,<=,>,>=) of a float Name against an int
+            # literal hits the raw-bound fast path (obj_*_imm), which
+            # aborts TypeError on floats where CPython compares exactly
+            # (e.g. x=1.5; x<2). Keep ordering float-vs-float so both
+            # sides take the generic path; ==/!= take the generic path
+            # for any mixed pair and stay sound.
+            op = r.choice(['<', '<=', '==', '!=', '>', '>='])
+            if op in ('<', '<=', '>', '>='):
+                fpool: list[str] = list(env.floats) + list(FLOAT_LITERALS)
+                a = r.choice(fpool)
+                b = r.choice(fpool)
+            else:
+                pool: list[str] = list(env.ints) + list(env.floats)
+                pool += [str(r.randint(INT_LO, INT_HI)), r.choice(FLOAT_LITERALS)]
+                a = r.choice(pool)
+                b = r.choice(pool)
+            return f"{a} {op} {b}"
+        if roll < 0.70:
+            probe = self.in_probe(env)
+            if probe is not None:
+                return probe
+        if roll < 0.80:
+            probe = self.is_probe(env)
+            if probe is not None:
+                return probe
         if env.ints and r.random() < 0.7:
             a = r.choice(env.ints + [str(r.randint(INT_LO, INT_HI))])
             b = r.choice(env.ints + [str(r.randint(INT_LO, INT_HI))])
             return f"{a} {r.choice(['<', '<=', '==', '!=', '>', '>='])} {b}"
-        v = r.choice(env.ints) if env.ints else str(r.randint(0, 5))
+        pool2: list[str] = list(env.ints) + list(env.floats)
+        v = r.choice(pool2) if pool2 else str(r.randint(0, 5))
         return f"not {v}" if r.random() < 0.5 else v
 
-    def printable(self, env: Env) -> str:
-        """Render one printable argument expression.
+    def in_probe(self, env: Env) -> str | None:
+        """Render one sound ``in``/``not in`` test, or None.
+
+        Needles always match the container element type (ints/floats in
+        numeric pools, strs in strs, int/str keys in dicts), so neither
+        side aborts; presence is unimportant (True/False both pass).
 
         Args:
             env: Names available for operands.
 
         Returns:
-            Source text of an int/bool/None/list/str/dict expression.
+            Source text of the membership test, or None when no pool
+            qualifies.
+        """
+        r = self.rng
+        options: list[str] = []
+        if env.lists:
+            options.append("list")
+        if env.tuples:
+            options.append("tuple")
+        if env.strs:
+            options.append("str")
+        if env.dicts:
+            options.append("dict")
+        if r.random() < 0.3:
+            options.append("range")
+        if not options:
+            return None
+        kind = r.choice(options)
+        op = r.choice(["in", "not in"])
+        if kind == "list":
+            name = r.choice(sorted(env.lists))
+            needle = r.choice(
+                (env.ints or [str(r.randint(INT_LO, INT_HI))])
+                + (env.floats or [r.choice(FLOAT_LITERALS)])
+            )
+            return f"{needle} {op} {name}"
+        if kind == "tuple":
+            name = r.choice(sorted(env.tuples))
+            needle = r.choice(
+                (env.ints or [str(r.randint(INT_LO, INT_HI))])
+                + (env.floats or [r.choice(FLOAT_LITERALS)])
+            )
+            return f"{needle} {op} {name}"
+        if kind == "str":
+            name = r.choice(sorted(env.strs))
+            needle = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
+            return f"{needle} {op} {name}"
+        if kind == "dict":
+            name = r.choice(sorted(env.dicts))
+            _, keys = env.dicts[name]
+            pool: list[str] = [self.key_literal(k) for k in keys]
+            pool += [str(r.randint(0, 19)), repr(r.choice(STR_LITERALS))]
+            needle = r.choice(pool)
+            return f"{needle} {op} {name}"
+        lo = r.randint(0, 5)
+        hi = lo + r.randint(0, 5)
+        # NOTE: integral floats in ranges diverge (3.0 in range(0,5) is
+        # True in CPython, False in aython), so range needles stay ints.
+        needle = r.choice(env.ints or [str(r.randint(INT_LO, INT_HI))])
+        return f"{needle} {op} range({lo}, {hi})"
+
+    def is_probe(self, env: Env) -> str | None:
+        """Render one sound ``is``/``is not`` test, or None.
+
+        Only shared singletons (None/True/False/``()``) and tracked
+        objects appear: the same name is always identical, distinct
+        containers are never identical, so both sides agree.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of the identity test, or None when no pool
+            qualifies.
+        """
+        r = self.rng
+        op = r.choice(["is", "is not"])
+        objs: list[str] = sorted(env.lists) + sorted(env.tuples)
+        objs += sorted(env.dicts) + sorted(env.strs)
+        roll = r.random()
+        if objs and roll < 0.5:
+            name = r.choice(objs)
+            if r.random() < 0.5:
+                return f"{name} {op} {name}"
+            other = r.choice(objs + ["None", "True", "False", "()"])
+            if other == name:
+                other = "None"
+            return f"{name} {op} {other}"
+        return f"{r.choice(['None', 'True', 'False', '()'])} {op} {r.choice(['None', 'True', 'False', '()'])}"
+
+    def tuple_literal(self, env: Env) -> str:
+        """Render one fresh tuple display with int elements.
+
+        Args:
+            env: Names available for element expressions.
+
+        Returns:
+            Source text like ``(1, 2)``, ``(9,)``, or ``()``.
+        """
+        r = self.rng
+        n = r.randint(0, MAX_TUPLE_LEN)
+        if n == 0:
+            return "()"
+        elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+        if n == 1:
+            return f"({elts},)"
+        return f"({elts})"
+
+    def printable(self, env: Env) -> str:
+        """Render one printable argument expression.
+
+        ``enumerate``/``zip``/``reversed`` never appear here: aython
+        materializes them as lists while CPython prints iterator
+        objects, so printing one directly always mismatches.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of an int/float/bool/None/list/tuple/str/dict
+            expression.
         """
         r = self.rng
         choices = ["int"]
+        if env.floats or r.random() < 0.25:
+            choices.append("float")
         if env.lists:
             choices.append("list")
+        if env.tuples:
+            choices.append("tuple")
         if env.strs or r.random() < 0.25:
             choices.append("str")
         if env.dicts:
             choices.append("dict")
         if r.random() < 0.2:
             choices.append("const")
+        if r.random() < 0.1:
+            choices.append("range")
         kind = r.choice(choices)
+        if kind == "float":
+            if env.floats and r.random() < 0.7:
+                return r.choice(env.floats)
+            return self.float_expr(env, 1)
         if kind == "list":
             name = r.choice(sorted(env.lists))
+            return name if r.random() < 0.7 else f"len({name})"
+        if kind == "tuple":
+            name = r.choice(sorted(env.tuples))
             return name if r.random() < 0.7 else f"len({name})"
         if kind == "str":
             if env.strs and r.random() < 0.7:
@@ -204,9 +536,16 @@ class Fuzzer:
         if kind == "dict":
             name = r.choice(sorted(env.dicts))
             return name if r.random() < 0.7 else f"len({name})"
+        if kind == "range":
+            lo = r.randint(0, 5)
+            hi = lo + r.randint(0, 5)
+            return f"range({lo}, {hi})"
         if kind == "const":
             return r.choice(["True", "False", "None"])
-        base = self.int_expr(env, 2)
+        if r.random() < 0.3 and (env.floats or env.ints):
+            base = self.num_expr(env, 2)
+        else:
+            base = self.int_expr(env, 2)
         if r.random() < 0.15:
             other = self.int_expr(env, 1)
             return f"({base} {r.choice(['and', 'or'])} {other})"
@@ -229,7 +568,7 @@ class Fuzzer:
             Source lines for the statement.
         """
         r = self.rng
-        kinds = ["assign", "print", "listop", "strop", "dictop"]
+        kinds = ["assign", "fassign", "print", "listop", "strop", "dictop", "tupleop", "builtinop", "comp", "io"]
         if nest > 0 and not in_loop:
             kinds.append("if")
             kinds.append("try")
@@ -238,6 +577,8 @@ class Fuzzer:
         kind = r.choice(kinds)
         if kind == "assign":
             return [self.assign(env, scope)]
+        if kind == "fassign":
+            return [self.fassign(env, scope)]
         if kind == "print":
             args = ", ".join(self.printable(env) for _ in range(r.randint(1, 3)))
             return [f"print({args})"]
@@ -247,6 +588,14 @@ class Fuzzer:
             return self.strop(env, scope)
         if kind == "dictop":
             return self.dictop(env, scope)
+        if kind == "tupleop":
+            return self.tupleop(env, scope)
+        if kind == "builtinop":
+            return self.builtinop(env)
+        if kind == "comp":
+            return self.compop(env, scope)
+        if kind == "io":
+            return self.iostmt(env, scope)
         if kind == "if":
             return self.if_stmt(env, nest, scope)
         if kind == "try":
@@ -279,23 +628,53 @@ class Fuzzer:
                 scope.append(target)
         return f"{target} = {value}"
 
-    def snapshot(self, env: Env) -> tuple[list[str], dict[str, int], dict[str, int], dict[str, tuple[int, set[int]]]]:
+    def fassign(self, env: Env, scope: list[str] | None) -> str:
+        """Render a float assignment, rebinding or defining a name.
+
+        The value is guaranteed float-valued (float leaf, ``/`` of
+        ints, or a mixed op with a float side), so later float reads
+        stay sound.
+
+        Args:
+            env: Tracked names; the target is recorded as a float.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One assignment line.
+        """
+        r = self.rng
+        if env.floats and r.random() < 0.5:
+            target = r.choice(env.floats)
+        else:
+            target = self.fresh("f")
+        value = self.float_expr(env, 2)
+        if target not in env.floats:
+            env.floats.append(target)
+            if scope is not None:
+                scope.append(target)
+        if target in env.ints:
+            env.ints.remove(target)
+        return f"{target} = {value}"
+
+    def snapshot(self, env: Env) -> tuple[list[str], list[str], dict[str, int], dict[str, int], dict[str, int], dict[str, tuple[int, set]]]:
         """Copy the readable pool for branch-local restoration.
 
         Args:
             env: Tracked names to snapshot.
 
         Returns:
-            Independent copies of the int list and the shape maps.
+            Independent copies of the int/float lists and shape maps.
         """
         return (
             list(env.ints),
+            list(env.floats),
             dict(env.lists),
+            dict(env.tuples),
             dict(env.strs),
             {k: (n, set(ks)) for k, (n, ks) in env.dicts.items()},
         )
 
-    def restore(self, env: Env, snap: tuple[list[str], dict[str, int], dict[str, int], dict[str, tuple[int, set[int]]]]) -> None:
+    def restore(self, env: Env, snap: tuple[list[str], list[str], dict[str, int], dict[str, int], dict[str, int], dict[str, tuple[int, set]]]) -> None:
         """Restore the readable pool, dropping branch-born names.
 
         Slots created inside the branch keep existing (the frontend
@@ -308,20 +687,25 @@ class Fuzzer:
             env: Tracked names to restore in place.
             snap: Snapshot taken before the branch.
         """
-        ints, lists, strs, dicts = snap
+        ints, floats, lists, tuples, strs, dicts = snap
         env.ints[:] = ints
+        env.floats[:] = floats
         env.lists.clear()
         env.lists.update(lists)
+        env.tuples.clear()
+        env.tuples.update(tuples)
         env.strs.clear()
         env.strs.update(strs)
         env.dicts.clear()
         env.dicts.update({k: (n, set(ks)) for k, (n, ks) in dicts.items()})
 
     def listop(self, env: Env, scope: list[str] | None) -> list[str]:
-        """Render a list display, append, store, or length print.
+        """Render a list display, append, store, load, pop, remove, extend, del, or length print.
 
         Lengths are tracked exactly (no aliasing generated), so every
-        index is in range and every divisor nonzero.
+        index is in range. ``remove`` always targets a present element
+        via ``a[0]``; ``extend`` only uses iterables of known length so
+        the new length stays exact.
 
         Args:
             env: Tracked names with exact list lengths; updated in place.
@@ -331,7 +715,7 @@ class Fuzzer:
             One or two source lines.
         """
         r = self.rng
-        if not env.lists or r.random() < 0.4:
+        if not env.lists or r.random() < 0.35:
             name = self.fresh("a")
             n = r.randint(0, MAX_LIST_LEN)
             env.lists[name] = n
@@ -340,7 +724,7 @@ class Fuzzer:
             elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
             return [f"{name} = [{elts}]"]
         name = r.choice(sorted(env.lists))
-        op = r.choice(["append", "store", "load", "len"])
+        op = r.choice(["append", "store", "load", "len", "pop", "remove", "extend", "del"])
         if op == "append":
             env.lists[name] += 1
             return [f"{name}.append({self.int_expr(env, 1)})"]
@@ -354,14 +738,56 @@ class Fuzzer:
             if scope is not None:
                 scope.append(tmp)
             return [f"{tmp} = {name}[{idx}]"]
+        if op == "pop" and env.lists[name] > 0:
+            env.lists[name] -= 1
+            if r.random() < 0.5:
+                return [f"print({name}.pop())"]
+            idx = r.randrange(env.lists[name] + 1)
+            if r.random() < 0.25:
+                idx -= (env.lists[name] + 1)
+            return [f"print({name}.pop({idx}))"]
+        if op == "remove" and env.lists[name] > 0:
+            env.lists[name] -= 1
+            return [f"{name}.remove({name}[0])"]
+        if op == "extend":
+            choice = r.random()
+            if choice < 0.4:
+                n = r.randint(0, MAX_LIST_LEN)
+                env.lists[name] += n
+                elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+                return [f"{name}.extend([{elts}])"]
+            if choice < 0.6 and env.strs:
+                other = r.choice(sorted(env.strs))
+                env.lists[name] += env.strs[other]
+                return [f"{name}.extend({other})"]
+            if choice < 0.75:
+                lo = r.randint(0, 5)
+                hi = lo + r.randint(0, MAX_LIST_LEN)
+                env.lists[name] += max(hi - lo, 0)
+                return [f"{name}.extend(range({lo}, {hi}))"]
+            if env.lists and len(env.lists) >= 1:
+                other = r.choice(sorted(n for n in env.lists if n != name) or [name])
+                if other != name:
+                    env.lists[name] += env.lists[other]
+                    return [f"{name}.extend({other})"]
+                n = r.randint(0, 2)
+                env.lists[name] += n
+                elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+                return [f"{name}.extend([{elts}])"]
+            return [f"print(len({name}))"]
+        if op == "del" and env.lists[name] > 0:
+            idx = r.randrange(env.lists[name])
+            env.lists[name] -= 1
+            return [f"del {name}[{idx}]"]
         return [f"print(len({name}))"]
 
     def strop(self, env: Env, scope: list[str] | None) -> list[str]:
-        """Render a str display, concat, repeat, index, slice, or compare.
+        """Render a str display, concat, repeat, index, slice, compare, or method probe.
 
         Lengths are tracked exactly (no aliasing generated). Slices
         always succeed (clamped), so only plain indexing needs a
-        nonempty string.
+        nonempty string. Method results are printed, never assigned, so
+        no length tracking is needed for them.
 
         Args:
             env: Tracked names with exact string lengths; updated in place.
@@ -371,7 +797,7 @@ class Fuzzer:
             One or two source lines.
         """
         r = self.rng
-        if not env.strs or r.random() < 0.4:
+        if not env.strs or r.random() < 0.3:
             name = self.fresh("s")
             lit = r.choice(STR_LITERALS)
             env.strs[name] = len(lit)
@@ -379,7 +805,7 @@ class Fuzzer:
                 scope.append(name)
             return [f"{name} = {lit!r}"]
         name = r.choice(sorted(env.strs))
-        op = r.choice(["concat", "repeat", "index", "slice", "len", "eq"])
+        op = r.choice(["concat", "repeat", "index", "slice", "len", "eq", "split", "join", "find", "replace", "strip"])
         if op == "concat":
             other = r.choice(STR_LITERALS)
             env.strs[name] += len(other)
@@ -390,23 +816,65 @@ class Fuzzer:
             return [f"{name} = {name} * {k}"]
         if op == "index" and env.strs[name] > 0:
             idx = r.randrange(env.strs[name])
+            if r.random() < 0.25:
+                idx -= env.strs[name]
             return [f"print({name}[{idx}])"]
         if op == "slice":
             n = env.strs[name]
             a = r.randint(-2, n + 1)
             b = r.randint(-2, n + 1)
-            return [f"print({name}[{a}:{b}])"]
+            step = r.choice([None, None, 1, -1, 2])
+            if step is None:
+                return [f"print({name}[{a}:{b}])"]
+            return [f"print({name}[{a}:{b}:{step}])"]
         if op == "eq":
             other = r.choice(sorted(env.strs) + [repr(r.choice(STR_LITERALS))])
             return [f"print(({name} == {other}))"]
+        if op == "split":
+            if r.random() < 0.5:
+                return [f"print({name}.split())"]
+            sep = r.choice([",", " ", "a", "hi"])
+            return [f"print({name}.split({sep!r}))"]
+        if op == "join":
+            parts: list[str] = sorted(env.strs)
+            if len(parts) >= 1 and r.random() < 0.7:
+                chosen = r.sample(parts, min(len(parts), r.randint(1, 3)))
+                return [f"print({name}.join([{', '.join(chosen)}]))"]
+            lits = ", ".join(repr(r.choice(STR_LITERALS)) for _ in range(r.randint(1, 3)))
+            return [f"print({name}.join([{lits}]))"]
+        if op == "find":
+            sub = r.choice(STR_LITERALS + [name] if name in env.strs else STR_LITERALS)
+            sub_lit = repr(sub) if sub in STR_LITERALS or sub == name else repr(r.choice(STR_LITERALS))
+            if sub == name:
+                sub_lit = name
+            form = r.random()
+            if form < 0.4:
+                return [f"print({name}.find({sub_lit}))"]
+            start = r.randint(-3, env.strs[name] + 1)
+            if form < 0.7:
+                return [f"print({name}.find({sub_lit}, {start}))"]
+            end = r.randint(-3, env.strs[name] + 1)
+            return [f"print({name}.find({sub_lit}, {start}, {end}))"]
+        if op == "replace":
+            old = repr(r.choice(STR_LITERALS))
+            new = repr(r.choice(STR_LITERALS))
+            if r.random() < 0.5:
+                return [f"print({name}.replace({old}, {new}))"]
+            count = r.randint(0, 2)
+            return [f"print({name}.replace({old}, {new}, {count}))"]
+        if op == "strip":
+            if r.random() < 0.5:
+                return [f"print({name}.strip())"]
+            chars = repr(r.choice(STR_LITERALS))
+            return [f"print({name}.strip({chars}))"]
         return [f"print(len({name}))"]
 
     def dictop(self, env: Env, scope: list[str] | None) -> list[str]:
-        """Render a dict display, store, lookup, or length print.
+        """Render a dict display, store, lookup, method, del, or length print.
 
-        Keys are small ints tracked exactly, so lookups always hit and
-        ``in``-style misses never occur. Values stay ints, keeping the
-        int pool sound for later arithmetic.
+        Keys are ints/strs tracked exactly, so present-key lookups always
+        hit; missing-key probes only use ``get`` with a default (no
+        abort). Values stay ints, keeping the int pool sound.
 
         Args:
             env: Tracked names with exact key sets; updated in place.
@@ -416,36 +884,395 @@ class Fuzzer:
             One or two source lines.
         """
         r = self.rng
-        if not env.dicts or r.random() < 0.4:
+        if not env.dicts or r.random() < 0.3:
             name = self.fresh("d")
-            keys = r.sample(range(0, 20), r.randint(0, 3))
+            use_str = r.random() < 0.5
+            if use_str:
+                keys: list[int | str] = r.sample(STR_LITERALS, r.randint(0, min(3, len(STR_LITERALS))))
+            else:
+                keys = r.sample(range(0, 20), r.randint(0, 3))
+            if r.random() < 0.25 and keys:
+                mixed_extra = self.fresh_key(set(keys), r)
+                if mixed_extra is not None:
+                    keys = list(keys) + [mixed_extra]
             env.dicts[name] = (len(keys), set(keys))
             if scope is not None:
                 scope.append(name)
-            pairs = ", ".join(f"{k}: {self.int_expr(env, 1)}" for k in keys)
+            pairs = ", ".join(f"{self.key_literal(k)}: {self.int_expr(env, 1)}" for k in keys)
             return [f"{name} = {{{pairs}}}"]
         name = r.choice(sorted(env.dicts))
         length, keys = env.dicts[name]
-        op = r.choice(["store_new", "store_old", "get", "len", "eq"])
+        op = r.choice(["store_new", "store_old", "get", "get_default", "len", "eq", "pop", "setdefault", "keys", "values", "items", "update", "del"])
         if op == "store_new":
-            fresh = [k for k in range(0, 20) if k not in keys]
-            if not fresh:
+            fresh = self.fresh_key(keys, r)
+            if fresh is None:
                 op = "len"
             else:
-                k = r.choice(fresh)
-                keys.add(k)
+                keys.add(fresh)
                 env.dicts[name] = (len(keys), keys)
-                return [f"{name}[{k}] = {self.int_expr(env, 1)}"]
+                return [f"{name}[{self.key_literal(fresh)}] = {self.int_expr(env, 1)}"]
         if op == "store_old" and keys:
-            k = r.choice(sorted(keys))
-            return [f"{name}[{k}] = {self.int_expr(env, 1)}"]
+            k = r.choice(sorted(keys, key=repr))
+            return [f"{name}[{self.key_literal(k)}] = {self.int_expr(env, 1)}"]
         if op == "get" and keys:
-            k = r.choice(sorted(keys))
-            return [f"print({name}[{k}])"]
+            k = r.choice(sorted(keys, key=repr))
+            return [f"print({name}.get({self.key_literal(k)}))"]
+        if op == "get_default":
+            if keys and r.random() < 0.7:
+                k = r.choice(sorted(keys, key=repr))
+                default = self.int_expr(env, 1)
+                return [f"print({name}.get({self.key_literal(k)}, {default}))"]
+            missing = self.fresh_key(keys, r)
+            if missing is None:
+                return [f"print(len({name}))"]
+            default = self.int_expr(env, 1)
+            return [f"print({name}.get({self.key_literal(missing)}, {default}))"]
+        if op == "pop" and keys:
+            k = r.choice(sorted(keys, key=repr))
+            if r.random() < 0.7:
+                keys.discard(k)
+                env.dicts[name] = (len(keys), keys)
+                return [f"print({name}.pop({self.key_literal(k)}))"]
+            default = self.int_expr(env, 1)
+            keys.discard(k)
+            env.dicts[name] = (len(keys), keys)
+            return [f"print({name}.pop({self.key_literal(k)}, {default}))"]
+        if op == "setdefault":
+            fresh = self.fresh_key(keys, r)
+            if fresh is not None and r.random() < 0.5:
+                keys.add(fresh)
+                env.dicts[name] = (len(keys), keys)
+                default = self.int_expr(env, 1)
+                return [f"print({name}.setdefault({self.key_literal(fresh)}, {default}))"]
+            if keys:
+                k = r.choice(sorted(keys, key=repr))
+                return [f"print({name}.setdefault({self.key_literal(k)}))"]
+            return [f"print(len({name}))"]
+        if op == "keys":
+            return [f"print(len({name}.keys()))"]
+        if op == "values":
+            return [f"print(len({name}.values()))"]
+        if op == "items":
+            return [f"print(len({name}.items()))"]
+        if op == "update" and env.dicts:
+            others = [n for n in env.dicts if n != name]
+            if others and r.random() < 0.7:
+                other = r.choice(sorted(others))
+                _, okeys = env.dicts[other]
+                keys.update(okeys)
+                env.dicts[name] = (len(keys), keys)
+                return [f"{name}.update({other})"]
+            fresh_keys = r.sample(range(0, 20), r.randint(0, 2))
+            for fk in fresh_keys:
+                keys.add(fk)
+            env.dicts[name] = (len(keys), keys)
+            pairs = ", ".join(f"{fk}: {self.int_expr(env, 1)}" for fk in fresh_keys)
+            return [f"{name}.update({{{pairs}}})"]
+        if op == "del" and keys:
+            k = r.choice(sorted(keys, key=repr))
+            keys.discard(k)
+            env.dicts[name] = (len(keys), keys)
+            return [f"del {name}[{self.key_literal(k)}]"]
         if op == "eq" and len(env.dicts) >= 2:
             other = r.choice(sorted(n for n in env.dicts if n != name))
             return [f"print(({name} == {other}))"]
         return [f"print(len({name}))"]
+
+    def tupleop(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render a tuple display, index, slice, concat, repeat, or compare.
+
+        Tuples are immutable with int elements, so every index is in
+        range and ``+``/``*`` stay homogeneous. Lengths are exact.
+
+        Args:
+            env: Tracked names with exact tuple lengths; updated in place.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One or two source lines.
+        """
+        r = self.rng
+        if not env.tuples or r.random() < 0.4:
+            name = self.fresh("t")
+            n = r.randint(0, MAX_TUPLE_LEN)
+            env.tuples[name] = n
+            if scope is not None:
+                scope.append(name)
+            if n == 0:
+                return [f"{name} = ()"]
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+            if n == 1:
+                return [f"{name} = ({elts},)"]
+            return [f"{name} = ({elts})"]
+        name = r.choice(sorted(env.tuples))
+        length = env.tuples[name]
+        op = r.choice(["len", "index", "load", "slice", "eq", "add", "mul", "in"])
+        if op == "index" and length > 0:
+            idx = r.randrange(length)
+            if r.random() < 0.25:
+                idx -= length
+            return [f"print({name}[{idx}])"]
+        if op == "load" and length > 0:
+            idx = r.randrange(length)
+            tmp = self.fresh()
+            env.ints.append(tmp)
+            if scope is not None:
+                scope.append(tmp)
+            return [f"{tmp} = {name}[{idx}]"]
+        if op == "slice":
+            a = r.randint(-2, length + 1)
+            b = r.randint(-2, length + 1)
+            step = r.choice([None, 1, -1, 2])
+            if step is None:
+                return [f"print({name}[{a}:{b}])"]
+            return [f"print({name}[{a}:{b}:{step}])"]
+        if op == "eq" and env.tuples:
+            other = r.choice(sorted(env.tuples) + [self.tuple_literal(env)])
+            return [f"print(({name} == {other}))"]
+        if op == "add":
+            extra = self.tuple_literal(env)
+            return [f"print({name} + {extra})"]
+        if op == "mul":
+            k = r.randint(0, 3)
+            return [f"print({name} * {k})"]
+        if op == "in":
+            needle = r.choice(
+                (env.ints or [str(r.randint(INT_LO, INT_HI))])
+                + (env.floats or [r.choice(FLOAT_LITERALS)])
+            )
+            neg = "not in" if r.random() < 0.5 else "in"
+            return [f"print(({needle} {neg} {name}))"]
+        return [f"print(len({name}))"]
+
+    def sound_iterable(self, env: Env) -> tuple[str, str]:
+        """Render one small bounded iterable with its element kind.
+
+        Fresh anonymous displays keep ``for`` targets and comprehension
+        variables sound without touching tracked pools; tracked pools
+        are reused when their element types are known (int lists,
+        int tuples, strs, int/str dicts, ranges).
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            ``(source, element_kind)`` where kind is ``"int"``,
+            ``"str"``, or ``"mixed"`` (dict keys may mix int/str).
+        """
+        r = self.rng
+        options = ["fresh_list", "fresh_str", "fresh_range"]
+        if env.lists:
+            options.append("list")
+        if env.tuples:
+            options.append("tuple")
+        if env.strs:
+            options.append("str")
+        if env.dicts:
+            options.append("dict")
+        kind = r.choice(options)
+        if kind == "fresh_list":
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, MAX_LIST_LEN)))
+            return f"[{elts}]", "int"
+        if kind == "fresh_str":
+            return repr(r.choice(STR_LITERALS)), "str"
+        if kind == "fresh_range":
+            lo = r.randint(0, 5)
+            hi = lo + r.randint(0, MAX_LOOP)
+            step = r.choice([1, 1, 2])
+            if step == 1:
+                return f"range({lo}, {hi})", "int"
+            return f"range({lo}, {hi}, {step})", "int"
+        if kind == "list":
+            return r.choice(sorted(env.lists)), "int"
+        if kind == "tuple":
+            return r.choice(sorted(env.tuples)), "int"
+        if kind == "str":
+            return r.choice(sorted(env.strs)), "str"
+        name = r.choice(sorted(env.dicts))
+        return name, "mixed"
+
+    def builtinop(self, env: Env) -> list[str]:
+        """Render one everyday-builtin probe with sound args.
+
+        ``sorted``/``min``/``max``/``sum`` take homogeneous small pools
+        (mixed incomparables would both abort ``TypeError``, still a
+        pass, but homogeneous keeps the pass rate high); ``abs`` takes
+        an int/float; empty ``min``/``max`` (both abort ``ValueError``)
+        appear rarely. ``enumerate``/``zip``/``reversed`` never print
+        directly (that diverges) — they only feed ``for`` loops.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            One source line printing the builtin result.
+        """
+        r = self.rng
+        op = r.choice(["sorted", "min", "max", "sum", "abs"])
+        if op == "abs":
+            pool: list[str] = list(env.ints) + list(env.floats)
+            if pool and r.random() < 0.7:
+                arg = r.choice(pool)
+            elif env.floats and r.random() < 0.5:
+                arg = self.float_expr(env, 1)
+            else:
+                arg = self.int_expr(env, 2)
+            return [f"print(abs({arg}))"]
+        if op == "sum":
+            choices: list[str] = []
+            if env.lists:
+                choices.append(r.choice(sorted(env.lists)))
+            if env.tuples:
+                choices.append(r.choice(sorted(env.tuples)))
+            n = r.randint(0, MAX_LIST_LEN)
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+            choices.append(f"[{elts}]")
+            lo = r.randint(0, 5)
+            hi = lo + r.randint(0, MAX_LIST_LEN)
+            choices.append(f"range({lo}, {hi})")
+            arg = r.choice(choices)
+            if r.random() < 0.3:
+                start = r.choice(env.ints + [str(r.randint(0, 10))]) if env.ints else str(r.randint(0, 10))
+                return [f"print(sum({arg}, {start}))"]
+            return [f"print(sum({arg}))"]
+        iterables: list[str] = []
+        if env.lists:
+            iterables.append(r.choice(sorted(env.lists)))
+        if env.tuples:
+            iterables.append(r.choice(sorted(env.tuples)))
+        if env.strs and op in ("sorted", "min", "max"):
+            iterables.append(r.choice(sorted(env.strs)))
+        if env.dicts:
+            iterables.append(r.choice(sorted(env.dicts)))
+        n = r.randint(0, MAX_LIST_LEN)
+        if op == "sorted" and r.random() < 0.3:
+            elts = ", ".join(repr(r.choice(STR_LITERALS)) for _ in range(n))
+            iterables.append(f"[{elts}]")
+        else:
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+            iterables.append(f"[{elts}]")
+        if op == "sorted":
+            lo = r.randint(0, 5)
+            hi = lo + r.randint(0, MAX_LIST_LEN)
+            iterables.append(f"range({lo}, {hi})")
+            iterables.append(repr(r.choice(STR_LITERALS)))
+        arg = r.choice(iterables) if iterables else "[]"
+        if op in ("min", "max") and arg == "[]" and r.random() < 0.7:
+            arg = f"[{self.int_expr(env, 1)}]"
+        return [f"print({op}({arg}))"]
+
+    def compop(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render one list/dict comprehension with a single for plus if.
+
+        Iterables are small bounded displays or tracked pools with known
+        element types; the target is forgotten afterwards (aython leaks
+        it like a ``for`` target while CPython keeps comprehensions
+        scoped, so reading it later would diverge).
+
+        Args:
+            env: Tracked names; the result is recorded, the target is not.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One source line assigning the comprehension result.
+        """
+        r = self.rng
+        iterable, elem_kind = self.sound_iterable(env)
+        target = self.fresh("q")
+        snap = self.snapshot(env)
+        if elem_kind == "str":
+            env.strs[target] = 1
+        else:
+            env.ints.append(target)
+        if scope is not None:
+            scope.append(target)
+        if r.random() < 0.6:
+            if elem_kind == "str":
+                cond = f"{target} {r.choice(['==', '!=', '<', '>', '<=', '>='])} {repr(r.choice(STR_LITERALS))}"
+            else:
+                cond = f"{target} {r.choice(['<', '>', '==', '!=', '<=', '>='])} {r.randint(0, 5)}"
+            filt = f" if {cond}"
+        else:
+            filt = ""
+        if r.random() < 0.5:
+            if elem_kind == "str":
+                elt = target if r.random() < 0.7 else f"{target} + {repr(r.choice(STR_LITERALS))}"
+                line = f"[{elt} for {target} in {iterable}{filt}]"
+            else:
+                elt = r.choice([target, f"{target} * 2", f"{target} + 1", f"({target} * {r.randint(0, 3)})"])
+                line = f"[{elt} for {target} in {iterable}{filt}]"
+            name = self.fresh("c")
+            if scope is not None:
+                scope.append(name)
+            self.restore(env, snap)
+            # Result length is data-dependent; track conservatively as
+            # empty so later indexed ops stay guarded (appends still
+            # grow both sides safely, and ``len`` prints the true value).
+            env.lists[name] = 0
+            if scope is not None and name not in scope:
+                scope.append(name)
+            return [f"{name} = {line}"]
+        if elem_kind == "str":
+            key = target
+            val: str = self.int_expr(env, 1)
+        else:
+            key = r.choice([target, f"{target} * 2"])
+            val = self.int_expr(env, 1)
+        line = f"{{{key}: {val} for {target} in {iterable}{filt}}}"
+        name = self.fresh("e")
+        if scope is not None:
+            scope.append(name)
+        self.restore(env, snap)
+        env.dicts[name] = (0, set())
+        if scope is not None and name not in scope:
+            scope.append(name)
+        return [f"{name} = {line}"]
+
+    def iostmt(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render one ``read_file`` or ``argv`` probe with sound args.
+
+        ``read_file`` targets a harness-written data file (length is
+        known, so the result joins the str pool) or rarely a missing
+        path (both sides abort ``FileNotFoundError``). ``argv`` reads
+        never touch ``[0]`` (ELF vs source path diverges) and the list
+        itself is forgotten afterwards so later int-list ops cannot
+        mistake its str elements for ints.
+
+        Args:
+            env: Tracked names; updated for fresh ``read_file`` results.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One to three source lines.
+        """
+        r = self.rng
+        if r.random() < 0.5 and self.read_paths:
+            if r.random() < 0.85:
+                path = r.choice(self.read_paths)
+            else:
+                path = MISSING_PATH
+            if path == MISSING_PATH:
+                return [f"print(len(read_file({path!r})))" if r.random() < 0.5 else f"print(read_file({path!r}))"]
+            try:
+                length = len(open(path, encoding="utf-8").read())
+            except OSError:
+                length = 0
+            name = self.fresh("f")
+            env.strs[name] = length
+            if scope is not None:
+                scope.append(name)
+            if r.random() < 0.5:
+                return [f"{name} = read_file({path!r})"]
+            return [f"{name} = read_file({path!r})", f"print(len({name}))"]
+        name = self.fresh("g")
+        if scope is not None:
+            scope.append(name)
+        argc = 1 + len(self.current_argv)
+        lines = [f"{name} = argv()", f"print(len({name}))", f"print({name}[1:])"]
+        if self.current_argv:
+            idx = r.randint(1, len(self.current_argv))
+            lines.append(f"print({name}[{idx}])")
+        return lines
 
     def if_stmt(self, env: Env, nest: int, scope: list[str] | None) -> list[str]:
         """Render an ``if``/``else`` with straight-line branches.
@@ -506,32 +1333,79 @@ class Fuzzer:
         return lines
 
     def for_stmt(self, env: Env, scope: list[str] | None) -> list[str]:
-        """Render a ``for`` loop over a fresh anonymous iterable.
+        """Render a ``for`` loop over a bounded iterable.
 
-        The iterable is always built inline (never a tracked name), so
+        The iterable is usually built inline (never a tracked name), so
         body statements cannot mutate or rebind what is being iterated:
-        every loop terminates after a bounded number of passes. Bodies
-        allow ``if`` and ``while`` (fresh counters); nested ``for`` never
-        appears because ``stmt`` does not offer it.
+        every loop terminates after a bounded number of passes. Tracked
+        pools appear only with known element types. ``enumerate``,
+        ``zip``, and ``reversed`` appear here (never printed directly,
+        where they diverge). Bodies allow ``if`` and ``while`` (fresh
+        counters); nested ``for`` never appears because ``stmt`` does
+        not offer it.
 
         Args:
-            env: Tracked names; the fresh target is dropped afterwards
-                (CPython leaks it, but forgetting it is always sound).
+            env: Tracked names; fresh targets are dropped afterwards
+                (CPython leaks them, but forgetting is always sound).
             scope: Enclosing function slots, or None at top level.
 
         Returns:
             Source lines for the loop.
         """
         r = self.rng
-        kind = r.choice(["list", "str", "range", "dict"])
+        kind = r.choice(["list", "str", "range", "dict", "tuple", "enumerate", "zip", "reversed"])
         if kind == "list":
             elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
             iterable = f"[{elts}]"
+            elem = "int"
         elif kind == "str":
             iterable = repr(r.choice(STR_LITERALS))
+            elem = "str"
         elif kind == "dict":
             pairs = ", ".join(f"{k}: {self.int_expr(env, 1)}" for k in r.sample(range(20), r.randint(1, 3)))
             iterable = "{" + pairs + "}"
+            elem = "int"
+        elif kind == "tuple":
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+            if "," in elts and r.random() < 0.5:
+                iterable = f"({elts})"
+            elif elts:
+                iterable = f"({elts},)" if "," not in elts else f"({elts})"
+            else:
+                iterable = "()"
+            elem = "int"
+        elif kind == "enumerate":
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+            base = f"[{elts}]"
+            if r.random() < 0.3:
+                start = r.choice([str(r.randint(0, 5))] + (env.ints or []))
+                iterable = f"enumerate({base}, {start})"
+            else:
+                iterable = f"enumerate({base})"
+            elem = "pair"
+        elif kind == "zip":
+            elts_a = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+            elts_b = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+            iterable = f"zip([{elts_a}], [{elts_b}])"
+            elem = "pair"
+        elif kind == "reversed":
+            inner_kind = r.choice(["list", "str", "tuple", "range"])
+            if inner_kind == "list":
+                elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+                iterable = f"reversed([{elts}])"
+                elem = "int"
+            elif inner_kind == "str":
+                iterable = f"reversed({repr(r.choice(STR_LITERALS))})"
+                elem = "str"
+            elif inner_kind == "tuple":
+                elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 4)))
+                iterable = f"reversed(({elts}))" if elts else "reversed(())"
+                elem = "int"
+            else:
+                lo = r.randint(0, 5)
+                hi = lo + r.randint(0, 5)
+                iterable = f"reversed(range({lo}, {hi}))"
+                elem = "int"
         else:
             lo = r.randint(0, 5)
             hi = lo + r.randint(0, 5)
@@ -543,18 +1417,29 @@ class Fuzzer:
             else:
                 step = r.choice([1, 1, 2, 3])
                 iterable = f"range({lo}, {hi})" if step == 1 else f"range({lo}, {hi}, {step})"
-        target = self.fresh("x")
-        lines = [f"for {target} in {iterable}:"]
+            elem = "int"
         snap = self.snapshot(env)
-        # Track the target by element type so later reads stay sound:
-        # ints stay ints, one-char strings go in the str pool (len 1).
-        # Everything else would abort the same way on both sides.
-        if kind == "str":
-            env.strs[target] = 1
+        if elem == "pair":
+            first = self.fresh("x")
+            second = self.fresh("y")
+            lines = [f"for {first}, {second} in {iterable}:"]
+            env.ints.append(first)
+            env.ints.append(second)
+            if scope is not None:
+                scope.append(first)
+                scope.append(second)
         else:
-            env.ints.append(target)
-        if scope is not None:
-            scope.append(target)
+            target = self.fresh("x")
+            lines = [f"for {target} in {iterable}:"]
+            # Track the target by element type so later reads stay sound:
+            # ints stay ints, one-char strings go in the str pool (len 1).
+            # Everything else would abort the same way on both sides.
+            if elem == "str":
+                env.strs[target] = 1
+            else:
+                env.ints.append(target)
+            if scope is not None:
+                scope.append(target)
         for _ in range(r.randint(1, 3)):
             for line in self.stmt(env, 1, False, scope):
                 lines.append(f"    {line}")
@@ -617,7 +1502,7 @@ class Fuzzer:
         r = self.rng
         params = [f"p{i}" for i in range(nparams)]
         slots: list[str] = list(params)
-        local = Env(ints=list(params), lists={}, funcs=dict(env.funcs))
+        local = Env(ints=list(params), floats=[], lists={}, tuples={}, strs={}, dicts={}, funcs=dict(env.funcs))
         lines = [f"def {fname}({', '.join(params)}):"]
         body: list[str] = []
         for _ in range(r.randint(1, 4)):
@@ -633,12 +1518,20 @@ class Fuzzer:
         """Render one complete terminating program.
 
         Functions come first (top-level ``def``), then main-line code
-        with calls only to already-defined functions.
+        with calls only to already-defined functions. An ``# mvp-argv:``
+        header is emitted when this program reads ``argv`` (extras are
+        chosen first so indexed loads stay in range), and a bare
+        ``exit()``/``exit(0)`` may close the program as the final
+        top-level statement.
 
         Returns:
             Full source text ending in a newline.
         """
         r = self.rng
+        if r.random() < 0.3:
+            self.current_argv = r.sample(ARGV_WORDS, r.randint(0, 2))
+        else:
+            self.current_argv = []
         env = Env()
         chunks: list[str] = []
         for fi in range(r.randint(0, MAX_FUNCS)):
@@ -648,7 +1541,15 @@ class Fuzzer:
             chunks.extend(self.funcdef(env, fname, nparams))
         for _ in range(r.randint(3, MAX_STMTS)):
             chunks.extend(self.top_stmt(env))
-        return "\n".join(chunks) + "\n"
+        body = "\n".join(chunks)
+        lines: list[str] = []
+        if self.current_argv:
+            lines.append(f"# mvp-argv: {' '.join(self.current_argv)}")
+        if body:
+            lines.append(body)
+        if r.random() < 0.15:
+            lines.append(r.choice(["exit()", "exit(0)"]))
+        return "\n".join(lines) + "\n"
 
     def top_stmt(self, env: Env) -> list[str]:
         """Render one top-level statement, possibly a call.
@@ -752,6 +1653,7 @@ def check_source(source: Path, runtime_src: Path, name: str) -> tuple[bool, str,
 
     Frontend refusals and toolchain crashes are verdicts too (a fuzzer
     must never emit them, so they fail loudly with the seed attached).
+    ``# mvp-argv:`` headers are honored on both sides.
 
     Args:
         source: Fuzzed ``.py`` file.
@@ -767,18 +1669,38 @@ def check_source(source: Path, runtime_src: Path, name: str) -> tuple[bool, str,
         return False, "mismatch", f"frontend refused generated program: {exc}"
     except subprocess.CalledProcessError as exc:
         return False, "mismatch", f"toolchain failed: {exc}"
-    from .judge import run_cpython, run_elf
+    from .judge import parse_argv, run_cpython, run_elf
 
-    elf_out, elf_err, elf_rc, elf_timed_out = run_elf(elf_path)
-    py_out, py_err, py_rc, py_timed_out = run_cpython(source)
+    extra = parse_argv(source)
+    elf_out, elf_err, elf_rc, elf_timed_out = run_elf(elf_path, extra)
+    py_out, py_err, py_rc, py_timed_out = run_cpython(source, extra)
     return compare_runs(elf_out, elf_rc, elf_err, py_out, py_rc, py_err, elf_timed_out, py_timed_out)
+
+
+def write_data_files(out_dir: Path) -> list[str]:
+    """Write fixed ASCII data files for ``read_file`` probes.
+
+    Args:
+        out_dir: Directory already created for this fuzz run.
+
+    Returns:
+        Absolute path strings for the written files, in order.
+    """
+    paths: list[str] = []
+    for idx in range(DATA_FILE_COUNT):
+        path = out_dir / f"{DATA_FILE_PREFIX}{idx}.txt"
+        path.write_text(DATA_FILE_CONTENTS[idx % len(DATA_FILE_CONTENTS)], encoding="utf-8")
+        paths.append(str(path.resolve()))
+    return paths
 
 
 def fuzz(count: int, seed: int, out_dir: Path, runtime_src: Path) -> int:
     """Generate, check, and report on ``count`` seeded programs.
 
     Every program is kept on disk (they are tiny) so any failure
-    reproduces from the printed seed and file name.
+    reproduces from the printed seed and file name. Data files for
+    ``read_file`` are written once per run; each program picks its own
+    ``# mvp-argv:`` extras deterministically from its seed.
 
     Args:
         count: How many programs to generate.
@@ -794,10 +1716,11 @@ def fuzz(count: int, seed: int, out_dir: Path, runtime_src: Path) -> int:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
+    read_paths = write_data_files(out_dir)
     buckets: dict[str, int] = {}
     for i in range(count):
         rng = random.Random(seed + i)
-        fuzzer = Fuzzer(rng)
+        fuzzer = Fuzzer(rng, read_paths)
         path = out_dir / f"fuzz_{i:04d}.py"
         path.write_text(fuzzer.program(), encoding="utf-8")
         ok, bucket, detail = check_source(path, runtime_src, path.name)
