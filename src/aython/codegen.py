@@ -754,6 +754,25 @@ def _emit_augassign(node: ast.AugAssign, frame: Frame, depth: int) -> list[str]:
     return lines
 
 
+def _test_yields_immortal(test: ast.expr) -> bool:
+    """Decide whether a branch test value is provably immortal.
+
+    Comparison results (``obj_eq``/``obj_lt``/``obj_contains``/``obj_is``
+    and siblings) and ``not`` results (``aython_not``) are always the
+    ``True``/``False`` singletons, so releasing them is a provable no-op
+    call the emitter can skip. Every other expression may hand back heap.
+
+    Args:
+        test: The ``if``/``while`` test expression.
+
+    Returns:
+        True when the evaluated test value needs no decref.
+    """
+    if isinstance(test, ast.Compare):
+        return True
+    return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+
+
 def _emit_if(node: ast.If, frame: Frame, depth: int) -> list[str]:
     """Emit ``if``/``elif``/``else`` with normalized truthiness.
 
@@ -789,8 +808,15 @@ def _emit_if(node: ast.If, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, {t_val}  # arg = test value (helper borrows it)",
         f"call {RUNTIME_NOT}  # rax = immortal (!test): False means truthy",
         f"mov {t_norm}, rax  # park the immortal negation (no decref: immortal)",
-        f"mov rdi, {t_val}  # release the original test value",
-        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+    ]
+    if _test_yields_immortal(node.test):
+        lines.append("# test value is immortal (comparison or `not`): no decref call")
+    else:
+        lines += [
+            f"mov rdi, {t_val}  # release the original test value",
+            f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        ]
+    lines += [
         f"mov rax, {t_norm}  # reload (!test): calls above clobbered rax AND flags",
         f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
         f"cmp rax, rcx  # !test == False means the test was truthy; the jump reads these flags",
@@ -845,8 +871,15 @@ def _emit_while(node: ast.While, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, {t_val}  # arg = test value (helper borrows it)",
         f"call {RUNTIME_NOT}  # rax = immortal (!test)",
         f"mov {t_norm}, rax  # park the immortal negation (no decref: immortal)",
-        f"mov rdi, {t_val}  # release the original test value",
-        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+    ]
+    if _test_yields_immortal(node.test):
+        lines.append("# test value is immortal (comparison or `not`): no decref call")
+    else:
+        lines += [
+            f"mov rdi, {t_val}  # release the original test value",
+            f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        ]
+    lines += [
         f"mov rax, {t_norm}  # reload (!test): calls clobbered rax AND flags",
         f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
         f"cmp rax, rcx  # !test == False means truthy; the jump reads these flags",
