@@ -128,7 +128,14 @@ after power the same way: new node tags 40–46 (`DEFAULT`, `VARARG`,
 `KWDEFAULT`, `KWARG`, `DSTAR`) spell params and unpackings, with plain
 positionals staying bare names so every pre-flexsig sexp is
 byte-identical; `raise` args keep stars refused (gated on the call's
-keyword flag, matching the reference).
+keyword flag, matching the reference). Tuple `except` handlers landed
+after flexsigs the same way: no new node tag exists — the handler's
+kind child is a `TUPLE` node of `NAME` leaves, printed `(handler
+(tuple (name A) (name B)) (block ...))` (`(tuple)` when empty), so
+every pre-tuple sexp is byte-identical. A parenthesized single
+(`except (A):`) parses to the same bare `NAME` leaf `ast` yields, and
+each listed name must be supported on both sides (unknown names stay
+`unsupported`, keeping refusal parity).
 
 ## Slice 5 (done)
 

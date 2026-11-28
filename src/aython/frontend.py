@@ -11,7 +11,8 @@ supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
 tuple-of-names unpacked per element), ``try``/``except``/``finally`` (no
-``else``, no ``as`` bindings; bare ``raise`` only re-raising inside an
+``else``, no ``as`` bindings; handlers name one kind, a tuple of kinds,
+or nothing; bare ``raise`` only re-raising inside an
 ``except`` body), ``raise <Kind>`` (or ``Kind(...)``),
 ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
 with positional args, defaults, ``*args`` (or bare ``*``), keyword-only
@@ -1340,8 +1341,9 @@ _in_handler_depth = 0
 def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a ``try``/``except``/``finally`` block without ``else``.
 
-    Each handler catches one named kind (or everything for a bare
-    ``except:`` or ``except Exception:``); ``as`` bindings are refused
+    Each handler catches one named kind, a tuple of named kinds (an
+    empty tuple never matches, like CPython), or everything for a bare
+    ``except:`` or ``except Exception:``; ``as`` bindings are refused
     because the runtime carries only a kind id, never an object. Bodies
     may use every supported statement, including nested ``try``. A
     ``finally`` body runs on normal completion and on every unwind path
@@ -1357,7 +1359,8 @@ def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]],
 
     Raises:
         FrontendError: On ``else``, on ``as`` bindings, on handler kinds
-            outside the supported set, or on a bare ``try`` with neither
+            outside the supported set (a tuple element that is not a
+            supported Name names it), or on a bare ``try`` with neither
             ``except`` nor ``finally``.
     """
     global _in_handler_depth
@@ -1372,8 +1375,13 @@ def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]],
             pass
         elif isinstance(handler.type, ast.Name) and handler.type.id in EXC_KINDS:
             pass
+        elif isinstance(handler.type, ast.Tuple):
+            for elt in handler.type.elts:
+                if not (isinstance(elt, ast.Name) and elt.id in EXC_KINDS):
+                    bad = elt.id if isinstance(elt, ast.Name) else ast.dump(elt)
+                    raise _unsupported(f"except kind {bad!r} (tuple of supported Names only)")
         else:
-            raise _unsupported("except kind (one supported Name or bare)")
+            raise _unsupported("except kind (one supported Name, tuple of Names, or bare)")
     for stmt in node.body:
         check_statement(stmt, variables, funcs, scope)
     for handler in node.handlers:

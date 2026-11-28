@@ -46,6 +46,9 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (return)  (return <expr>)
     (del <base> <index>)
     (try (block ...) (handler <kind|*> (block ...)) ...)
+
+    A tuple handler spells its kinds as a ``(tuple ...)`` of ``(name
+    ...)`` leaves (``(tuple)`` when empty), mirroring expression tuples.
     (raise <Kind>)  (raise <Kind> <args>)
 
     (num <digits>)  (float <text>)  (str "<escaped>")
@@ -636,7 +639,8 @@ class _Dumper:
 
         Raises:
             SexpError: On ``else``/``finally``, ``as`` bindings, or
-                handler kinds outside the supported set.
+                handler kinds outside the supported set (each tuple
+                element must be a supported Name).
         """
         line = node.lineno
         if node.orelse:
@@ -654,6 +658,14 @@ class _Dumper:
                 kind = "*"
             elif isinstance(handler.type, ast.Name) and handler.type.id in EXC_KINDS:
                 kind = handler.type.id
+            elif isinstance(handler.type, ast.Tuple):
+                kinds: list[str] = []
+                for elt in handler.type.elts:
+                    elt_line = getattr(elt, "lineno", None) or handler.lineno or line
+                    if not (isinstance(elt, ast.Name) and elt.id in EXC_KINDS):
+                        raise _unsupported(elt_line)
+                    kinds.append(f"(name {elt.id})")
+                kind = "(tuple)" if not kinds else f"(tuple {' '.join(kinds)})"
             else:
                 raise _unsupported(handler.lineno or line)
             handlers.append(f"(handler {kind} {self._block(handler.body, depth)})")
