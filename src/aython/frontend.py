@@ -17,9 +17,11 @@ tuple-of-names unpacked per element), ``try``/``except``/``finally`` (no
 with positional args and ``return``, and ``Expr``
 holding a ``Call``. Supported expressions:
 int/float/bool/None constants, ASCII-only ``str`` literals, ``List``,
-``Tuple``, ``Dict``, and ``Set`` displays, list/dict comprehensions with one
-``for`` plus optional ``if`` filters (desugared to ``for`` +
-``append``/setitem), ``f"..."`` strings with plain ``{expr}``
+``Tuple``, ``Dict``, and ``Set`` displays, list/dict/set comprehensions
+with one or more ``for`` clauses plus optional ``if`` filters (desugared
+to nested ``for`` loops plus ``append``/setitem/``add``; generator
+expressions refused; every target is flat and shares the enclosing
+scope), ``f"..."`` strings with plain ``{expr}``
 interpolation over int/str/bool/None (no conversions or format specs),
 ``BinOp`` (``+ - * / // %``; ``-`` on two sets is the difference),
 ``UnaryOp``
@@ -422,8 +424,10 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
         raise _unsupported("starred expression")
     elif isinstance(node, ast.IfExp):
         raise _unsupported("if expression")
-    elif isinstance(node, (ast.GeneratorExp, ast.SetComp)):
-        raise _unsupported("comprehension (only list/dict comprehensions supported)")
+    elif isinstance(node, ast.GeneratorExp):
+        raise _unsupported("generator expression (lazy iterator out of scope; use a list/set/dict comprehension)")
+    elif isinstance(node, ast.SetComp):
+        _check_setcomp(node, variables, funcs, scope)
     elif isinstance(node, ast.Attribute):
         raise _unsupported("attribute access (only a.append(v) calls allowed)")
     elif isinstance(node, ast.NamedExpr):
@@ -820,20 +824,112 @@ def _check_method_call(
         check_expr(argument, variables, funcs, scope)
 
 
-def _has_nested_comp(node: ast.AST) -> bool:
-    """Decide whether a subtree holds a nested comprehension.
+def _check_comp_generators(
+    generators: list[ast.comprehension],
+    variables: list[str],
+    funcs: dict[str, list[str]],
+    scope: list[str] | None,
+) -> None:
+    """Validate the ``for``/``if`` clauses of a comprehension, in order.
+
+    Each generator is checked before its target is bound, so the first
+    iterable cannot read the first target while every later iterable
+    and filter may read every earlier target (``[y for x in a for y in
+    x]``). Targets are flat (a plain ``Name`` or a flat tuple of
+    ``Name`` nodes, like the ``for`` target) and share the enclosing
+    scope: each one is remembered in ``variables`` exactly like a loop
+    target, leaking afterwards unlike CPython's isolated comprehension
+    scope. Nested comprehensions inside any iterable, filter, or element
+    expression are admitted: they validate recursively through
+    :func:`check_expr`.
 
     Args:
-        node: Root of the subtree to inspect (elt, iter, or condition).
+        generators: The comprehension's ``for`` clauses, at least one.
+        variables: Ordered accumulator of variable names; extended with
+            each generator target in order.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
 
-    Returns:
-        True when the subtree contains a ``ListComp``, ``DictComp``,
-        ``GeneratorExp``, or ``SetComp`` anywhere inside.
+    Raises:
+        FrontendError: On an empty clause list, an async generator, or
+            a non-flat target.
     """
-    for child in ast.walk(node):
-        if isinstance(child, (ast.ListComp, ast.DictComp, ast.GeneratorExp, ast.SetComp)):
-            return True
-    return False
+    if not generators:
+        raise _unsupported("comprehension without for (at least one for clause)")
+    for gen in generators:
+        if gen.is_async:
+            raise _unsupported("async comprehension")
+        check_expr(gen.iter, variables, funcs, scope)
+        _check_comp_target(gen.target, variables)
+        for cond in gen.ifs:
+            check_expr(cond, variables, funcs, scope)
+
+
+def _check_listcomp(node: ast.ListComp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a list comprehension with ``for`` clauses plus ``if`` filters.
+
+    Every generator desugars to one nested ``for`` loop in codegen, with
+    each ``if`` filtering its own level; the element appends only when
+    every filter passes. Targets share the enclosing scope (they leak,
+    like ``for`` targets), unlike CPython.
+
+    Args:
+        node: The ``ListComp`` node with elt and one or more generators.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On async loops or bad targets.
+    """
+    _check_comp_generators(node.generators, variables, funcs, scope)
+    check_expr(node.elt, variables, funcs, scope)
+
+
+def _check_dictcomp(node: ast.DictComp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a dict comprehension with ``for`` clauses plus ``if`` filters.
+
+    The generators desugar to nested ``for`` loops plus setitem in
+    codegen, under the same multi-``for``, nesting, and shared-scope
+    rules as list comprehensions.
+
+    Args:
+        node: The ``DictComp`` node with key, value, and generators.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On async loops or bad targets.
+    """
+    _check_comp_generators(node.generators, variables, funcs, scope)
+    check_expr(node.key, variables, funcs, scope)
+    check_expr(node.value, variables, funcs, scope)
+
+
+def _check_setcomp(node: ast.SetComp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a set comprehension with ``for`` clauses plus ``if`` filters.
+
+    The generators desugar to nested ``for`` loops plus ``set_add`` in
+    codegen, under the same multi-``for``, nesting, and shared-scope
+    rules as list comprehensions. Any hashable element is admitted at
+    runtime (unhashable ones abort ``TypeError``, like a set display);
+    ``str`` members are legal but order-observable output over them
+    (printing or iterating the result) is excluded from the corpus and
+    the fuzzer, because CPython randomizes string hashes per run and
+    disagrees with itself there — the same rule set displays follow.
+
+    Args:
+        node: The ``SetComp`` node with elt and one or more generators.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating nested expressions.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On async loops or bad targets.
+    """
+    _check_comp_generators(node.generators, variables, funcs, scope)
+    check_expr(node.elt, variables, funcs, scope)
 
 
 def _check_comp_target(target: ast.expr, variables: list[str]) -> list[str]:
@@ -860,77 +956,6 @@ def _check_comp_target(target: ast.expr, variables: list[str]) -> list[str]:
             _remember(variables, name)
         return names
     raise _unsupported("comprehension target (plain name or tuple of names only)")
-
-
-def _check_listcomp(node: ast.ListComp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a list comprehension with one ``for`` plus ``if`` filters.
-
-    The single generator desugars to the existing ``for`` plus
-    ``append`` in codegen. Multiple generators, async generators, and
-    nested comprehensions are refused. The target shares the enclosing
-    scope (it leaks, like a ``for`` target), unlike CPython's isolated
-    comprehension scope, which is documented.
-
-    Args:
-        node: The ``ListComp`` node with elt and one generator.
-        variables: Ordered accumulator of variable names.
-        funcs: Function table for validating nested expressions.
-        scope: Enclosing function slots, or None at module top level.
-
-    Raises:
-        FrontendError: On multiple generators, async loops, nested
-            comprehensions, or bad targets.
-    """
-    if len(node.generators) != 1:
-        raise _unsupported("multiple comprehension generators (single for only)")
-    gen = node.generators[0]
-    if gen.is_async:
-        raise _unsupported("async comprehension")
-    if _has_nested_comp(gen.iter) or _has_nested_comp(node.elt):
-        raise _unsupported("nested comprehension (comprehensions do not nest)")
-    for cond in gen.ifs:
-        if _has_nested_comp(cond):
-            raise _unsupported("nested comprehension (comprehensions do not nest)")
-    check_expr(gen.iter, variables, funcs, scope)
-    _check_comp_target(gen.target, variables)
-    for cond in gen.ifs:
-        check_expr(cond, variables, funcs, scope)
-    check_expr(node.elt, variables, funcs, scope)
-
-
-def _check_dictcomp(node: ast.DictComp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a dict comprehension with one ``for`` plus ``if`` filters.
-
-    The single generator desugars to the existing ``for`` plus
-    setitem in codegen. The same single-``for``, no-nesting, shared-scope
-    rules as list comprehensions apply here.
-
-    Args:
-        node: The ``DictComp`` node with key, value, and one generator.
-        variables: Ordered accumulator of variable names.
-        funcs: Function table for validating nested expressions.
-        scope: Enclosing function slots, or None at module top level.
-
-    Raises:
-        FrontendError: On multiple generators, async loops, nested
-            comprehensions, or bad targets.
-    """
-    if len(node.generators) != 1:
-        raise _unsupported("multiple comprehension generators (single for only)")
-    gen = node.generators[0]
-    if gen.is_async:
-        raise _unsupported("async comprehension")
-    if _has_nested_comp(gen.iter) or _has_nested_comp(node.key) or _has_nested_comp(node.value):
-        raise _unsupported("nested comprehension (comprehensions do not nest)")
-    for cond in gen.ifs:
-        if _has_nested_comp(cond):
-            raise _unsupported("nested comprehension (comprehensions do not nest)")
-    check_expr(gen.iter, variables, funcs, scope)
-    _check_comp_target(gen.target, variables)
-    for cond in gen.ifs:
-        check_expr(cond, variables, funcs, scope)
-    check_expr(node.key, variables, funcs, scope)
-    check_expr(node.value, variables, funcs, scope)
 
 
 def _check_joinedstr(node: ast.JoinedStr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
