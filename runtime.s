@@ -1122,6 +1122,131 @@ int_xor:  # entry, rdi rsi are borrowed operands
     pop rbp  # restore rbp
     ret  # return new owned int in rax
 
+# ---- slice shifts: int_shl, int_shr, int_invert -----------------------------
+# CPython orders shifts between & and +/- (`1 | 2 << 3` is `1 | 16`), and
+# `~x` is exactly `-x-1`. All three take int-like operands (bools count
+# as 1/0, like every arithmetic helper) and always box a fresh int —
+# even for two bools (`True << 1` is the int 2 in CPython, not True).
+# A negative count aborts ValueError, like CPython. Counts past the i64
+# range diverge on purpose: CPython would grow a bigint, while the MVP
+# has none, so a nonzero left shift of 64+ aborts OverflowError (only
+# `0 << big` stays 0) and a right shift of 63+ saturates to the sign
+# (0 for non-negatives, -1 for negatives), which is what the infinite
+# sign-extension converges to.
+.p2align 4  # align function to 16 bytes
+.globl int_shl  # make int_shl visible to linker
+.type int_shl, @function  # declare int_shl as function
+int_shl:  # entry, rdi rsi are borrowed operands
+    push rbp  # save rbp for frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # save rbx, holds left operand
+    push r12  # save r12, holds right operand
+    push r13  # save r13, scratch saved
+    push r14  # save r14, scratch saved
+    push r15  # save r15, keeps stack aligned
+    mov rbx, rdi  # rbx keeps left borrowed object
+    mov r12, rsi  # r12 keeps right borrowed object
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
+    mov rax, [rbx + 16]  # rax gets left boxed value
+    mov rcx, [r12 + 16]  # rcx gets raw shift count
+    test rcx, rcx  # negative count?
+    js abort_value  # yes: CPython raises ValueError here
+    cmp rcx, 64  # count past the i64 range?
+    jae .Lshl_big  # yes: only 0 << big stays 0, the rest overflow
+    shl rax, cl  # rax = value << count (cl is the count: rcx < 64)
+    mov rdx, rax  # rdx keeps the shifted value for the round-trip
+    sar rdx, cl  # arithmetic back-shift must recover the input ...
+    cmp rdx, [rbx + 16]  # ... else bits fell off the top: OverflowError
+    jne abort_overflow  # lost bits mean the true product needs a bigint
+    mov rdi, rax  # rdi gets raw result for int_new
+    call int_new  # box result as new owned int
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+.Lshl_big:  # count >= 64: CPython grows a bigint past this point
+    test rax, rax  # 0 << big is still 0, like CPython?
+    jnz abort_overflow  # nonzero: the true product needs a bigint
+    xor edi, edi  # rdi = raw 0 for int_new
+    call int_new  # box 0 as new owned int
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int 0 in rax
+
+.p2align 4  # align function to 16 bytes
+.globl int_shr  # make int_shr visible to linker
+.type int_shr, @function  # declare int_shr as function
+int_shr:  # entry, rdi rsi are borrowed operands
+    push rbp  # save rbp for frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # save rbx, holds left operand
+    push r12  # save r12, holds right operand
+    push r13  # save r13, scratch saved
+    push r14  # save r14, scratch saved
+    push r15  # save r15, keeps stack aligned
+    mov rbx, rdi  # rbx keeps left borrowed object
+    mov r12, rsi  # r12 keeps right borrowed object
+    call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
+    mov rax, [rbx + 16]  # rax gets left boxed value
+    mov rcx, [r12 + 16]  # rcx gets raw shift count
+    test rcx, rcx  # negative count?
+    js abort_value  # yes: CPython raises ValueError here
+    cmp rcx, 63  # count past the sign bit?
+    jae .Lshr_big  # yes: saturate to the sign below
+    sar rax, cl  # rax = arithmetic value >> count (cl is the count)
+    mov rdi, rax  # rdi gets raw result for int_new
+    call int_new  # box result as new owned int
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+.Lshr_big:  # count >= 63: infinite sign-extension converges here
+    sar rax, 63  # replicate the sign bit: -1 for negatives, 0 else
+    mov rdi, rax  # rdi gets raw saturated result for int_new
+    call int_new  # box result as new owned int
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+
+.p2align 4  # align function to 16 bytes
+.globl int_invert  # make int_invert visible to linker
+.type int_invert, @function  # declare int_invert as function
+int_invert:  # entry, rdi holds borrowed int pointer
+    push rbp  # save rbp for frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # save rbx, holds operand
+    push r12  # save r12, keeps stack aligned
+    push r13  # save r13, scratch saved
+    push r14  # save r14, scratch saved
+    push r15  # save r15, keeps stack aligned
+    mov rbx, rdi  # rbx keeps borrowed operand object
+    call check_intlike_rbx  # operand must be int-like; bools count as 1/0
+    mov rax, [rbx + 16]  # rax gets boxed value
+    not rax  # rax = ~value == -value-1, exact for every i64
+    mov rdi, rax  # rdi gets raw result for int_new
+    call int_new  # box result as new owned int
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+
 .p2align 4  # align function to 16 bytes
 .globl int_mul  # make int_mul visible to linker
 .type int_mul, @function  # declare int_mul as function

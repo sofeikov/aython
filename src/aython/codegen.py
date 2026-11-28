@@ -261,6 +261,9 @@ RUNTIME_SET_SYMDIFF = "set_symdiff"
 RUNTIME_INT_OR = "int_or"
 RUNTIME_INT_AND = "int_and"
 RUNTIME_INT_XOR = "int_xor"
+RUNTIME_INT_SHL = "int_shl"
+RUNTIME_INT_SHR = "int_shr"
+RUNTIME_INT_INVERT = "int_invert"
 RUNTIME_SET_UPDATE = "set_update"
 RUNTIME_SET_UNION_ITER = "set_union_iter"
 RUNTIME_SET_INTERSECTION_ITER = "set_intersection_iter"
@@ -309,6 +312,8 @@ _BINOP_HELPERS = {
     ast.BitOr: RUNTIME_INT_OR,
     ast.BitAnd: RUNTIME_INT_AND,
     ast.BitXor: RUNTIME_INT_XOR,
+    ast.LShift: RUNTIME_INT_SHL,
+    ast.RShift: RUNTIME_INT_SHR,
 }
 _CMP_HELPERS = {
     ast.Lt: RUNTIME_CMP_LT,
@@ -1822,7 +1827,7 @@ def _emit_binary(helper: str, left: ast.expr, right: ast.expr, frame: Frame, dep
 
 
 def _emit_unary(node: ast.UnaryOp, frame: Frame, depth: int) -> list[str]:
-    """Emit ``-x`` via ``int_neg`` or ``not x`` via ``aython_not``.
+    """Emit ``-x`` via ``int_neg``, ``~x`` via ``int_invert``, or ``not x`` via ``aython_not``.
 
     Args:
         node: Validated unary node (``USub`` or ``Not``).
@@ -1837,6 +1842,8 @@ def _emit_unary(node: ast.UnaryOp, frame: Frame, depth: int) -> list[str]:
     """
     if isinstance(node.op, ast.USub):
         helper = RUNTIME_INT_NEG
+    elif isinstance(node.op, ast.Invert):
+        helper = RUNTIME_INT_INVERT
     elif isinstance(node.op, ast.Not):
         helper = RUNTIME_NOT
     else:
