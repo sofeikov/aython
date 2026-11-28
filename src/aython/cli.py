@@ -40,6 +40,7 @@ def configure_logging(verbose: bool) -> None:
 @app.command()
 def run(
     source: Path = typer.Argument(..., help="Program .py file to compile and execute."),
+    args: list[str] = typer.Argument(None, help="Arguments forwarded to the program (seen via argv())."),
     runtime: Path | None = typer.Option(None, help="Path to runtime.s (default: beside program or cwd)."),
     verbose: bool = typer.Option(False, help="Debug logging."),
 ) -> None:
@@ -54,6 +55,7 @@ def run(
 
     Args:
         source: Program file; ``.s.gen``/``.o``/``.elf`` land beside it.
+        args: Extra process arguments, visible to the program's ``argv()``.
         runtime: Optional explicit ``runtime.s`` location.
         verbose: Enable debug logging.
 
@@ -69,7 +71,7 @@ def run(
         raise typer.Exit(EXIT_FAIL) from exc
     log.info("running %s", elf_path)
     try:
-        completed = subprocess.run([str(elf_path)], timeout=judge.ELF_TIMEOUT_S)
+        completed = subprocess.run([str(elf_path)] + list(args or []), timeout=judge.ELF_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         sys.stderr.write("aython: timeout\n")
         log.error("timed out after %ds: %s", judge.ELF_TIMEOUT_S, elf_path)

@@ -20,7 +20,8 @@ int/bool/None constants, ASCII-only ``str`` literals, ``List``,
 (``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``), ``Subscript`` loads and slices,
-``Name`` loads, and calls to ``print``/``len``/``range``/methods
+``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
+``argv``/``exit``/methods
 (``str``: ``split``/``join``/``find``/``replace``/``strip``;
 ``list``: ``append``/``extend``/``pop``/``remove``; ``dict``:
 ``get``/``pop``/``keys``/``values``/``items``/``update``/
@@ -617,7 +618,7 @@ def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict
 
 
 def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a call to ``print``/``len``/methods or a user function.
+    """Validate a call to ``print``/``len``/``range``/``read_file``/``argv``/``exit``/methods or a user function.
 
     Arity is checked at runtime (the callee compares the passed count
     and aborts ``TypeError``), so this only validates that every
@@ -649,6 +650,21 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
     if isinstance(func, ast.Name) and func.id == "range":
         if not 1 <= len(node.args) <= 3:
             raise _unsupported("range arity (one to three arguments)")
+        for argument in node.args:
+            check_expr(argument, variables, funcs, scope)
+        return
+    if isinstance(func, ast.Name) and func.id == "read_file":
+        if len(node.args) != 1:
+            raise _unsupported("read_file arity (exactly one argument)")
+        check_expr(node.args[0], variables, funcs, scope)
+        return
+    if isinstance(func, ast.Name) and func.id == "argv":
+        if node.args:
+            raise _unsupported("argv arity (no arguments)")
+        return
+    if isinstance(func, ast.Name) and func.id == "exit":
+        if len(node.args) > 1:
+            raise _unsupported("exit arity (at most one argument)")
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
         return
@@ -786,7 +802,7 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
             raise _unsupported("def argument annotation")
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
-    if node.name in ("print", "len", "range"):
+    if node.name in ("print", "len", "range", "read_file", "argv", "exit"):
         raise _unsupported(f"def {node.name} (builtin name)")
     funcs[node.name] = [arg.arg for arg in node.args.args]
 
@@ -870,7 +886,7 @@ def _check_return(node: ast.Return, variables: list[str], funcs: dict[str, list[
 
 
 # Exception kinds the runtime can unwind, mirroring CPython names. Zero
-# means catch-all (bare ``except:`` or ``except Exception:``); 1..9 are
+# means catch-all (bare ``except:`` or ``except Exception:``); 1..10 are
 # the ``exc_check`` kind ids in runtime.s, in the same order.
 EXC_KINDS: dict[str, int] = {
     "Exception": 0,
@@ -883,6 +899,7 @@ EXC_KINDS: dict[str, int] = {
     "OverflowError": 7,
     "MemoryError": 8,
     "RecursionError": 9,
+    "FileNotFoundError": 10,
 }
 
 
