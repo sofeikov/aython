@@ -40,6 +40,9 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (while <test> (block ...))
     (for <target> <iter> (block ...))
     (def <name> (<params>) (block ...))
+        params: <id> | (default (name <id>) <expr>)
+              | (vararg (name <id>)) | (star) | (kwonly (name <id>))
+              | (kwdefault (name <id>) <expr>) | (kwarg (name <id>))
     (return)  (return <expr>)
     (del <base> <index>)
     (try (block ...) (handler <kind|*> (block ...)) ...)
@@ -50,7 +53,7 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (binop <op> <l> <r>)  (unary <op> <x>)  (boolop and|or <v> ...)
     (cmp <op> <l> <r>)    op: < <= == != > >= is is-not in not-in
     (call <callee> <args>)  callee: (name f) | (attr <recv> <meth>)
-    (kw (name <k>) <v>)
+    (kw (name <k>) <v>)  (star <expr>)  (dstar <expr>)
     (list ...)  (tuple ...)  (dict (pair <k> <v>) ...)
     (index <base> <idx>)  (slice <base> <lo> <hi> <step>)
     (listcomp <elt> (comp <t> <iter> <ifs>))
@@ -524,19 +527,28 @@ class _Dumper:
         return f"(for {rendered_target} {walked} {body})"
 
     def _def(self, node: ast.FunctionDef | ast.AsyncFunctionDef, depth: int) -> str:
-        """Render a top-level function definition.
+        """Render a top-level function definition with flexible params.
+
+        Plain positionals stay bare names (``(def f (a b) ...)``), so
+        every pre-flexsig sexp is byte-identical; new shapes only appear
+        for new constructs: ``(default b <expr>)`` for a positional
+        default, ``(vararg args)`` for ``*args``, ``(star)`` for a bare
+        ``*``, ``(kwonly c)`` for a required keyword-only param,
+        ``(kwdefault d <expr>)`` for a defaulted one, and ``(kwarg kw)``
+        for ``**kwargs``. Order is source order, so a default after a
+        star is unambiguously keyword-only on both sides of the diff.
 
         Args:
-            node: The ``def`` node with a plain positional signature.
+            node: The ``def`` node with a flexible signature.
             depth: Function-nesting depth; definitions only at zero.
 
         Returns:
             The ``(def ...)`` sexp.
 
         Raises:
-            SexpError: On nested defs, decorators, defaults, varargs,
-                or keyword-only args. Parameter and return annotations
-                are parsed and ignored (never evaluated).
+            SexpError: On nested defs, decorators, positional-only
+                params, or duplicate params. Parameter and return
+                annotations are parsed and ignored (never evaluated).
         """
         line = node.lineno
         if depth != 0:
@@ -545,15 +557,41 @@ class _Dumper:
             raise _unsupported(line)
         if node.decorator_list:
             raise _unsupported(line)
-        if node.args.vararg is not None or node.args.kwarg is not None:
+        if node.args.posonlyargs:
             raise _unsupported(line)
-        if node.args.kwonlyargs:
-            raise _unsupported(line)
-        if node.args.defaults or node.args.kw_defaults:
-            raise _unsupported(line)
+        seen: set[str] = set()
+        for arg in list(node.args.args) + list(node.args.kwonlyargs):
+            if arg.arg in seen:
+                raise _unsupported(line)
+            seen.add(arg.arg)
+        if node.args.vararg is not None:
+            if node.args.vararg.arg in seen:
+                raise _unsupported(line)
+            seen.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            if node.args.kwarg.arg in seen:
+                raise _unsupported(line)
+            seen.add(node.args.kwarg.arg)
         params: list[str] = []
-        for arg in node.args.args:
-            params.append(arg.arg)
+        npos = len(node.args.args)
+        ndefaults = len(node.args.defaults)
+        for index, arg in enumerate(node.args.args):
+            if index >= npos - ndefaults:
+                default = node.args.defaults[index - (npos - ndefaults)]
+                params.append(f"(default (name {arg.arg}) {self.expr(default)})")
+            else:
+                params.append(arg.arg)
+        if node.args.vararg is not None:
+            params.append(f"(vararg (name {node.args.vararg.arg}))")
+        elif node.args.kwonlyargs:
+            params.append("(star)")
+        for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+            if default is not None:
+                params.append(f"(kwdefault (name {arg.arg}) {self.expr(default)})")
+            else:
+                params.append(f"(kwonly (name {arg.arg}))")
+        if node.args.kwarg is not None:
+            params.append(f"(kwarg (name {node.args.kwarg.arg}))")
         body = self._block(node.body, depth + 1)
         return f"(def {node.name} ({' '.join(params)}) {body})"
 
@@ -873,7 +911,10 @@ class _Dumper:
         return self.expr(node)
 
     def _call(self, node: ast.Call) -> str:
-        """Render a call with positional and keyword arguments.
+        """Render a call with positional, keyword, and unpacked arguments.
+
+        ``*xs`` spells ``(star <expr>)`` and ``**d`` spells ``(dstar
+        <expr>)``; plain keywords keep the ``(kw ...)`` shape.
 
         Args:
             node: The ``Call`` node; the callee is a plain name or an
@@ -883,7 +924,7 @@ class _Dumper:
             The ``(call ...)`` sexp.
 
         Raises:
-            SexpError: On ``**`` keywords or computed callees.
+            SexpError: On computed callees.
         """
         line = node.lineno
         func = node.func
@@ -896,12 +937,14 @@ class _Dumper:
         args: list[str] = []
         for arg in node.args:
             if isinstance(arg, ast.Starred):
-                raise _unsupported(line)
-            args.append(self.expr(arg))
+                args.append(f"(star {self.expr(arg.value)})")
+            else:
+                args.append(self.expr(arg))
         for keyword in node.keywords:
             if keyword.arg is None:
-                raise _unsupported(line)
-            args.append(f"(kw (name {keyword.arg}) {self.expr(keyword.value)})")
+                args.append(f"(dstar {self.expr(keyword.value)})")
+            else:
+                args.append(f"(kw (name {keyword.arg}) {self.expr(keyword.value)})")
         if args:
             return f"(call {callee} {' '.join(args)})"
         return f"(call {callee})"

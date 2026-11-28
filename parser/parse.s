@@ -808,6 +808,20 @@ s_attr:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(attr"  # attr head
 s_kw:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(kw"  # kw head
+s_starxp:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(star"  # star-arg head (bare "(star)" has no children)
+s_dstar:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(dstar"  # double-star head
+s_default:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(default"  # default-param head
+s_vararg:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(vararg"  # vararg-param head
+s_kwonly:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(kwonly"  # keyword-only head
+s_kwdefault:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(kwdefault"  # defaulted keyword-only head
+s_kwarg:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(kwarg"  # kwarg-param head
 s_list:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(list"  # list head
 s_tuple:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -939,8 +953,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # ===== slice 3: recursive-descent parser plus canonical sexp printer =====
 .text  # back to executable code (the .bss block above is data)
 # Node layout (bump-allocated in the arena, 8-byte aligned):
-# +0  tag  : u64 node kind (1 BLOCK .. 39 DOC, see .Pparse dispatch)
-# +8  info : u64 high 32 = aux (op id, or text length for leaves),
+# +0  tag  : u64 node kind (1 BLOCK .. 46 DSTAR, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
 #            low 32 = source line of the leading token
 # +16 nch  : u64 child count
 # +24 ch[] : u64 child pointers (nch entries); leaves carry text
@@ -3178,8 +3191,55 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jne .Pargs_expr  # no: a plain or keyword argument starts here
     mov rax, [rbx + 24]  # rax = operator text pointer (any length)
     cmp byte ptr [rax], 0x2a  # "*" star?
-    je .Pargs_unsup  # yes: starred arguments are refused
-    jmp .Pargs_expr  # anything else: an expression starts here
+    jne .Pargs_expr  # no: an expression starts here
+    test r14d, r14d  # unpackings allowed here? (raise args refuse them)
+    jz .Pargs_unsup  # no: starred arguments are refused
+    mov rax, [rbx + 24]  # rax = star text pointer
+    inc rax  # rax = where the second star must start (adjacency)
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pargs_star  # no: a single "*" unpacking
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte?
+    jne .Pargs_star  # no: a single "*" unpacking
+    cmp qword ptr [rbx + 32 + 24], rax  # next text starts right after this star?
+    jne .Pargs_star  # no: spaced stars are one unpacking (the rest dies in Pexpr)
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x2a  # next a star too ("**" unpacking)?
+    jne .Pargs_star  # no: a single "*" unpacking
+    lea rdi, [rbx + 64]  # rdi = cursor past both stars
+    call .Pexpr  # rax = value, rdx = cursor past it
+    test rax, rax  # value refused?
+    jz .Pargs_fail  # yes: unwind with -1 (rdx already the offender)
+    mov r15, rax  # r15 = value node
+    mov rbx, rdx  # rbx = cursor after the value
+    push r15  # spill the value (pairs with the node spill below)
+    mov esi, [r15 + 8]  # esi = value line (low half of info)
+    mov rdi, 46  # rdi = tag DSTAR
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = DSTAR node (stack spills survive: untouched)
+    pop r15  # r15 = value node again
+    mov [rax + 24], r15  # child 0 = value
+    mov rdi, rax  # rdi = DSTAR node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    jmp .Pargs_sep  # check the separator after the argument
+.Pargs_star:  # a single "*" unpacking at rbx
+    lea rdi, [rbx + 32]  # rdi = cursor past the star
+    call .Pexpr  # rax = value, rdx = cursor past it
+    test rax, rax  # value refused?
+    jz .Pargs_fail  # yes: unwind with -1 (rdx already the offender)
+    mov r15, rax  # r15 = value node
+    mov rbx, rdx  # rbx = cursor after the value
+    push r15  # spill the value (pairs with the node spill below)
+    mov esi, [r15 + 8]  # esi = value line (low half of info)
+    mov rdi, 42  # rdi = tag STAR
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = STAR node (stack spills survive: untouched)
+    pop r15  # r15 = value node again
+    mov [rax + 24], r15  # child 0 = value
+    mov rdi, rax  # rdi = STAR node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    jmp .Pargs_sep  # check the separator after the argument
 .Pargs_expr:  # check for NAME "=" (a keyword argument) at rbx
     test r14d, r14d  # keywords allowed here?
     jz .Pargs_pos  # no: every argument is positional
@@ -5040,6 +5100,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     add rbx, 32  # rbx = cursor past "("
     call .Ptmp_mark  # rax = temp depth for the parameters
     mov r13, rax  # r13 = mark
+    xor r15d, r15d  # r15d = star-state: 0 positional, 1 keyword-only
     cmp qword ptr [rbx], 4  # OP kind (maybe ")")?
     jne .Pdef_param  # no: a parameter starts here
     cmp qword ptr [rbx + 16], 1  # single-byte operator?
@@ -5048,48 +5109,316 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp byte ptr [rax], 0x29  # ")" close paren?
     jne .Pdef_param  # no: a parameter starts here
     add rbx, 32  # yes: rbx = cursor past ")"
-    jmp .Pdef_ret  # no parameters to collect (still check for "->")
-.Pdef_param:  # one more parameter at rbx
-    cmp qword ptr [rbx], 1  # NAME kind?
-    jne .Pdef_unsup_rbx  # no: only plain names (no star/defaults)
-    mov eax, [rbx + 8]  # eax = name line (low half of info)
+    jmp .Pdef_ret  # no parameters: still check for "->"
+.Pdef_param:  # one more parameter at rbx (r15d = 0 positional, 1 kwonly)
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pdef_name  # no: a named parameter starts here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pdef_bad  # no: junk inside the parameter list
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2a  # "*" star?
+    jne .Pdef_bad  # no: junk inside the parameter list
+    mov rax, [rbx + 24]  # rax = star text pointer
+    inc rax  # rax = where the second star must start (adjacency)
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pdef_star1  # no: a single "*" section
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte?
+    jne .Pdef_star1  # no: a single "*" section
+    cmp qword ptr [rbx + 32 + 24], rax  # next text starts right after this star?
+    jne .Pdef_star1  # no: spaced stars are one section (the rest dies below)
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x2a  # next a star too ("**" kwargs)?
+    jne .Pdef_star1  # no: a single "*" section
+    cmp qword ptr [rbx + 64], 1  # token past "**" a NAME?
+    jne .Pdef_unsup_rbx  # no: "**" needs a name
+    mov eax, [rbx + 64 + 8]  # eax = kwarg-name line (low half of info)
     mov rsi, rax  # rsi = line for the NAME node
     mov rdi, 14  # rdi = tag NAME
     xor edx, edx  # rdx = aux 0
     mov rcx, 2  # rcx = two children (pointer, length)
-    call .Palloc  # rax = NAME node (rbx/r13/r14 survive)
-    mov rcx, [rbx + 24]  # rcx = name text pointer
+    call .Palloc  # rax = NAME node (rbx/r13/r14/r15 survive)
+    mov rcx, [rbx + 64 + 24]  # rcx = kwarg-name text pointer
     mov [rax + 24], rcx  # child 0 = text pointer
-    mov rcx, [rbx + 16]  # rcx = name text length
+    mov rcx, [rbx + 64 + 16]  # rcx = kwarg-name text length
     mov [rax + 32], rcx  # child 1 = text length
-    mov rdi, rax  # rdi = NAME node
+    mov r10, rax  # r10 = NAME node (survives the KWARG alloc below)
+    mov esi, [rax + 8]  # esi = name line (low half of info)
+    mov rdi, 45  # rdi = tag KWARG
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = KWARG node (r10/rbx survive: only rdi/rsi/rdx/rcx/r8/r9 die)
+    mov [rax + 24], r10  # child 0 = name
+    mov rdi, rax  # rdi = KWARG node
     call .Ptmp_push  # stash it above the mark (rbx cursor survives)
-    add rbx, 32  # rbx = cursor past the name
-.Pdef_op:  # operator at rbx (past a name or an annotation)
+    add rbx, 96  # rbx = cursor past "**" and the name
     cmp qword ptr [rbx], 4  # OP kind?
-    jne .Pdef_bad  # no: junk inside the parameter list
+    jne .Pdef_bad  # no: junk after "**kw"
     cmp qword ptr [rbx + 16], 1  # single-byte operator?
-    jne .Pdef_bad  # no: junk inside the parameter list
+    jne .Pdef_bad  # no: junk after "**kw"
     mov rax, [rbx + 24]  # rax = operator text pointer
-    mov al, [rax]  # al = the operator byte
-    cmp al, 0x2c  # "," comma?
-    je .Pdef_comma  # yes: another parameter may follow
-    cmp al, 0x29  # ")" close paren?
+    cmp byte ptr [rax], 0x29  # ")" close paren?
     je .Pdef_close  # yes: the list ends here
-    cmp al, 0x2a  # "*" star?
-    je .Pdef_unsup_rbx  # yes: starred parameters are refused
-    cmp al, 0x3d  # "=" default?
-    je .Pdef_unsup_rbx  # yes: defaults are refused
-    cmp al, 0x3a  # ":" annotation?
-    je .Pdef_annot  # yes: parse and discard the type
-    jmp .Pdef_bad  # anything else: junk inside the parameter list
-.Pdef_annot:  # ":" annotation at rbx: parse one expression, discard it
+    cmp byte ptr [rax], 0x3a  # ":" annotation?
+    je .Pdef_kwarg_annot  # yes: parse and discard the type
+    cmp byte ptr [rax], 0x2c  # "," comma?
+    jne .Pdef_bad  # no: "**kw" must be last (trailing comma alone may follow)
+    cmp qword ptr [rbx + 32], 4  # token past "," an OP?
+    jne .Pdef_bad  # no: "**kw" must be last
+    cmp qword ptr [rbx + 32 + 16], 1  # single-byte?
+    jne .Pdef_bad  # no: "**kw" must be last
+    mov rax, [rbx + 32 + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    jne .Pdef_bad  # no: "**kw" must be last
+    add rbx, 64  # rbx = cursor past "," and ")"
+    jmp .Pdef_ret  # trailing comma: still check for "->"
+.Pdef_kwarg_annot:  # ":" after **kw: parse and discard the type
     lea rdi, [rbx + 32]  # rdi = cursor past ":"
     call .Pexpr  # rax = type node (discarded), rdx = cursor past it
     test rax, rax  # type refused?
     jz .Pdef_fail  # yes: unwind with 0 (rdx already the offender)
     mov rbx, rdx  # rbx = cursor after the type
-    jmp .Pdef_op  # re-check for "," ")" "*" "="
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pdef_bad  # no: junk after the annotation
+    cmp qword ptr [rbx + 16], 1  # single-byte?
+    jne .Pdef_bad  # no: junk after the annotation
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    je .Pdef_close  # yes: the list ends here
+    cmp byte ptr [rax], 0x2c  # "," comma?
+    jne .Pdef_bad  # kwargs stay last: only ")" or a trailing comma may follow
+    cmp qword ptr [rbx + 32], 4  # token past "," an OP?
+    jne .Pdef_bad  # no: "**kw" must be last
+    cmp qword ptr [rbx + 32 + 16], 1  # single-byte?
+    jne .Pdef_bad  # no: "**kw" must be last
+    mov rax, [rbx + 32 + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    jne .Pdef_bad  # no: "**kw" must be last
+    add rbx, 64  # rbx = cursor past "," and ")"
+    jmp .Pdef_ret  # the list ends here: still check for "->"
+.Pdef_star1:  # a single "*" section at rbx (r15d still 0: no star seen yet)
+    cmp r15d, 1  # already past a star?
+    je .Pdef_bad  # yes: two star sections is junk
+    cmp qword ptr [rbx + 32], 1  # token past "*" a NAME?
+    jne .Pdef_starbare  # no: maybe a bare "*" before ","
+    mov eax, [rbx + 32 + 8]  # eax = vararg-name line (low half of info)
+    mov rsi, rax  # rsi = line for the NAME node
+    mov rdi, 14  # rdi = tag NAME
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (pointer, length)
+    call .Palloc  # rax = NAME node (rbx/r13/r14/r15 survive)
+    mov rcx, [rbx + 32 + 24]  # rcx = vararg-name text pointer
+    mov [rax + 24], rcx  # child 0 = text pointer
+    mov rcx, [rbx + 32 + 16]  # rcx = vararg-name text length
+    mov [rax + 32], rcx  # child 1 = text length
+    mov r10, rax  # r10 = NAME node (survives the VARARG alloc below)
+    mov esi, [rax + 8]  # esi = name line (low half of info)
+    mov rdi, 41  # rdi = tag VARARG
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = VARARG node (r10/rbx survive)
+    mov [rax + 24], r10  # child 0 = name
+    mov rdi, rax  # rdi = VARARG node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    add rbx, 64  # rbx = cursor past "*" and the name
+    mov r15d, 1  # star seen: the rest are keyword-only
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pdef_bad  # no: junk after "*args"
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pdef_bad  # no: junk after "*args"
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2c  # "," comma?
+    je .Pdef_comma  # yes: more parameters may follow
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    je .Pdef_close  # yes: the list ends here
+    cmp byte ptr [rax], 0x3a  # ":" annotation?
+    je .Pdef_star_annot  # yes: parse and discard the type
+    jmp .Pdef_bad  # anything else: junk after "*args"
+.Pdef_star_annot:  # ":" after *args: parse and discard the type
+    lea rdi, [rbx + 32]  # rdi = cursor past ":"
+    call .Pexpr  # rax = type node (discarded), rdx = cursor past it
+    test rax, rax  # type refused?
+    jz .Pdef_fail  # yes: unwind with 0 (rdx already the offender)
+    mov rbx, rdx  # rbx = cursor after the type
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pdef_bad  # no: junk after the annotation
+    cmp qword ptr [rbx + 16], 1  # single-byte?
+    jne .Pdef_bad  # no: junk after the annotation
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2c  # "," comma?
+    je .Pdef_comma  # yes: more parameters may follow
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    je .Pdef_close  # yes: the list ends here
+    jmp .Pdef_bad  # anything else: junk after the annotation
+.Pdef_starbare:  # a bare "*" at rbx: the next token decides
+    cmp qword ptr [rbx + 32], 4  # token past "*" an OP?
+    jne .Pdef_bad  # no: a bare "*" needs a "," (a name took the VARARG path)
+    cmp qword ptr [rbx + 32 + 16], 1  # single-byte?
+    jne .Pdef_bad  # no: a bare "*" needs a ","
+    mov rax, [rbx + 32 + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2c  # "," comma?
+    je .Pdef_starbare_plain  # yes: build the STAR node below
+    jmp .Pdef_bad  # no: a bare "*" needs a "," (CPython also rejects "*:")
+.Pdef_starbare_plain:  # "," follows the star: line comes from the "*" token
+    mov eax, [rbx + 8]  # eax = star line (low half of info)
+    mov rsi, rax  # rsi = line for the STAR node
+    add rbx, 64  # rbx = cursor past "*" and ","
+    jmp .Pdef_star_build  # share the STAR node build below
+.Pdef_star_build:  # rsi = star line: build the STAR node
+    mov rdi, 42  # rdi = tag STAR
+    xor edx, edx  # rdx = aux 0
+    xor ecx, ecx  # rcx = no children
+    call .Palloc  # rax = STAR node (rbx/r13/r14/r15 survive)
+    mov rdi, rax  # rdi = STAR node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    mov r15d, 1  # star seen: the rest are keyword-only
+    jmp .Pdef_param  # another parameter starts here
+.Pdef_name:  # a named parameter at rbx (NAME kind)
+    mov eax, [rbx + 8]  # eax = name line (low half of info)
+    mov rsi, rax  # rsi = line for the NAME node
+    mov rdi, 14  # rdi = tag NAME
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (pointer, length)
+    call .Palloc  # rax = NAME node (rbx/r13/r14/r15 survive)
+    mov rcx, [rbx + 24]  # rcx = name text pointer
+    mov [rax + 24], rcx  # child 0 = text pointer
+    mov rcx, [rbx + 16]  # rcx = name text length
+    mov [rax + 32], rcx  # child 1 = text length
+    cmp qword ptr [rbx + 32], 4  # token past the name an OP?
+    jne .Pdef_bad  # no: junk inside the parameter list
+    cmp qword ptr [rbx + 32 + 16], 1  # single-byte operator?
+    jne .Pdef_bad  # no: junk inside the parameter list
+    mov rcx, [rbx + 32 + 24]  # rcx = operator text pointer
+    cmp byte ptr [rcx], 0x3d  # "=" default?
+    je .Pdef_default  # yes: parse the default value
+    cmp byte ptr [rcx], 0x2f  # "/" positional-only?
+    je .Pdef_unsup_rbx  # yes: positional-only params are refused
+    cmp byte ptr [rcx], 0x2a  # "*" star?
+    je .Pdef_unsup_rbx  # yes: starred parameters need a "," first
+    cmp byte ptr [rcx], 0x2c  # "," comma?
+    je .Pdef_name_comma  # yes: a plain parameter
+    cmp byte ptr [rcx], 0x29  # ")" close paren?
+    je .Pdef_name_close  # yes: the list ends here
+    cmp byte ptr [rcx], 0x3a  # ":" annotation?
+    je .Pdef_name_annot  # yes: parse and discard the type
+    jmp .Pdef_bad  # anything else: junk inside the parameter list
+.Pdef_name_comma:  # a plain named parameter, "," follows at rbx+32
+    cmp r15d, 1  # past the star?
+    je .Pdef_kwonly_push  # yes: wrap the NAME in KWONLY first
+    mov rdi, rax  # rdi = NAME node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    add rbx, 64  # rbx = cursor past the name and ","
+    jmp .Pdef_param  # another parameter starts here
+.Pdef_kwonly_push:  # a plain keyword-only name in rax: wrap and stash
+    mov r10, rax  # r10 = NAME node (survives the KWONLY alloc below)
+    mov esi, [rax + 8]  # esi = name line (low half of info)
+    mov rdi, 43  # rdi = tag KWONLY
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = KWONLY node (r10/rbx survive)
+    mov [rax + 24], r10  # child 0 = name
+    mov rdi, rax  # rdi = KWONLY node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    add rbx, 64  # rbx = cursor past the name and ","
+    jmp .Pdef_param  # another parameter starts here
+.Pdef_name_close:  # a plain named parameter, ")" follows at rbx+32
+    cmp r15d, 1  # past the star?
+    je .Pdef_kwonly_close  # yes: wrap the NAME in KWONLY first
+    mov rdi, rax  # rdi = NAME node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    add rbx, 64  # rbx = cursor past the name and ")"
+    jmp .Pdef_ret  # the list ends here: still check for "->"
+.Pdef_kwonly_close:  # a plain keyword-only name in rax at the end: wrap it
+    mov r10, rax  # r10 = NAME node (survives the KWONLY alloc below)
+    mov esi, [rax + 8]  # esi = name line (low half of info)
+    mov rdi, 43  # rdi = tag KWONLY
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = KWONLY node (r10/rbx survive)
+    mov [rax + 24], r10  # child 0 = name
+    mov rdi, rax  # rdi = KWONLY node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    add rbx, 64  # rbx = cursor past the name and ")"
+    jmp .Pdef_ret  # the list ends here: still check for "->"
+.Pdef_default:  # "NAME =" at rbx: parse the default value after rbx+64
+    push rax  # spill the NAME node (pairs with the pad below)
+    sub rsp, 8  # pad: two slots keep calls 16-aligned
+    lea rdi, [rbx + 64]  # rdi = cursor past the name and "="
+    call .Pexpr  # rax = default value, rdx = cursor past it
+    test rax, rax  # value refused?
+    jz .Pdef_deffail  # yes: unwind with 0 (pops the spill first)
+    mov rbx, rdx  # rbx = cursor after the value
+    add rsp, 8  # drop the pad
+    pop rdi  # rdi = NAME node again (stack balanced)
+    mov r10, rdi  # r10 = NAME node (survives Palloc: only r8/r9 die besides inputs)
+    mov r11, rax  # r11 = VALUE node (survives Palloc the same way)
+    mov esi, [r10 + 8]  # esi = name line (low half of info)
+    cmp r15d, 1  # past the star?
+    je .Pdef_makekwdef  # yes: a KWDEFAULT node
+    mov rdi, 40  # rdi = tag DEFAULT
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = DEFAULT node (r10/r11/rbx survive)
+    mov [rax + 24], r10  # child 0 = name
+    mov [rax + 32], r11  # child 1 = value
+    mov rdi, rax  # rdi = DEFAULT node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    jmp .Pdef_default_sep  # check the separator after the default
+.Pdef_makekwdef:  # a keyword-only default: NAME in r10, VALUE in r11
+    mov rdi, 44  # rdi = tag KWDEFAULT
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = KWDEFAULT node (r10/r11/rbx survive)
+    mov [rax + 24], r10  # child 0 = name
+    mov [rax + 32], r11  # child 1 = value
+    mov rdi, rax  # rdi = KWDEFAULT node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    jmp .Pdef_default_sep  # check the separator after the default
+.Pdef_deffail:  # a default value refused: drop the spills, unwind with 0
+    add rsp, 8  # drop the pad
+    pop rax  # drop the NAME spill (rdx already the offender)
+    jmp .Pdef_fail  # unwind with 0 (frame pushes restored there)
+.Pdef_default_sep:  # separator at rbx after a default value: "," or ")"
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pdef_bad  # no: junk after the default
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pdef_bad  # no: junk after the default
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2c  # "," comma?
+    je .Pdef_comma  # yes: another parameter may follow
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    je .Pdef_close  # yes: the list ends here
+    jmp .Pdef_bad  # anything else: junk after the default
+.Pdef_name_annot:  # ":" at rbx+32 (after NAME at rbx): parse and discard the type
+    push rax  # spill the NAME node (pairs with the pad below)
+    sub rsp, 8  # pad: keep calls 16-aligned
+    lea rdi, [rbx + 64]  # rdi = cursor past the name and ":"
+    call .Pexpr  # rax = type node (discarded), rdx = cursor past it
+    test rax, rax  # type refused?
+    jz .Pdef_adeffail  # yes: unwind with 0 (pops the spill first)
+    mov rbx, rdx  # rbx = cursor after the type
+    add rsp, 8  # drop the pad
+    pop rax  # rax = NAME node again
+    sub rbx, 32  # rbx = operator minus one token: re-dispatch below
+    jmp .Pdef_annot_sep  # share the post-annotation operator check
+.Pdef_adeffail:  # annotation refused: drop the spills, unwind with 0
+    add rsp, 8  # drop the pad
+    pop rax  # drop the NAME spill (rdx already the offender)
+    jmp .Pdef_fail  # unwind with 0 (frame pushes restored there)
+.Pdef_annot_sep:  # operator at rbx+32 after an annotation, NAME node in rax
+    cmp qword ptr [rbx + 32], 4  # OP kind?
+    jne .Pdef_bad  # no: junk after the annotation
+    cmp qword ptr [rbx + 32 + 16], 1  # single-byte operator?
+    jne .Pdef_bad  # no: junk after the annotation
+    mov rcx, [rbx + 32 + 24]  # rcx = operator text pointer
+    cmp byte ptr [rcx], 0x3d  # "=" default?
+    je .Pdef_default  # yes: parse the default value (NAME in rax)
+    cmp byte ptr [rcx], 0x2f  # "/" positional-only?
+    je .Pdef_unsup_rbx  # yes: positional-only params are refused
+    cmp byte ptr [rcx], 0x2c  # "," comma?
+    je .Pdef_name_comma  # yes: a plain parameter (kwonly handled inside)
+    cmp byte ptr [rcx], 0x29  # ")" close paren?
+    je .Pdef_name_close  # yes: the list ends here (kwonly handled inside)
+    jmp .Pdef_bad  # anything else: junk after the annotation
 .Pdef_comma:  # "," at rbx: trailing ")" ends, else another parameter
     add rbx, 32  # rbx = cursor past ","
     cmp qword ptr [rbx], 4  # OP kind?
@@ -6377,7 +6706,21 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_lit  # yes: a literal chunk
     cmp rax, 38  # FIELD tag?
     je .Ppr_field  # yes: an interpolation
-    ud2  # unreachable: the parser only builds tags 1..39
+    cmp rax, 40  # DEFAULT tag?
+    je .Ppr_default  # yes: a positional default
+    cmp rax, 41  # VARARG tag?
+    je .Ppr_vararg  # yes: a *args param
+    cmp rax, 42  # STAR tag?
+    je .Ppr_star  # yes: a bare * or a *arg
+    cmp rax, 43  # KWONLY tag?
+    je .Ppr_kwonly  # yes: a keyword-only param
+    cmp rax, 44  # KWDEFAULT tag?
+    je .Ppr_kwdefault  # yes: a defaulted keyword-only param
+    cmp rax, 45  # KWARG tag?
+    je .Ppr_kwarg  # yes: a **kwargs param
+    cmp rax, 46  # DSTAR tag?
+    je .Ppr_dstar  # yes: a ** unpacking
+    ud2  # unreachable: the parser only builds tags 1..46
 .Ppr_name:  # a NAME leaf: "(name TEXT)"
     lea rsi, [rip + s_name]  # "(name " with the trailing space
     call .Pemit_c  # write the head
@@ -6638,18 +6981,25 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
     jmp .Pprint_out  # done with this node
-.Ppr_params:  # print bare parameter names [r13, r14) of rbx: no frame
+.Ppr_params:  # print params [r13, r14) of rbx: bare NAMEs, whole nodes else
     cmp r13, r14  # index past the parameters?
     jae .Ppr_params_out  # yes: every parameter printed
     cmp r13, 2  # first parameter?
     je .Ppr_param_first  # yes: no leading separator
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
-.Ppr_param_first:  # print one bare name
-    mov rax, [rbx + 24 + r13*8]  # rax = parameter NAME leaf
+.Ppr_param_first:  # print one bare name or one whole param node
+    mov rax, [rbx + 24 + r13*8]  # rax = parameter node
+    cmp qword ptr [rax], 14  # NAME tag?
+    jne .Ppr_param_node  # no: a complex param, print the whole node
     mov rsi, [rax + 24]  # rsi = name text pointer
     mov rdx, [rax + 32]  # rdx = name text length
     call .Pemit  # write the name bytes (preserves rbx/r13/r14)
+    inc r13  # next parameter
+    jmp .Ppr_params  # print it
+.Ppr_param_node:  # a complex param node: print it whole
+    mov rdi, rax  # rdi = param node
+    call .Pprint  # print the whole node (preserves rbx/r13/r14)
     inc r13  # next parameter
     jmp .Ppr_params  # print it
 .Ppr_params_out:  # every parameter printed
@@ -6945,6 +7295,69 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pprint_out  # done with this node
 .Ppr_kw:  # "(kw (name KEY) VALUE)"
     lea rsi, [rip + s_kw]  # "(kw" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_star:  # "(star)" bare or "(star EXPR)" unpacking
+    lea rsi, [rip + s_starxp]  # "(star" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count (0 bare, 1 unpacking)
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_dstar:  # "(dstar EXPR)"
+    lea rsi, [rip + s_dstar]  # "(dstar" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_default:  # "(default (name NAME) VALUE)"
+    lea rsi, [rip + s_default]  # "(default" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_vararg:  # "(vararg (name NAME))"
+    lea rsi, [rip + s_vararg]  # "(vararg" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_kwonly:  # "(kwonly (name NAME))"
+    lea rsi, [rip + s_kwonly]  # "(kwonly" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_kwdefault:  # "(kwdefault (name NAME) VALUE)"
+    lea rsi, [rip + s_kwdefault]  # "(kwdefault" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_kwarg:  # "(kwarg (name NAME))"
+    lea rsi, [rip + s_kwarg]  # "(kwarg" head
     call .Pemit_c  # write the head
     xor r13d, r13d  # r13 = first child index
     mov r14, [rbx + 16]  # r14 = child count
