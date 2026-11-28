@@ -889,7 +889,9 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
     the handlers. An abort anywhere inside (including inside a callee)
     restores the entry's ``rbp``/``rsp`` and lands on the handler label
     with the kind id in ``exc_kind``. Dispatch compares that id against
-    each named handler in order; a bare handler or ``Exception`` matches
+    each named handler in order (``except RuntimeError`` also matches
+    ``RecursionError``, mirroring CPython's subclass rule — the only
+    such pair among supported kinds); a bare handler or ``Exception`` matches
     everything, and a total miss jumps to ``exc_propagate`` to keep
     unwinding outward. Locals abandoned mid-expression on the throw path
     leak by design (the frame is discarded whole).
@@ -923,6 +925,19 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
         kind = handler.type.id if isinstance(handler.type, ast.Name) else None
         if kind is None or kind == "Exception":
             lines.append(f"jmp .Ltry_h{n}_{i}  # catch-all handler {i}: no compare needed")
+        elif kind == "RuntimeError":
+            # CPython hierarchy within our kinds: RecursionError subclasses
+            # RuntimeError, so `except RuntimeError` catches both. No other
+            # supported kind has a supported parent (Overflow/ZeroDivision
+            # derive from ArithmeticError, Index/Key from LookupError, and
+            # neither parent is expressible here), so this is the only pair.
+            lines += [
+                f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
+                f"cmp rax, {EXC_KIND_IDS['RuntimeError']}  # is it RuntimeError?",
+                f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                f"cmp rax, {EXC_KIND_IDS['RecursionError']}  # ...or its subclass RecursionError?",
+                f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+            ]
         else:
             kind_id = EXC_KIND_IDS[kind]
             lines += [
