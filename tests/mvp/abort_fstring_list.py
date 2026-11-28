@@ -1,2 +1,2 @@
 # mvp: abort:TypeError
-print("a" < "b")
+print(f"{[1]}")

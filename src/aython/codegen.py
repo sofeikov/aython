@@ -185,6 +185,15 @@ RUNTIME_STR_JOIN = "str_join"
 RUNTIME_STR_FIND = "str_find"
 RUNTIME_STR_REPLACE = "str_replace"
 RUNTIME_STR_STRIP = "str_strip"
+RUNTIME_SORTED = "sorted_new"
+RUNTIME_MIN = "min_of"
+RUNTIME_MAX = "max_of"
+RUNTIME_SUM = "sum_of"
+RUNTIME_ABS = "int_abs"
+RUNTIME_ENUMERATE = "enumerate_new"
+RUNTIME_ZIP = "zip_new"
+RUNTIME_REVERSED = "reversed_new"
+RUNTIME_STR_OF_VALUE = "str_of_value"
 RUNTIME_OBJ_DELITEM = "obj_delitem"
 RUNTIME_OBJ_GETITEM = "obj_getitem"
 RUNTIME_UNPACK_GETITEM = "unpack_getitem"
@@ -194,6 +203,7 @@ RUNTIME_OBJ_SLICE_STEP = "obj_slice_step"
 RUNTIME_OBJ_LEN = "obj_len"
 RUNTIME_DICT_NEW = "dict_new"
 RUNTIME_STR_NEW = "str_new"
+RUNTIME_STR_CONCAT = "str_concat"
 RUNTIME_RANGE_NEW = "range_new"
 RUNTIME_DICT_KEY_AT = "dict_key_at"
 RUNTIME_PRINT_OBJ = "aython_print_obj"
@@ -1470,6 +1480,12 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
         return _emit_subscript_load(node, frame, depth)
     if isinstance(node, ast.Call):
         return _emit_call_expr(node, frame, depth)
+    if isinstance(node, ast.ListComp):
+        return _emit_listcomp(node, frame, depth)
+    if isinstance(node, ast.DictComp):
+        return _emit_dictcomp(node, frame, depth)
+    if isinstance(node, ast.JoinedStr):
+        return _emit_joinedstr(node, frame, depth)
     raise CodegenError(f"unexpected expression {type(node).__name__}")
 
 
@@ -1783,6 +1799,482 @@ def _emit_dict(node: ast.Dict, frame: Frame, depth: int) -> list[str]:
             f"call {RUNTIME_DECREF}  # (the dict keeps its own incref from the insert)",
         ]
     lines.append(f"mov rax, {t_dict}  # rax = the finished owned dict")
+    return lines
+
+
+def _emit_comp_prologue(n: int, kind: str, frame: Frame, depth: int) -> tuple[list[str], str, str, str, str, str, str, str]:
+    """Render the loop header temps for a comprehension.
+
+    Args:
+        n: Unused label suffix placeholder (kept for symmetry with callers).
+        kind: Unused kind word (``list`` or ``dict``) for debug comments.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; result lives at ``depth``, the loop owns the
+            six slots above it.
+
+    Returns:
+        A tuple of lines plus the seven temp operands (result, iterable,
+        counter, length, index, unpack element, unpack length) in order.
+        The lines are empty; this helper only centralizes temp naming so
+        list and dict comprehensions share one layout.
+    """
+    _ = (n, kind)
+    t_res = _temp(frame, depth)
+    t_iter = _temp(frame, depth + 1)
+    t_ctr = _temp(frame, depth + 2)
+    t_len = _temp(frame, depth + 3)
+    t_idx = _temp(frame, depth + 4)
+    t_unp = _temp(frame, depth + 5)
+    t_unl = _temp(frame, depth + 6)
+    return [], t_res, t_iter, t_ctr, t_len, t_idx, t_unp, t_unl
+
+
+def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
+    """Emit a list comprehension via a live ``for`` plus ``append``.
+
+    The single generator desugars exactly like :func:`_emit_for` (parked
+    iterable, raw counter, per-pass length checks with the dict size-change
+    guard, positional element access with tuple-target unpacking), except
+    the body first runs every ``if`` filter (falsy jumps to the continue
+    label) and then appends the element. The target shares the enclosing
+    scope and leaks afterwards, like a ``for`` target, unlike CPython.
+
+    Args:
+        node: Validated ``ListComp`` with one generator and optional ifs.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; result at ``depth``, loop temps above, body
+            temps at ``depth + 7``.
+
+    Returns:
+        Assembly lines leaving the owned new list in rax.
+    """
+    if len(node.generators) != 1:
+        raise CodegenError("unexpected ListComp arity")
+    gen = node.generators[0]
+    target = gen.target
+    unpack: list[str] | None = None
+    if isinstance(target, ast.Tuple):
+        unpack = [e.id for e in target.elts]
+        assert all(isinstance(e, ast.Name) for e in target.elts)
+        name = ",".join(unpack)
+    elif isinstance(target, ast.Name):
+        name = target.id
+    else:
+        raise CodegenError("unexpected comprehension target")
+    n = _next_label()
+    _, t_res, t_iter, t_ctr, t_len, t_idx, t_unp, t_unl = _emit_comp_prologue(n, "list", frame, depth)
+    body_base = depth + 7
+    t_cval, t_cnorm, t_elem = _temp(frame, body_base), _temp(frame, body_base + 1), _temp(frame, body_base + 2)
+    sub = body_base + 3
+    lines = [f"# line {_line_no(node)}: [elt for {name} in <iter>] (new list, for + filters + append)"]
+    lines += [
+        f"call {RUNTIME_LIST_NEW}  # rax = new owned empty result list",
+        f"mov {t_res}, rax  # the growing result lives here for the whole comprehension",
+    ]
+    lines += _emit_expr(gen.iter, frame, sub)
+    lines += [
+        f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
+        f"mov qword ptr {t_ctr}, 0  # raw counter = 0 (plain integer, never an object)",
+        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict-change checks",
+        f"mov {t_len}, rax  # park the snapshot (an owned int object)",
+    ]
+    lines.append(f".Lcomp_top_{n}:  # every pass re-reads the live length")
+    lines += [
+        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned live length",
+        f"mov r8, rax  # r8 = live length object (caller-saved: consumed before any call)",
+        f"mov rax, [r8 + 16]  # rax = live length value",
+        f"mov r9, {t_len}  # r9 = snapshot length object (borrowed read)",
+        f"cmp rax, [r9 + 16]  # same size as loop entry?",
+        f"je .Lcomp_bound_{n}  # unchanged: skip the dict-change check",
+        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
+        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
+        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
+        f"cmp rcx, rdx  # is the iterable a dict?",
+        f"jne .Lcomp_bound_{n}  # not a dict: live iteration stays correct",
+        f"mov rdi, r8  # arg = live length (release before aborting)",
+        f"call {RUNTIME_DECREF}  # drop it; abort paths still clean up",
+        f"jmp abort_runtime  # CPython raises RuntimeError on dict resize mid-loop",
+        f".Lcomp_bound_{n}:  # size ok: test the counter against the length",
+        f"mov rax, [r8 + 16]  # rax reloads live length value (uniform on all paths here)",
+        f"mov rcx, {t_ctr}  # rcx = raw counter value",
+        f"cmp rcx, rax  # counter reached length?",
+        f"jae .Lcomp_end_{n}  # done: exit with locals and target owned",
+        f"mov rdi, r8  # arg = live length (re-read next pass)",
+        f"call {RUNTIME_DECREF}  # released; the bound test already consumed it",
+    ]
+    if unpack is None:
+        assert isinstance(target, ast.Name)
+        lines += [
+            f"mov rdi, {_slot(frame, name)}  # arg = old target value",
+            f"call {RUNTIME_DECREF}  # release it before the new element arrives",
+            f"lea rax, {SINGLETON_NONE}[rip]  # slot must always hold a valid pointer",
+            f"mov {_slot(frame, name)}, rax  # park immortal None until the new element lands",
+        ]
+    else:
+        for uname in unpack:
+            lines += [
+                f"mov rdi, {_slot(frame, uname)}  # arg = old {uname} value",
+                f"call {RUNTIME_DECREF}  # release it before the new element arrives",
+                f"lea rax, {SINGLETON_NONE}[rip]  # every slot must hold a valid pointer",
+                f"mov {_slot(frame, uname)}, rax  # park immortal None until unpacking lands",
+            ]
+    lines += [
+        f"mov rdi, {t_ctr}  # arg = raw counter value (reloaded: calls clobbered rcx)",
+        f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
+        f"mov {t_idx}, rax  # park the owned index",
+        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
+        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
+        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
+        f"cmp rcx, rdx  # dicts need positional key access",
+        f"je .Lcomp_dict_{n}  # dict path uses dict_key_at",
+        f"mov rdi, {t_iter}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_OBJ_GETITEM}  # rax = owned element (lists/strs/ranges)",
+        f"jmp .Lcomp_store_{n}  # join the shared store",
+        f".Lcomp_dict_{n}:  # dict path: positional key lookup",
+        f"mov rdi, {t_iter}  # arg1 = dict (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
+        f".Lcomp_store_{n}:  # rax = owned element; the slot already waits as None",
+    ]
+    if unpack is None:
+        lines += [
+            f"mov {_slot(frame, name)}, rax  # target takes ownership (old value already gone)",
+            f"mov rdi, {t_idx}  # release the index (single-use)",
+            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its slot",
+        ]
+    else:
+        count = len(unpack)
+        lines += [
+            f"mov {t_unp}, rax  # park the owned element for the unpack",
+            f"mov rdi, {t_idx}  # release the position index (single-use)",
+            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its temp",
+            f"mov rdi, {t_unp}  # arg = element (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = new owned element length",
+            f"mov {t_unl}, rax  # park the owned element length",
+            f"mov rax, {t_unl}  # rax = element length object",
+            f"cmp qword ptr [rax + 16], {count}  # arity check: CPython raises ValueError here",
+            f"jne {RUNTIME_ABORT_VALUE}  # wrong element size aborts ValueError",
+            f"mov rdi, {t_unl}  # release the element length (single-use)",
+            f"call {RUNTIME_DECREF}  # (the arity test already consumed it)",
+        ]
+        for i, uname in enumerate(unpack):
+            lines += [
+                f"movabs rdi, {i}  # arg = raw position {i} inside the element",
+                f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
+                f"mov {t_idx}, rax  # park the owned position index",
+                f"mov rdi, {t_unp}  # arg1 = element (helper borrows it)",
+                f"mov rsi, {t_idx}  # arg2 = position (helper borrows it)",
+                f"call {RUNTIME_UNPACK_GETITEM}  # rax = new owned part {i}",
+                f"mov {_slot(frame, uname)}, rax  # {uname} takes ownership (slot waited as None)",
+                f"mov rdi, {t_idx}  # release the position index (single-use)",
+                f"call {RUNTIME_DECREF}  # freed here; the part lives on in its slot",
+            ]
+        lines += [
+            f"mov rdi, {t_unp}  # release the parked element",
+            f"call {RUNTIME_DECREF}  # (every part was increfed out of it already)",
+        ]
+    for cond in gen.ifs:
+        lines += _emit_expr(cond, frame, sub)
+        lines += [
+            f"mov {t_cval}, rax  # park the owned filter value",
+            f"mov rdi, {t_cval}  # arg = filter value (helper borrows it)",
+            f"call {RUNTIME_NOT}  # rax = immortal (!filter)",
+            f"mov {t_cnorm}, rax  # park the immortal negation (no decref: immortal)",
+            f"mov rdi, {t_cval}  # release the filter value",
+            f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+            f"mov rax, {t_cnorm}  # reload (!filter): calls clobbered rax AND flags",
+            f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
+            f"cmp rax, rcx  # !filter == False means the filter passed",
+            f"jne .Lcomp_cont_{n}  # falsy filter skips the append",
+        ]
+    lines += _emit_expr(node.elt, frame, sub)
+    lines += [
+        f"mov {t_elem}, rax  # park the owned new element",
+        f"mov rdi, {t_res}  # arg1 = result list (helper borrows it)",
+        f"mov rsi, {t_elem}  # arg2 = element (helper takes its own incref)",
+        f"call {RUNTIME_LIST_APPEND}  # result grows by one",
+        f"mov rdi, {t_elem}  # release our reference to the element",
+        f"call {RUNTIME_DECREF}  # (the result keeps its own incref from the append)",
+    ]
+    lines += [
+        f".Lcomp_cont_{n}:  # filters failed here; advance to the next position",
+        f"inc qword ptr {t_ctr}  # advance the raw counter",
+        f"jmp .Lcomp_top_{n}  # re-read the (possibly grown) length",
+        f".Lcomp_end_{n}:  # exhausted: release what the loop held",
+        f"mov rdi, {t_iter}  # release the parked iterable",
+        f"call {RUNTIME_DECREF}  # (the loop is done with it)",
+        f"mov rdi, {t_len}  # release the length snapshot",
+        f"call {RUNTIME_DECREF}  # (the index died each pass already)",
+        f"mov rax, {t_res}  # rax = owned result list for our caller",
+    ]
+    return lines
+
+
+def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
+    """Emit a dict comprehension via a live ``for`` plus setitem.
+
+    The loop machinery matches :func:`_emit_listcomp` (same parked
+    iterable, raw counter, dict size-change guard, and unpacking);
+    the body runs every ``if`` filter and then inserts the key/value
+    pair with ``obj_setitem`` (unhashable keys abort ``TypeError``,
+    like a dict display). The target shares the enclosing scope.
+
+    Args:
+        node: Validated ``DictComp`` with key, value, and one generator.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; result at ``depth``, loop temps above, body
+            temps at ``depth + 7``.
+
+    Returns:
+        Assembly lines leaving the owned new dict in rax.
+    """
+    if len(node.generators) != 1:
+        raise CodegenError("unexpected DictComp arity")
+    gen = node.generators[0]
+    target = gen.target
+    unpack: list[str] | None = None
+    if isinstance(target, ast.Tuple):
+        unpack = [e.id for e in target.elts]
+        assert all(isinstance(e, ast.Name) for e in target.elts)
+        name = ",".join(unpack)
+    elif isinstance(target, ast.Name):
+        name = target.id
+    else:
+        raise CodegenError("unexpected comprehension target")
+    n = _next_label()
+    _, t_res, t_iter, t_ctr, t_len, t_idx, t_unp, t_unl = _emit_comp_prologue(n, "dict", frame, depth)
+    body_base = depth + 7
+    t_cval, t_cnorm, t_key, t_val = (
+        _temp(frame, body_base),
+        _temp(frame, body_base + 1),
+        _temp(frame, body_base + 2),
+        _temp(frame, body_base + 3),
+    )
+    sub = body_base + 4
+    lines = [f"# line {_line_no(node)}: {{k: v for {name} in <iter>}} (new dict, for + filters + setitem)"]
+    lines += [
+        f"call {RUNTIME_DICT_NEW}  # rax = new owned empty result dict",
+        f"mov {t_res}, rax  # the growing result lives here for the whole comprehension",
+    ]
+    lines += _emit_expr(gen.iter, frame, sub)
+    lines += [
+        f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
+        f"mov qword ptr {t_ctr}, 0  # raw counter = 0 (plain integer, never an object)",
+        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict-change checks",
+        f"mov {t_len}, rax  # park the snapshot (an owned int object)",
+    ]
+    lines.append(f".Lcomp_top_{n}:  # every pass re-reads the live length")
+    lines += [
+        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned live length",
+        f"mov r8, rax  # r8 = live length object (caller-saved: consumed before any call)",
+        f"mov rax, [r8 + 16]  # rax = live length value",
+        f"mov r9, {t_len}  # r9 = snapshot length object (borrowed read)",
+        f"cmp rax, [r9 + 16]  # same size as loop entry?",
+        f"je .Lcomp_bound_{n}  # unchanged: skip the dict-change check",
+        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
+        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
+        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
+        f"cmp rcx, rdx  # is the iterable a dict?",
+        f"jne .Lcomp_bound_{n}  # not a dict: live iteration stays correct",
+        f"mov rdi, r8  # arg = live length (release before aborting)",
+        f"call {RUNTIME_DECREF}  # drop it; abort paths still clean up",
+        f"jmp abort_runtime  # CPython raises RuntimeError on dict resize mid-loop",
+        f".Lcomp_bound_{n}:  # size ok: test the counter against the length",
+        f"mov rax, [r8 + 16]  # rax reloads live length value (uniform on all paths here)",
+        f"mov rcx, {t_ctr}  # rcx = raw counter value",
+        f"cmp rcx, rax  # counter reached length?",
+        f"jae .Lcomp_end_{n}  # done: exit with locals and target owned",
+        f"mov rdi, r8  # arg = live length (re-read next pass)",
+        f"call {RUNTIME_DECREF}  # released; the bound test already consumed it",
+    ]
+    if unpack is None:
+        assert isinstance(target, ast.Name)
+        lines += [
+            f"mov rdi, {_slot(frame, name)}  # arg = old target value",
+            f"call {RUNTIME_DECREF}  # release it before the new element arrives",
+            f"lea rax, {SINGLETON_NONE}[rip]  # slot must always hold a valid pointer",
+            f"mov {_slot(frame, name)}, rax  # park immortal None until the new element lands",
+        ]
+    else:
+        for uname in unpack:
+            lines += [
+                f"mov rdi, {_slot(frame, uname)}  # arg = old {uname} value",
+                f"call {RUNTIME_DECREF}  # release it before the new element arrives",
+                f"lea rax, {SINGLETON_NONE}[rip]  # every slot must hold a valid pointer",
+                f"mov {_slot(frame, uname)}, rax  # park immortal None until unpacking lands",
+            ]
+    lines += [
+        f"mov rdi, {t_ctr}  # arg = raw counter value (reloaded: calls clobbered rcx)",
+        f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
+        f"mov {t_idx}, rax  # park the owned index",
+        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
+        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
+        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
+        f"cmp rcx, rdx  # dicts need positional key access",
+        f"je .Lcomp_dict_{n}  # dict path uses dict_key_at",
+        f"mov rdi, {t_iter}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_OBJ_GETITEM}  # rax = owned element (lists/strs/ranges)",
+        f"jmp .Lcomp_store_{n}  # join the shared store",
+        f".Lcomp_dict_{n}:  # dict path: positional key lookup",
+        f"mov rdi, {t_iter}  # arg1 = dict (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
+        f".Lcomp_store_{n}:  # rax = owned element; the slot already waits as None",
+    ]
+    if unpack is None:
+        lines += [
+            f"mov {_slot(frame, name)}, rax  # target takes ownership (old value already gone)",
+            f"mov rdi, {t_idx}  # release the index (single-use)",
+            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its slot",
+        ]
+    else:
+        count = len(unpack)
+        lines += [
+            f"mov {t_unp}, rax  # park the owned element for the unpack",
+            f"mov rdi, {t_idx}  # release the position index (single-use)",
+            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its temp",
+            f"mov rdi, {t_unp}  # arg = element (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = new owned element length",
+            f"mov {t_unl}, rax  # park the owned element length",
+            f"mov rax, {t_unl}  # rax = element length object",
+            f"cmp qword ptr [rax + 16], {count}  # arity check: CPython raises ValueError here",
+            f"jne {RUNTIME_ABORT_VALUE}  # wrong element size aborts ValueError",
+            f"mov rdi, {t_unl}  # release the element length (single-use)",
+            f"call {RUNTIME_DECREF}  # (the arity test already consumed it)",
+        ]
+        for i, uname in enumerate(unpack):
+            lines += [
+                f"movabs rdi, {i}  # arg = raw position {i} inside the element",
+                f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
+                f"mov {t_idx}, rax  # park the owned position index",
+                f"mov rdi, {t_unp}  # arg1 = element (helper borrows it)",
+                f"mov rsi, {t_idx}  # arg2 = position (helper borrows it)",
+                f"call {RUNTIME_UNPACK_GETITEM}  # rax = new owned part {i}",
+                f"mov {_slot(frame, uname)}, rax  # {uname} takes ownership (slot waited as None)",
+                f"mov rdi, {t_idx}  # release the position index (single-use)",
+                f"call {RUNTIME_DECREF}  # freed here; the part lives on in its slot",
+            ]
+        lines += [
+            f"mov rdi, {t_unp}  # release the parked element",
+            f"call {RUNTIME_DECREF}  # (every part was increfed out of it already)",
+        ]
+    for cond in gen.ifs:
+        lines += _emit_expr(cond, frame, sub)
+        lines += [
+            f"mov {t_cval}, rax  # park the owned filter value",
+            f"mov rdi, {t_cval}  # arg = filter value (helper borrows it)",
+            f"call {RUNTIME_NOT}  # rax = immortal (!filter)",
+            f"mov {t_cnorm}, rax  # park the immortal negation (no decref: immortal)",
+            f"mov rdi, {t_cval}  # release the filter value",
+            f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+            f"mov rax, {t_cnorm}  # reload (!filter): calls clobbered rax AND flags",
+            f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
+            f"cmp rax, rcx  # !filter == False means the filter passed",
+            f"jne .Lcomp_cont_{n}  # falsy filter skips the insert",
+        ]
+    lines += _emit_expr(node.key, frame, sub)
+    lines.append(f"mov {t_key}, rax  # park the owned key")
+    lines += _emit_expr(node.value, frame, sub)
+    lines += [
+        f"mov {t_val}, rax  # park the owned value",
+        f"mov rdi, {t_res}  # arg1 = result dict (helper borrows it)",
+        f"mov rsi, {t_key}  # arg2 = key (helper takes its own incref)",
+        f"mov rdx, {t_val}  # arg3 = value (helper takes its own incref)",
+        f"call {RUNTIME_OBJ_SETITEM}  # result[k] = v; unhashable keys abort TypeError",
+        f"mov rdi, {t_key}  # release our reference to the key",
+        f"call {RUNTIME_DECREF}  # (the result keeps its own incref from the insert)",
+        f"mov rdi, {t_val}  # release our reference to the value",
+        f"call {RUNTIME_DECREF}  # (the result keeps its own incref from the insert)",
+    ]
+    lines += [
+        f".Lcomp_cont_{n}:  # filters failed here; advance to the next position",
+        f"inc qword ptr {t_ctr}  # advance the raw counter",
+        f"jmp .Lcomp_top_{n}  # re-read the (possibly grown) length",
+        f".Lcomp_end_{n}:  # exhausted: release what the loop held",
+        f"mov rdi, {t_iter}  # release the parked iterable",
+        f"call {RUNTIME_DECREF}  # (the loop is done with it)",
+        f"mov rdi, {t_len}  # release the length snapshot",
+        f"call {RUNTIME_DECREF}  # (the index died each pass already)",
+        f"mov rax, {t_res}  # rax = owned result dict for our caller",
+    ]
+    return lines
+
+
+def _emit_joinedstr(node: ast.JoinedStr, frame: Frame, depth: int) -> list[str]:
+    """Emit an ``f"..."`` string via ``str_concat`` plus value spelling.
+
+    The accumulator starts as an empty string; each literal chunk and
+    each ``{expr}`` (spelled with ``str_of_value`` for int/str/bool/None,
+    aborting ``TypeError`` otherwise) concatenates onto it. Conversions
+    and format specs were refused by the frontend.
+
+    Args:
+        node: Validated ``JoinedStr`` with literal and placeholder parts.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; accumulator, part, converted, and result slots.
+
+    Returns:
+        Assembly lines leaving the owned new string in rax.
+    """
+    t_acc, t_part, t_conv, t_new = (
+        _temp(frame, depth),
+        _temp(frame, depth + 1),
+        _temp(frame, depth + 2),
+        _temp(frame, depth + 3),
+    )
+    sub = depth + 4
+    lines = [f"# line {_line_no(node)}: f-string (empty accumulator, concat each chunk)"]
+    lines += [
+        "xor edi, edi  # arg1 = NULL data pointer (unused at length 0)",
+        "xor esi, esi  # arg2 = length 0",
+        f"call {RUNTIME_STR_NEW}  # rax = new owned empty accumulator",
+        f"mov {t_acc}, rax  # the growing string lives here",
+    ]
+    for part in node.values:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            lines += _emit_constant(part)
+            lines += [
+                f"mov {t_part}, rax  # park the owned literal chunk",
+                f"mov rdi, {t_acc}  # arg1 = accumulator (helper borrows it)",
+                f"mov rsi, {t_part}  # arg2 = chunk (helper borrows it)",
+                f"call {RUNTIME_STR_CONCAT}  # rax = new owned concatenation",
+                f"mov {t_new}, rax  # park the new accumulator across cleanup",
+                f"mov rdi, {t_acc}  # release the old accumulator",
+                f"call {RUNTIME_DECREF}  # (single-use; the new one survives)",
+                f"mov rdi, {t_part}  # release the chunk",
+                f"call {RUNTIME_DECREF}  # (the concat copied its bytes)",
+                f"mov rax, {t_new}  # rax = new accumulator",
+                f"mov {t_acc}, rax  # accumulator advances",
+            ]
+        elif isinstance(part, ast.FormattedValue):
+            lines += _emit_expr(part.value, frame, sub)
+            lines += [
+                f"mov {t_part}, rax  # park the owned interpolated value",
+                f"mov rdi, {t_part}  # arg = value (helper borrows it)",
+                f"call {RUNTIME_STR_OF_VALUE}  # rax = new owned spelling (or TypeError)",
+                f"mov {t_conv}, rax  # park the owned spelling",
+                f"mov rdi, {t_part}  # release the original value",
+                f"call {RUNTIME_DECREF}  # (single-use; the spelling survives)",
+                f"mov rdi, {t_acc}  # arg1 = accumulator (helper borrows it)",
+                f"mov rsi, {t_conv}  # arg2 = spelling (helper borrows it)",
+                f"call {RUNTIME_STR_CONCAT}  # rax = new owned concatenation",
+                f"mov {t_new}, rax  # park the new accumulator across cleanup",
+                f"mov rdi, {t_acc}  # release the old accumulator",
+                f"call {RUNTIME_DECREF}  # (single-use; the new one survives)",
+                f"mov rdi, {t_conv}  # release the spelling",
+                f"call {RUNTIME_DECREF}  # (the concat copied its bytes)",
+                f"mov rax, {t_new}  # rax = new accumulator",
+                f"mov {t_acc}, rax  # accumulator advances",
+            ]
+        else:
+            raise CodegenError(f"unexpected f-string part {type(part).__name__}")
+    lines.append(f"mov rax, {t_acc}  # rax = owned interpolated string for our caller")
     return lines
 
 
@@ -2159,6 +2651,26 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         return lines
     if isinstance(func, ast.Attribute):
         return _emit_method_call(func.attr, func.value, node.args, frame, depth)
+    if isinstance(func, ast.Name) and func.id == "sorted":
+        return _emit_method_value(RUNTIME_SORTED, [node.args[0]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "min":
+        return _emit_method_value(RUNTIME_MIN, [node.args[0]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "max":
+        return _emit_method_value(RUNTIME_MAX, [node.args[0]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "abs":
+        return _emit_method_value(RUNTIME_ABS, [node.args[0]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "reversed":
+        return _emit_method_value(RUNTIME_REVERSED, [node.args[0]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "sum":
+        if len(node.args) == 1:
+            return _emit_method_value(RUNTIME_SUM, [node.args[0], _owned_int_lines(0)], frame, depth)
+        return _emit_method_value(RUNTIME_SUM, [node.args[0], node.args[1]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "enumerate":
+        if len(node.args) == 1:
+            return _emit_method_value(RUNTIME_ENUMERATE, [node.args[0], _owned_int_lines(0)], frame, depth)
+        return _emit_method_value(RUNTIME_ENUMERATE, [node.args[0], node.args[1]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "zip":
+        return _emit_method_value(RUNTIME_ZIP, [node.args[0], node.args[1]], frame, depth)
     raise CodegenError("unexpected call in codegen")
 
 
