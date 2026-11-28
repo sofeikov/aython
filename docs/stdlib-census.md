@@ -52,6 +52,15 @@ second-order movement: `import` jumps to 309 as files behind the two
 fallen walls reach it, defaults tick to 157, and `class definition`
 emerges (13) — the deep wall, now visible.
 
+## 2026-11-28: flexible signatures (+0, floor holds 23)
+
+Defaults, `*args`, keyword-only params, `**kwargs`, keyword call
+syntax, and call-site unpacking all admitted (defaults evaluate once
+per `def` into hidden `.bss` statics; general calls bind through an
+owned pos-list plus keyword dict). Accepted stays 23/637 (3.6%):
+the 200+ freed files pile onto the `import` wall, now 491 — the
+next slice. Second-order blockers surfacing: `except` kinds (4),
+`except`-`as` (3), `try`-`else` (3), positional-only params (20).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
