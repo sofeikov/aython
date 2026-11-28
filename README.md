@@ -48,7 +48,7 @@ except ZeroDivisionError:
     print("caught")      # caught
 ```
 
-Integers are boxed signed 64-bit. Overflow aborts instead of growing a bigint:
+Integers are boxed signed 64-bit. Overflow aborts instead of growing a bigint. Small ints (-5 to 256) are immortal singletons, like CPython's cache:
 
 ```python
 x = 4611686018427387904 * 4   # aborts: aython: OverflowError (CPython prints 18446744073709551616)

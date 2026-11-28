@@ -613,12 +613,10 @@ def _emit_if(node: ast.If, frame: Frame, depth: int) -> list[str]:
     lines += [
         f"mov {t_val}, rax  # park the owned test value",
         f"mov rdi, {t_val}  # arg = test value (helper borrows it)",
-        f"call {RUNTIME_NOT}  # rax = owned immortal (!test): False means truthy",
-        f"mov {t_norm}, rax  # park the normalized negation",
+        f"call {RUNTIME_NOT}  # rax = immortal (!test): False means truthy",
+        f"mov {t_norm}, rax  # park the immortal negation (no decref: immortal)",
         f"mov rdi, {t_val}  # release the original test value",
         f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
-        f"mov rdi, {t_norm}  # release the normalized bool too",
-        f"call {RUNTIME_DECREF}  # no-op for immortals, kept uniform",
         f"mov rax, {t_norm}  # reload (!test): calls above clobbered rax AND flags",
         f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
         f"cmp rax, rcx  # !test == False means the test was truthy; the jump reads these flags",
@@ -671,12 +669,10 @@ def _emit_while(node: ast.While, frame: Frame, depth: int) -> list[str]:
     lines += [
         f"mov {t_val}, rax  # park the owned test value",
         f"mov rdi, {t_val}  # arg = test value (helper borrows it)",
-        f"call {RUNTIME_NOT}  # rax = owned immortal (!test)",
-        f"mov {t_norm}, rax  # park the normalized negation",
+        f"call {RUNTIME_NOT}  # rax = immortal (!test)",
+        f"mov {t_norm}, rax  # park the immortal negation (no decref: immortal)",
         f"mov rdi, {t_val}  # release the original test value",
         f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
-        f"mov rdi, {t_norm}  # release the normalized bool too",
-        f"call {RUNTIME_DECREF}  # no-op for immortals, kept uniform",
         f"mov rax, {t_norm}  # reload (!test): calls clobbered rax AND flags",
         f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
         f"cmp rax, rcx  # !test == False means truthy; the jump reads these flags",
@@ -1179,7 +1175,7 @@ def _emit_constant(node: ast.Constant) -> list[str]:
         singleton = SINGLETON_FALSE
     elif isinstance(value, int):
         return [
-            "# int literal: box it fresh (movabs covers the full i64 range)",
+            "# int literal: box it (movabs covers the full i64 range; small values hit the cache)",
             f"movabs rdi, {value}  # arg = raw integer value (not a pointer yet)",
             f"call {RUNTIME_INT_NEW}  # rax = new owned int box (refcnt 1)",
         ]
@@ -1304,11 +1300,9 @@ def _emit_boolop(node: ast.BoolOp, frame: Frame, depth: int) -> list[str]:
     for i, value in enumerate(node.values[1:], start=1):
         lines += [
             f"mov rdi, {t_acc}  # arg = candidate (helper borrows it)",
-            f"call {RUNTIME_NOT}  # rax = owned immortal (!candidate)",
-            f"mov {t_norm}, rax  # park the negation",
-            f"mov rdi, {t_norm}  # release it (no-op for immortals, kept uniform)",
-            f"call {RUNTIME_DECREF}  # balanced with the call above",
-            f"mov rax, {t_norm}  # reload (!candidate): calls clobbered rax AND flags",
+            f"call {RUNTIME_NOT}  # rax = immortal (!candidate)",
+            f"mov {t_norm}, rax  # park the immortal negation (no decref: immortal)",
+            f"mov rax, {t_norm}  # reload (!candidate): the call clobbered rax AND flags",
             f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
             f"cmp rax, rcx  # !candidate == False means the candidate was truthy",
         ]

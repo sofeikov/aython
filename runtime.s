@@ -77,6 +77,22 @@ aython_false:  # address of the False singleton object
     .quad type_bool  # type pointer for False object
     .quad 0  # boxed value 0 for False
 
+# ---- small-int cache: immortal singletons for -5..256, like CPython --------
+# int_new returns these directly instead of allocating, so counters,
+# bounds, and small arithmetic results never touch the arena or the int
+# free list. 262 entries of 24 bytes (refcnt/type/value), entry i holding
+# value i-5. Identity is unobservable (no `is` in the subset; `==`
+# compares by value), and the sentinel refcnt makes incref/decref no-ops.
+.globl small_ints  # make the cache base visible to generated code (unused)
+small_ints:  # base of the cache; entry i holds value i - 5
+    .set SMALL_VAL, -5
+    .rept 262
+    .quad SENTINEL  # immortal: never freed, never truly counted
+    .quad type_int  # int tag, same pointer every box carries
+    .quad SMALL_VAL  # the cached value
+    .set SMALL_VAL, SMALL_VAL+1
+    .endr
+
 # ------------------------------------------------------------------ bss
 .section .bss  # zeroed writable section for globals
 .p2align 3  # align next global to 8 bytes
@@ -571,6 +587,16 @@ decref_ret:  # free path done
 .globl int_new  # make int_new visible to linker
 .type int_new, @function  # declare int_new as function
 int_new:  # entry, rdi holds raw int64 value
+    cmp rdi, -5  # below the cached range?
+    jl intnew_alloc  # uncached negatives allocate fresh below
+    cmp rdi, 256  # above the cached range?
+    jg intnew_alloc  # uncached positives allocate fresh below
+    lea rax, [rdi + 5]  # rax = cache index 0..261 for value -5..256
+    imul rax, rax, 24  # rax = byte offset into the table (24 bytes each)
+    lea rcx, [rip + small_ints]  # rcx = cache base (rip+index is illegal)
+    add rax, rcx  # rax = cached immortal int, no alloc and no free ever
+    ret  # return the shared singleton, like CPython's small-int cache
+intnew_alloc:  # uncached value: fall into the bump/free-list path
     push rbp  # save rbp for frame chain
     mov rbp, rsp  # rbp marks this frame
     push rbx  # save rbx, holds value

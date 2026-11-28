@@ -39,7 +39,26 @@ Three regimes show up, and the current numbers (see
   numeric). Numeric claims only ever come from a quiet native machine.
 - Speed was never the MVP's goal. The harness exists so the first
   optimization has something to move — and to keep every later one
-  honest.
+  honest. The first one has now landed (see below).
+
+## First optimization: small ints plus fewer no-op calls
+
+Profiling `fib30` by reading the generated `fn_fib` showed ~6 fresh int
+boxes per call (literals plus arithmetic results) and one provably
+no-op `decref` per branch test. Two contained changes, both
+CPython-identical in spirit:
+
+- A small-int cache: `-5..256` are immortal singletons (262 prebuilt
+  24-byte objects), so `int_new` returns shared instead of allocating.
+  Identity is unobservable (no `is`; `==` is by value), and the sentinel
+  refcount makes incref/decref no-ops, exactly like `True`/`False`.
+- Skipping the `aython_not` result `decref` in `if`/`while`/`and`/`or`
+  tests: `aython_not` provably returns only immortals, so the call was
+  pure overhead. The generated comment now says so at each site.
+
+Result on the reference machine: `fib30` best 0.085s → 0.076s (~10%,
+ratio 1.64x → 1.48x), `sum10m` unchanged (0.68x). Small and honest: the
+call path still dominates, which is where the next optimization goes.
 
 ## Adding a program
 
