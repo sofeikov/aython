@@ -2,7 +2,7 @@
 
 Tiny Python subset compiled to x86-64 assembly and run as a native Linux executable — no CPython at runtime. A host frontend checks the program, emits assembly, and links it with the hand-written `runtime.s`. Output is judged byte-identical against CPython.
 
-See [docs/core-design.md](docs/core-design.md) for what is being built and why.
+See [docs/core-design.md](docs/core-design.md) for what is being built and why. Interactive reader (source, generated assembly, runtime side by side): https://sofeikov.github.io/aython/
 
 ## Requirements
 
