@@ -125,3 +125,4 @@ No first-class functions, no negative indexing. Integers never exceed 64 bits. S
 - `tests/mvp/` — differential corpus with `# mvp:` expectations.
 - `docs/core-design.md` — the MVP design: contract, object layout, phases, exit criteria.
 - `docsite/` — the learning site (GitHub Pages): user pages plus an interactive assembly reader generated from these very sources. `uv run docsite build --out build/site`, preview with `uv run docsite serve`.
+- `parser/` — the self-hosted track, slice by slice: `dump.s` copies a file to stdout on raw syscalls. Plan in `docs/parser-design.md`.

@@ -1,0 +1,60 @@
+# Parser design: reading source without Python
+
+The host frontend parses with Python's `ast`, so today the project still
+needs CPython to translate anything. The self-hosted track removes that:
+an assembly program that opens a source file, tokenizes it, parses the
+MVP subset with a recursive-descent parser, and builds syntax trees in
+the arena. Its prerequisites — strings for names, dicts for symbol
+tables — already exist, which is why this track is unblocked now.
+
+## Goal
+
+`parser/parse.elf prog.py` prints a canonicalsexp of the program (one
+s-expression per statement, names and literals spelled out) that a
+future emitter lowers to the same `.s.gen` the host writes today. The
+sexp is the contract: diffable, testable against a Python reference
+that dumps `ast` the same way.
+
+## Non-goals for the track
+
+- No error recovery: first bad byte aborts with a line number, like the
+  host frontend refuses today.
+- No accepted superset: exactly the subset `frontend.py` accepts, no
+  more. Anything else is refused with `unsupported`, same words.
+- No codegen in the track: the emitter stays Python until the tree
+  printer is byte-stable; only then does the emitter move.
+
+## Slices
+
+1. **Reader (done).** `parser/dump.s` opens `argv[1]` with raw
+   `open`/`read`/`write`/`close`/`exit` and copies it to stdout.
+   No arena, no parsing — it proves the syscall half (fd handling,
+   chunk loop, partial writes, error exits) in project style.
+2. **Tokenizer.** Bytes to tokens (`NAME`, `INT`, `STR`, punctuation,
+   newlines/indent) in a bump-allocated token array. Tested by dumping
+   tokens for every corpus file and diffing against a Python reference.
+3. **Parser.** Recursive descent over the token array, one function per
+   grammar rule, building arena nodes. Tested by sexp-diffing the corpus
+   against the Python reference.
+4. **Tree printer.** Canonical sexp output. When it is byte-stable, the
+   emitter moves.
+
+## Conventions (track-wide)
+
+- Same assembly standards as `runtime.s`: `.intel_syntax noprefix`,
+  `.globl` + `.type` + `.p2align 4`, local `.L` labels, callee-saved
+  discipline, `#` comments, `.note.GNU-stack`.
+- Same error policy: one `parser: <what>\n` line on stderr, exit 1.
+  No tracebacks, matching the runtime.
+- Buffers live in `.bss` until the arena exists; the tokenizer takes
+  the arena with it (slice 2 wires `mmap`, same 64 MiB size).
+- Every slice ships its check in `.github/workflows/ci.yml` next to
+  the existing `check`/`fuzz`/`docsite`/`bench --quick` steps.
+
+## Why this order
+
+The reader is pure syscalls with no decisions in it, so it cannot
+miscompile anything — it either copies bytes or fails loudly. The
+tokenizer needs only the reader plus the arena. The parser needs only
+tokens. Each slice is verifiable by diffing bytes, the same oracle
+habit as the judge.
