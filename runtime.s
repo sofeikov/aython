@@ -144,7 +144,7 @@ print_depth:  # nesting depth guard for printing
     .skip 8  # reserve 8 bytes for print depth
 exc_depth:  # active try-handler count (0 means uncaught aborts exit)
     .skip 8  # reserve 8 bytes for handler depth
-exc_kind:  # kind id of the in-flight exception (1..9, see below)
+exc_kind:  # kind id of the in-flight exception (1..10, see below)
     .skip 8  # reserve 8 bytes for the propagated kind
 exc_stack_rbp:  # saved frame bases, one per active try (max 64)
     .skip 512  # reserve 64 qwords for saved rbp values
@@ -152,6 +152,12 @@ exc_stack_rsp:  # saved stack pointers, one per active try (max 64)
     .skip 512  # reserve 64 qwords for saved rsp values
 exc_stack_rip:  # handler addresses, one per active try (max 64)
     .skip 512  # reserve 64 qwords for handler rips
+saved_argc:  # process argc, stashed by _start before aligning rsp
+    .skip 8  # reserve 8 bytes for the saved argument count
+saved_argv:  # address of argv[0] on the kernel stack, stashed by _start
+    .skip 8  # reserve 8 bytes for the saved argument vector
+file_chunk:  # 8 KiB read scratch reused by every file_read_all pass
+    .skip 8192  # reserve 8192 bytes for the file read buffer
 
 # --------------------------------------------------------------- rodata
 .section .rodata  # read-only bytes for messages
@@ -182,6 +188,9 @@ msg_memory_end:  # marker for end of Memory text
 msg_recursion:  # start of RecursionError message
     .ascii "aython: RecursionError\n"  # exact stderr line for over-deep nesting
 msg_recursion_end:  # marker for end of Recursion text
+msg_file:  # start of FileNotFoundError message
+    .ascii "aython: FileNotFoundError\n"  # exact stderr line for a missing input file
+msg_file_end:  # marker for end of FileNotFoundError text
 word_none:  # start of word None for printing
     .ascii "None"  # spelling printed for the None singleton
 word_true:  # start of word True for printing
@@ -243,6 +252,8 @@ str_int64min:  # literal for most negative int64
 .type abort_memory, @function
 .globl abort_recursion
 .type abort_recursion, @function
+.globl abort_file
+.type abort_file, @function
 abort_msg:  # shared abort entry point
     mov rdx, rsi  # rdx gets message length from rsi
     mov rsi, rdi  # rsi gets message pointer from rdi
@@ -280,11 +291,15 @@ abort_memory:  # entry for MemoryError abort
 abort_recursion:  # entry for RecursionError abort
     mov eax, 9  # kind 9 = RecursionError
     jmp exc_check  # unwind to a handler if any, else exit below
+abort_file:  # entry for FileNotFoundError abort
+    mov eax, 10  # kind 10 = FileNotFoundError
+    jmp exc_check  # unwind to a handler if any, else exit below
 
 # ---- try/except machinery: handler stack plus kind-tagged unwind ----------------
 # Exception kinds are small integers so generated dispatch is a compare:
 # 1 TypeError, 2 IndexError, 3 KeyError, 4 ValueError, 5 RuntimeError,
-# 6 ZeroDivisionError, 7 OverflowError, 8 MemoryError, 9 RecursionError.
+# 6 ZeroDivisionError, 7 OverflowError, 8 MemoryError, 9 RecursionError,
+# 10 FileNotFoundError.
 # `except Exception` (or bare `except:`) matches every kind, like CPython.
 # Unwinding restores the try-entry rbp/rsp and jumps to its handler with
 # the kind in exc_kind. Locals and temporaries abandoned mid-expression
@@ -329,7 +344,7 @@ exc_pop_empty:  # unbalanced pop: abort without unwinding (no recursion)
     lea rdi, [rip + msg_runtime]  # rdi points to RuntimeError message
     mov rsi, msg_runtime_end - msg_runtime  # rsi gets RuntimeError message length
     jmp abort_msg  # exit directly; routing via exc_check would recurse
-exc_raise:  # rdi = kind id 1..9: explicit raise from generated code
+exc_raise:  # rdi = kind id 1..10: explicit raise from generated code
     mov rax, rdi  # rax = kind for the shared check below
     jmp exc_check  # same unwind-or-exit as the abort_* entries
 exc_check:  # rax = kind id: unwind to a handler, or exit when none
@@ -368,6 +383,8 @@ exc_abort_uncaught:  # rax = kind id with no handler: spell it and exit
     je exc_abort_memory  # MemoryError message
     cmp rax, 9  # kind 9?
     je exc_abort_recursion  # RecursionError message
+    cmp rax, 10  # kind 10?
+    je exc_abort_file  # FileNotFoundError message
     lea rdi, [rip + msg_runtime]  # unknown kind: blame RuntimeError
     mov rsi, msg_runtime_end - msg_runtime  # rsi gets message length
     jmp abort_msg  # exit with the fallback message
@@ -407,6 +424,10 @@ exc_abort_recursion:  # uncaught kind 9
     lea rdi, [rip + msg_recursion]  # rdi points to Recursion message
     mov rsi, msg_recursion_end - msg_recursion  # rsi gets Recursion message length
     jmp abort_msg  # exit with RecursionError
+exc_abort_file:  # uncaught kind 10
+    lea rdi, [rip + msg_file]  # rdi points to FileNotFoundError message
+    mov rsi, msg_file_end - msg_file  # rsi gets FileNotFoundError message length
+    jmp abort_msg  # exit with FileNotFoundError
 # ---- shared int-or-bool operand check --------------------------------------
 # CPython treats True/False as 1/0 in arithmetic, and their payload layout
 # matches int boxes (+16 holds the value), so every arithmetic helper
@@ -7153,14 +7174,226 @@ obj_delitem_ret:  # removal complete, nothing returned
     pop rbp  # restore caller frame pointer
     ret  # return to caller (void)
 
+# ---- file_read_all -------------------------------------------------------
+# Input: rdi = borrowed str path. Output: rax = new owned str holding the
+# whole file's bytes. Opens O_RDONLY and reads to EOF into a growing arena
+# buffer, starting at 8 KiB and doubling. The path is copied to a
+# NUL-terminated scratch first because aython strs carry no terminator.
+# Bytes must be ASCII like all strs: any byte at or above 128 aborts
+# ValueError. A failed open aborts FileNotFoundError (every errno folds
+# here: ENOENT is the common case, EACCES/EISDIR land here too, because no
+# OSError kind exists). A failed read after a successful open aborts
+# RuntimeError. Old growth buffers leak by design, like list item buffers.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl file_read_all  # export file reader for generated code
+.type file_read_all, @function  # mark symbol as a function
+file_read_all:  # entry: rdi holds borrowed path str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # set up our stack frame
+    push rbx  # save rbx, holds the fd
+    push r12  # save r12, holds the data buffer
+    push r13  # save r13, holds the byte count
+    push r14  # save r14, holds the buffer capacity
+    push r15  # save r15, holds the fresh byte count
+    mov rax, [rdi + 8]  # rax holds path tag at offset 8
+    lea rcx, [rip + type_str]  # rcx holds address of str type marker
+    cmp rax, rcx  # compare path tag against str
+    jne abort_type  # non-str paths are a TypeError, like CPython open()
+    mov r12, rdi  # r12 keeps borrowed path across the scratch alloc
+    mov rax, [r12 + 16]  # rax holds path length at offset 16
+    test rax, rax  # check for an empty path
+    jz abort_file  # open("") always fails: same kind, no syscall needed
+    lea rdi, [rax + 1]  # arg holds path length plus one for the NUL
+    call alloc_raw  # rax holds fresh scratch for the C string
+    mov r15, rax  # r15 keeps the scratch pointer
+    mov rsi, [r12 + 24]  # rsi holds path data source
+    mov rdi, r15  # rdi holds scratch destination
+    mov rcx, [r12 + 16]  # rcx holds path length to copy
+    cld  # copy moves forward
+    rep movsb  # copy path bytes into the scratch
+    mov rax, [r12 + 16]  # rax reloads path length (rep consumed rcx, not the slot)
+    mov byte ptr [r15 + rax], 0  # NUL-terminate for the open syscall
+    mov rdi, r15  # arg1 holds NUL-terminated path
+    xor esi, esi  # O_RDONLY is 0: open read-only
+    xor edx, edx  # mode unused without O_CREAT
+    mov eax, 2  # syscall 2 is open
+    syscall  # rax holds fd, or -errno on failure
+    cmp rax, -4095  # kernel errors live in -4095..-1, like the mmap check
+    jae abort_file  # every open failure folds to FileNotFoundError
+    mov rbx, rax  # rbx keeps the fd (syscalls clobber only rcx/r11)
+    mov rdi, 8192  # arg holds initial 8 KiB capacity
+    call alloc_raw  # rax holds fresh data buffer (or aborts MemoryError)
+    mov r12, rax  # r12 keeps the data buffer
+    xor r13d, r13d  # r13 zeroes the byte count
+    mov r14, 8192  # r14 holds the buffer capacity
+file_read_loop:  # read one chunk, append it, repeat to EOF
+    mov rdi, rbx  # fd to read from
+    lea rsi, [rip + file_chunk]  # destination scratch in .bss
+    mov edx, 8192  # read up to one chunk per pass
+    xor eax, eax  # syscall 0 is read
+    syscall  # rax holds byte count, 0 means EOF, -errno on failure
+    cmp rax, -4095  # kernel error?
+    jae abort_runtime  # a read failure is a RuntimeError (no OSError kind)
+    test rax, rax  # check for EOF
+    jz file_read_done  # zero bytes: close and wrap what landed
+    mov rcx, r14  # rcx holds capacity for the room check
+    sub rcx, r13  # rcx holds remaining room (capacity minus count)
+    cmp rcx, rax  # compare room against fresh bytes
+    jae file_have_room  # enough room: copy straight in
+    mov r15, rax  # r15 parks the fresh count across the growth alloc
+    mov rcx, r14  # rcx holds old capacity for doubling
+    shl rcx, 1  # rcx holds doubled capacity
+    jc abort_memory  # doubling wrapped: report MemoryError, not a wrap
+    mov rdx, r13  # rdx holds current count for the fit check
+    add rdx, r15  # rdx holds count plus fresh bytes
+    jc abort_memory  # count math wrapped: same MemoryError report
+    cmp rcx, rdx  # compare doubled capacity against needed bytes
+    cmovb rcx, rdx  # doubled too small: grow exactly to what is needed
+    mov r14, rcx  # publish the new capacity (alloc below aborts on failure)
+    mov rdi, rcx  # arg holds new capacity bytes
+    call alloc_raw  # rax holds fresh bigger buffer (old leaks by design)
+    mov rsi, r12  # rsi holds old buffer source
+    mov rdi, rax  # rdi holds new buffer destination
+    mov r12, rax  # adopt the new buffer before the copy
+    mov rcx, r13  # rcx holds current count to copy
+    cld  # copy moves forward
+    rep movsb  # copy old bytes forward (zero count copies nothing)
+    mov rax, r15  # rax restores the fresh count for the store below
+file_have_room:  # rax holds fresh bytes sitting in file_chunk
+    lea rdi, [r12 + r13]  # rdi holds store address (buffer plus count)
+    lea rsi, [rip + file_chunk]  # rsi holds chunk source
+    mov rcx, rax  # rcx holds fresh byte count
+    cld  # copy moves forward
+    rep movsb  # append the chunk after the bytes already kept
+    add r13, rax  # count grows by fresh bytes
+    jmp file_read_loop  # chunk stored: read the next one
+file_read_done:  # EOF reached with no errors
+    mov rdi, rbx  # fd to close (a handler below would leak it, like other throw-path state)
+    mov eax, 3  # syscall 3 is close
+    syscall  # errors ignored: the bytes already landed
+    xor ecx, ecx  # rcx zeroes the scan index
+file_ascii_loop:  # every kept byte must read as ASCII, like str literals
+    cmp rcx, r13  # compare index against count
+    jae file_ascii_ok  # every byte checked: wrap the buffer
+    mov al, [r12 + rcx]  # al loads byte at index
+    test al, al  # check the sign bit (bytes at or above 128 set it)
+    js abort_value  # non-ASCII byte: ValueError, like a bad literal value
+    inc rcx  # move to the next byte index
+    jmp file_ascii_loop  # check the next byte
+file_ascii_ok:  # buffer holds count ASCII bytes
+    mov rdi, r12  # arg1 holds filled buffer (adopted below)
+    mov rsi, r13  # arg2 holds byte count
+    call str_from_buf  # rax holds new owned str wrapping the buffer
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return with new owned str in rax
+
+# ---- argv_list -------------------------------------------------------------
+# Output: rax = new owned list of strs, one per process argument, argv[0]
+# first (the program name, like CPython's sys.argv). _start stashes the
+# kernel's argc/argv into saved_argc/saved_argv before aligning the stack,
+# because the call frame below would otherwise lose them. Non-ASCII bytes
+# abort ValueError, like read_file: all strs are ASCII.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl argv_list  # export argv reader for generated code
+.type argv_list, @function  # mark symbol as a function
+argv_list:  # entry: no arguments, returns new owned list
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # set up our stack frame
+    push rbx  # save rbx, holds the growing list
+    push r12  # save r12, holds argc
+    push r13  # save r13, holds argv base
+    push r14  # save r14, holds the argument index
+    push r15  # save r15, holds the fresh str
+    call list_new  # rax holds fresh owned empty list
+    mov rbx, rax  # rbx keeps the list for the whole walk
+    mov r12, [rip + saved_argc]  # r12 holds argc stashed by _start
+    mov r13, [rip + saved_argv]  # r13 holds argv base stashed by _start
+    xor r14d, r14d  # r14 zeroes the argument index
+argv_loop:  # wrap argv[i] and append it, until i reaches argc
+    cmp r14, r12  # compare index against argc
+    jae argv_done  # every argument wrapped: return the list
+    mov rdi, [r13 + r14*8]  # rdi holds argv[i] C string
+    xor eax, eax  # rax zeroes the length scan
+argv_strlen:  # measure the NUL-terminated argument
+    cmp byte ptr [rdi + rax], 0  # check byte at scan offset
+    je argv_have_len  # NUL found: rax holds the length
+    inc rax  # move to the next byte offset
+    jmp argv_strlen  # test the next byte
+argv_have_len:  # rdi holds the C string, rax its length
+    mov rsi, rax  # rsi holds length for str_new and the ASCII scan
+    mov rcx, rax  # rcx holds remaining bytes for the ASCII scan
+    jrcxz argv_ascii_ok  # empty argument: nothing to check
+argv_ascii_loop:  # every argument byte must read as ASCII
+    mov al, [rdi]  # al loads the current byte (rdi advances below)
+    test al, al  # check the sign bit (bytes at or above 128 set it)
+    js abort_value  # non-ASCII byte: ValueError, like read_file
+    inc rdi  # move to the next byte
+    loop argv_ascii_loop  # count down remaining bytes
+    mov rdi, [r13 + r14*8]  # rdi reloads argv[i] (the scan advanced it)
+argv_ascii_ok:  # argument holds only ASCII bytes
+    call str_new  # rax holds new owned str copy of argv[i]
+    mov r15, rax  # r15 parks the owned str across the append call
+    mov rdi, rbx  # arg1 holds list (helper borrows it)
+    mov rsi, r15  # arg2 holds str (helper takes its own incref)
+    call list_append  # items[len] holds str; len grows by one
+    mov rdi, r15  # release our reference to the str
+    call aython_decref  # the list keeps its own incref from the append
+    inc r14  # move to the next argument index
+    jmp argv_loop  # wrap the next argument
+argv_done:  # every argument appended
+    mov rax, rbx  # rax holds the finished owned list
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return with new owned argv list in rax
+
+# ---- aython_exit -----------------------------------------------------------
+# Input: rdi = borrowed int-like status. Exits the process with the low byte
+# (status masked to 0..255), the way wait status folds CPython's SystemExit
+# code. Never returns and never unwinds: pending locals leak (the process is
+# gone) and no handler runs — not even a bare except. That matches except
+# Exception, which never catches SystemExit, and diverges from bare except,
+# which would catch it in CPython; core-design pins the divergence.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl aython_exit  # export exit helper for generated code
+.type aython_exit, @function  # mark symbol as a function
+aython_exit:  # entry: rdi holds borrowed status object
+    mov rax, [rdi + 8]  # rax holds status tag at offset 8
+    lea rcx, [rip + type_int]  # int statuses pass
+    cmp rax, rcx  # compare tag against int
+    je aython_exit_have  # plain int status, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like arithmetic
+    cmp rax, rcx  # compare tag against bool
+    jne abort_type  # anything else is a TypeError (CPython would print it)
+aython_exit_have:  # status is int-like
+    mov rdi, [rdi + 16]  # rdi holds raw status value
+    and rdi, 255  # fold to the low byte, like wait status
+    mov eax, 60  # syscall 60 is exit
+    syscall  # leave, kernel never returns
+    ud2  # trap if exit ever returns
+
 # ---- _start -------------------------------------------------------------------------------
-# Kernel entry: mmap the 64 MiB arena, call the generated main_main,
-# then exit(0). main_main takes no arguments and returns nothing.
+# Kernel entry: mmap the 64 MiB arena, stash the kernel's argc/argv for
+# argv_list, call the generated main_main, then exit(0). main_main takes no
+# arguments and returns nothing; generated code reads argv through the
+# stashed globals instead of an argument.
 .p2align 4  # align entry code
 .globl _start  # kernel starts here, export it
 .type _start, @function  # mark entry as a function
 _start:  # kernel entry point, no args and no return
     mov rbp, 0  # clear frame terminator for backtrace end
+    mov rax, [rsp]  # rax holds argc (kernel layout: argc, then argv pointers)
+    mov [rip + saved_argc], rax  # stash argc before the stack moves
+    lea rax, [rsp + 8]  # rax holds address of argv[0]
+    mov [rip + saved_argv], rax  # stash argv base before the stack moves
     and rsp, -16  # align stack to 16 bytes for calls
     xor edi, edi  # mmap hint address 0 lets kernel choose
     mov rsi, 67108864  # ask for 64 MiB arena

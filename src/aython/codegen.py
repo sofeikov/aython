@@ -199,6 +199,9 @@ RUNTIME_DICT_KEY_AT = "dict_key_at"
 RUNTIME_PRINT_OBJ = "aython_print_obj"
 RUNTIME_PRINT_SPACE = "aython_print_space"
 RUNTIME_PRINT_NEWLINE = "aython_print_newline"
+RUNTIME_FILE_READ = "file_read_all"
+RUNTIME_ARGV_LIST = "argv_list"
+RUNTIME_EXIT = "aython_exit"
 # Immortal singletons owned by the runtime; incref/decref are no-ops.
 SINGLETON_NONE = "aython_none"
 SINGLETON_TRUE = "aython_true"
@@ -225,6 +228,7 @@ EXC_KIND_IDS: dict[str, int] = {
     "OverflowError": 7,
     "MemoryError": 8,
     "RecursionError": 9,
+    "FileNotFoundError": 10,
 }
 
 _BINOP_HELPERS = {
@@ -1380,6 +1384,10 @@ def _emit_call_stmt(call: ast.Call, node: ast.stmt, frame: Frame, depth: int) ->
     func = call.func
     if isinstance(func, ast.Name) and func.id == "print":
         return _emit_print(call.args, node, frame, depth)
+    if isinstance(func, ast.Name) and func.id == "exit":
+        lines = [f"# line {_line_no(node)}: exit(...) (never returns; no result to release)"]
+        lines += _emit_call_expr(call, frame, depth)
+        return lines
     lines = [f"# line {_line_no(node)}: <call stmt> (result is None; release it)"]
     lines += _emit_call_expr(call, frame, depth)
     lines += [
@@ -1995,13 +2003,96 @@ def _emit_range_call(args: list[ast.expr], frame: Frame, depth: int) -> list[str
     return lines
 
 
+def _emit_read_file(args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit ``read_file(path)`` via the ``file_read_all`` helper.
+
+    The path may be any supported expression; a non-str aborts
+    ``TypeError``, a missing file aborts ``FileNotFoundError``, and
+    non-ASCII bytes abort ``ValueError`` inside the helper.
+
+    Args:
+        args: Single validated path expression.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for the argument spill.
+
+    Returns:
+        Assembly lines leaving the owned file contents in rax.
+    """
+    operand, result = _temp(frame, depth), _temp(frame, depth + 1)
+    lines = _emit_expr(args[0], frame, depth + OWN_LEN + 1)
+    lines += [
+        f"mov {operand}, rax  # park the owned path",
+        f"mov rdi, {operand}  # arg = path (helper borrows it)",
+        f"call {RUNTIME_FILE_READ}  # rax = new owned contents (or aborts FileNotFoundError/...)",
+        f"mov {result}, rax  # park the contents across the cleanup call",
+        f"mov rdi, {operand}  # release the path",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rax, {result}  # rax = owned contents for our caller",
+    ]
+    return lines
+
+
+def _emit_argv_list(frame: Frame, depth: int) -> list[str]:
+    """Emit ``argv()`` via the ``argv_list`` helper.
+
+    The helper reads the argc/argv ``_start`` stashed before aligning
+    the stack, so the call takes no arguments and needs no spill slots.
+
+    Args:
+        frame: Frame layout (unused: no operands to spill).
+        depth: Temp base (unused: the helper takes no arguments).
+
+    Returns:
+        Assembly lines leaving the owned argument list in rax.
+    """
+    _ = frame
+    _ = depth
+    return [
+        "# argv() call (no args: _start stashed argc/argv in globals)",
+        f"call {RUNTIME_ARGV_LIST}  # rax = new owned argv list, argv[0] first",
+    ]
+
+
+def _emit_exit(args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit ``exit([n])`` via the ``aython_exit`` helper.
+
+    A missing status means 0; a present one is evaluated to an owned
+    temp and borrowed by the helper, which masks it to the low byte and
+    exits. The helper never returns, so no cleanup is emitted — the
+    process is gone, and no handler runs either. In value position the
+    lines after the call are dead but harmless.
+
+    Args:
+        args: Zero or one validated status expressions.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for the status expression.
+
+    Returns:
+        Assembly lines that never fall through (the process exits).
+    """
+    lines = ["# exit(...) call (never returns: exits the process, no unwind)"]
+    if not args:
+        lines += [
+            "movabs rdi, 0  # bare exit() means status 0",
+            f"call {RUNTIME_INT_NEW}  # box it (small-int cache: no arena, immortal)",
+        ]
+    else:
+        lines += _emit_expr(args[0], frame, depth + 1)
+    lines += [
+        f"mov rdi, rax  # arg = status (helper borrows it; never released: the process exits)",
+        f"call {RUNTIME_EXIT}  # exit(status & 255); returns only if the kernel does",
+    ]
+    return lines
+
+
 def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
     """Emit a call used in value position.
 
     ``print``/``append``/``extend``/``remove``/``update`` in value
     position evaluate their effects and then produce an owned ``None``,
-    matching CPython's return value. User functions return whatever
-    they parked in the return slot.
+    matching CPython's return value. ``exit`` never returns (the process
+    is gone), so the lines after its call are dead but harmless.
+    User functions return whatever they parked in the return slot.
 
     Args:
         node: Validated ``print``/``len``/``append``/user-function call.
@@ -2019,6 +2110,12 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         return _emit_user_call(func.id, node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "range":
         return _emit_range_call(node.args, frame, depth)
+    if isinstance(func, ast.Name) and func.id == "read_file":
+        return _emit_read_file(node.args, frame, depth)
+    if isinstance(func, ast.Name) and func.id == "argv":
+        return _emit_argv_list(frame, depth)
+    if isinstance(func, ast.Name) and func.id == "exit":
+        return _emit_exit(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "print":
         lines = _emit_print(node.args, node, frame, depth)
         lines += [

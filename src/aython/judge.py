@@ -10,9 +10,20 @@ Each corpus file carries a marker in a ``# mvp: ...`` comment:
   CPython: i64 overflow.
 - ``reject:<substr>`` — the frontend must refuse with a message
   containing ``<substr>``; nothing is assembled or run.
+
+A file may also carry ``# mvp-argv: ...`` with shell-like extra
+arguments, passed to both sides (to the ELF as process argv, to CPython
+as ``sys.argv[1:]``). Files calling ``read_file``/``argv`` run their
+CPython oracle through a small shim: ``builtins.argv`` returns
+``list(sys.argv)`` and ``builtins.read_file`` reads a file like the ELF
+helper, because CPython has neither builtin. The ELF ``argv()[0]`` is
+the ELF path while the shim sees the source path, so corpus tests only
+compare ``argv()[1:]``.
 """
 
 import logging
+import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +34,8 @@ log = logging.getLogger(__name__)
 
 # Marker prefix scanned in corpus files.
 MARKER_PREFIX = "# mvp:"
+# Extra-argv marker prefix: ``# mvp-argv: hello world``.
+ARGV_MARKER_PREFIX = "# mvp-argv:"
 # Expectation kinds.
 EXPECT_PASS = "pass"
 EXPECT_ERROR = "error"
@@ -170,28 +183,86 @@ def run_capture(argv: list[str], timeout_s: int) -> tuple[bytes, bytes, int, boo
         return out, err, -1, True
 
 
-def run_elf(elf_path: Path) -> tuple[bytes, bytes, int, bool]:
+def run_elf(elf_path: Path, argv: list[str] | None = None) -> tuple[bytes, bytes, int, bool]:
     """Execute a built ELF with the standard timeout.
 
     Args:
         elf_path: Executable produced by ``build_program``.
+        argv: Extra process arguments after the program name.
 
     Returns:
         ``(stdout, stderr, returncode, timed_out)`` as byte strings.
     """
-    return run_capture([str(elf_path)], ELF_TIMEOUT_S)
+    return run_capture([str(elf_path)] + list(argv or []), ELF_TIMEOUT_S)
 
 
-def run_cpython(source: Path) -> tuple[bytes, bytes, int, bool]:
+# Calls the frontend refuses to compile (``read_file``/``argv`` have no
+# CPython builtin), detected so the oracle can shim them in.
+SHIM_CALL_RE = re.compile(r"\b(argv|read_file)\s*\(")
+
+# Driver for corpus files needing the shim: resets ``sys.argv`` to the
+# source plus extras (``-c`` would otherwise leave ``-c`` at [0]), then
+# installs ``argv``/``read_file`` builtins with ELF-matching semantics
+# and execs the source under its own path for tracebacks.
+SHIM_DRIVER = (
+    "import sys,builtins;"
+    "sys.argv=[sys.argv[1]]+sys.argv[2:];"
+    "builtins.argv=lambda: list(sys.argv);"
+    "builtins.read_file=lambda p: open(p).read();"
+    "_src=sys.argv[0];"
+    "exec(compile(open(_src,encoding='utf-8').read(),_src,'exec'))"
+)
+
+
+def needs_shim(source: Path) -> bool:
+    """Decide whether the CPython oracle needs the builtin shim.
+
+    Args:
+        source: Program ``.py`` file to inspect.
+
+    Returns:
+        True when the text calls ``argv``/``read_file``, which CPython
+        lacks as builtins (a comment or string mentioning them shims
+        harmlessly: the shim only adds builtins the file never uses).
+    """
+    return bool(SHIM_CALL_RE.search(source.read_text(encoding="utf-8")))
+
+
+def run_cpython(source: Path, argv: list[str] | None = None) -> tuple[bytes, bytes, int, bool]:
     """Execute a corpus file under CPython as the oracle.
 
     Args:
         source: Program ``.py`` file.
+        argv: Extra arguments, exposed as ``sys.argv[1:]``.
 
     Returns:
         ``(stdout, stderr, returncode, timed_out)`` as byte strings.
     """
+    extra = list(argv or [])
+    if extra or needs_shim(source):
+        return run_capture([CPYTHON_CMD, "-c", SHIM_DRIVER, str(source)] + extra, CPYTHON_TIMEOUT_S)
     return run_capture([CPYTHON_CMD, str(source)], CPYTHON_TIMEOUT_S)
+
+
+def parse_argv(path: Path) -> list[str]:
+    """Read the ``# mvp-argv:`` extra arguments from a corpus file.
+
+    Args:
+        path: Corpus ``.py`` file to inspect.
+
+    Returns:
+        Shell-split extra arguments, or an empty list when the file
+        carries no argv marker (or it fails to parse).
+    """
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line.startswith(ARGV_MARKER_PREFIX):
+            continue
+        try:
+            return shlex.split(line[len(ARGV_MARKER_PREFIX):].strip())
+        except ValueError:
+            return []
+    return []
 
 
 def check_file(path: Path, runtime_src: Path) -> CheckResult:
@@ -213,10 +284,10 @@ def check_file(path: Path, runtime_src: Path) -> CheckResult:
         return CheckResult(path.name, kind, False, f"frontend refused buildable case: {exc}")
     except subprocess.CalledProcessError as exc:
         return CheckResult(path.name, kind, False, f"toolchain failed: {exc}")
-    elf_out, elf_err, elf_rc, elf_timed_out = run_elf(elf_path)
+    elf_out, elf_err, elf_rc, elf_timed_out = run_elf(elf_path, parse_argv(path))
     if elf_timed_out:
         return CheckResult(path.name, kind, False, "ELF timed out")
-    py_out, py_err, py_rc, py_timed_out = run_cpython(path)
+    py_out, py_err, py_rc, py_timed_out = run_cpython(path, parse_argv(path))
     if py_timed_out:
         return CheckResult(path.name, kind, False, "CPython timed out")
     if kind == EXPECT_PASS:
