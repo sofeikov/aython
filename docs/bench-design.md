@@ -60,6 +60,72 @@ Result on the reference machine: `fib30` best 0.085s → 0.076s (~10%,
 ratio 1.64x → 1.48x), `sum10m` unchanged (0.68x). Small and honest: the
 call path still dominates, which is where the next optimization goes.
 
+## Second optimization: arguments in registers
+
+The stack-passing sequence cost every call a pad (`sub rsp, 8` on odd
+counts), N pushes, a cleanup `add rsp`, and N load-then-store adopts in
+the callee — plus a `None` init store per param that adoption
+immediately overwrote. The new layout passes up to six arguments in the
+SysV registers (`rdi, rsi, rdx, rcx, r8, r9`, count still in `r10d`);
+wider calls keep the old stack layout behind the same length test, and
+the callee arity-checks before adopting either way, so a wrong-count
+call aborts before touching either layout. No stack traffic means the
+odd-count pad and the cleanup disappear with it (`rsp` never moves, so
+alignment holds by itself), and the callee adopts with one store per
+arg while the prologue skips the `None` init for adopted param slots.
+
+What was tried and what moved:
+
+- The pad could not be removed on its own — any stack sequence needs
+  it for 16-alignment. It fell out of the register layout instead.
+- Arity-check specialization (0/1/2-arg fast paths) was rejected: the
+  check is one `cmp` plus one `jne`, not worth a second code path.
+- Incref/decref elision was examined and not implemented: the hot
+  pairs are not provably balanced (an assignment's `decref` releases
+  a genuinely dead value; statement-position `None` decrefs are cold).
+- Skipping the param `None` init measured ~flat on its own (ablated:
+  `fib30` 0.073s both ways), so it ships as dead-store hygiene, not
+  as the win. Nearly all of the gain below is the register passing.
+
+Result on this machine (i5-14600KF, CPython 3.14.4, best of 5):
+
+| Program | ELF before (s) | ELF after (s) | Ratio before → after |
+|---|---|---|---|
+| `fib30.py` | 0.075 | 0.073 | 1.44x → 1.39x |
+| `callnull.py` | 0.147 | 0.133 | 0.63x → 0.58x |
+| `callargs4.py` | 0.153\* | 0.168 | 0.70x → 0.77x\* |
+| `sum10m.py` | 0.327 | 0.323 | 0.66x → 0.67x |
+
+\* `callargs4`'s "before" 0.153s was machine noise: a same-session A/B
+retest measured base 0.168s vs opt 0.169s (flat), while the same
+retest reproduced the narrow-call wins (`callnull` 0.143s → 0.124s,
+`fib30` 0.075s → 0.072s). The pattern is consistent: the change removes
+per-call *fixed* costs (pad/push/cleanup/init), so 1-arg calls
+(`fib`, `ident`) move ~4–13% while 4-arg calls barely notice — their
+time is dominated by per-argument evaluation, which is unchanged.
+
+`sum10m` did not move (no user calls at all: its loop is
+`int_add`/`int_new`/`decref` traffic, untouched), and neither did the
+flat-loop newcomers below — which is the point of keeping them: they
+confirm the change touched only the call path.
+
+## Discriminating programs
+
+The second batch of programs isolates one cost each, so the next
+optimization has somewhere specific to move. Every one passed
+`uv run aython check` first and is sized so the slower side takes at
+least ~0.2s (below that you are timing startup, not code).
+
+| Program | What it isolates | ELF / CPython best (s), after |
+|---|---|---|
+| `callnull.py` | 1-arg call in a 5M loop (`y = ident(i)`) | 0.133 / 0.231 |
+| `callargs4.py` | 4-arg call in a 3M loop (`add4(i,i,i,i)`) | 0.168 / 0.218 |
+| `intsmall.py` | Small-int cache: `(x+1) % 256` cycles 0..255 forever, never allocating (vs `sum10m`, where the total escapes the cache) | 0.234 / 0.251 |
+| `aliaschurn.py` | Owned-ref reassignment with no arithmetic (`a = b; b = a`, 6M) | 0.172 / 0.253 |
+| `rangefor.py` | `for i in range(6000000)` vs the `while` of `sumloop` (per-pass `obj_len` + index box + `getitem`) | 0.136 / 0.213 |
+| `listindex.py` | Index reads in a 4M loop (`a[i % 5]`, boxed index + `getitem` per pass) | 0.177 / 0.213 |
+| `dictlookup.py` | Dict reads in a 4M loop (`d["c"]`, probe + `int_add` per pass); the one loop where the ELF loses (1.02x) | 0.197 / 0.193 |
+
 ## Adding a program
 
 Drop a straight-line-plus-branches `.py` file in `bench/programs/`.
