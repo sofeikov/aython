@@ -12,21 +12,23 @@ tagline = "A tiny Python subset, down to the syscalls."
 repo = "https://github.com/sofeikov/aython"
 # URL prefix the site is served under ("" = domain root, e.g. custom
 # domain; "/aython" = GitHub project pages). Templates prefix every
-# local URL with it, so the same build works in both places.
-base = ""
+# local URL with it, so the same build works in both places. This repo
+# publishes to project pages, so this must stay "/aython" — with ""
+# every stylesheet, script, and nav link 404s under /aython/.
+base = "/aython"
 
 [[page]]
 path = ""
 source = "index.md"
 title = "aython"
-summary = "A tiny straight-line Python subset compiled to hand-written x86-64 assembly, judged byte-identical against CPython."
+summary = "A tiny Python subset compiled to hand-written x86-64 assembly, judged byte-identical against CPython."
 layout = "home"
 
 [[page]]
 path = "start"
 source = "start.md"
 title = "Get started"
-summary = "Write a straight-line program, run it as a native executable, and check it against CPython."
+summary = "Write a program, run it as a native executable, and check it against CPython."
 layout = "doc"
 
 [[page]]

@@ -14,11 +14,14 @@ Pick a program below. Left is the Python you wrote. Middle is the assembly the c
 
 ## How to read a helper
 
-Every helper borrows its inputs and returns a new owned reference (or nothing). `list_append` keeps its own incref of the stored item; `list_load` hands you an increfed element you own; comparisons return immortal `True`/`False` singletons that need no decref. The object layout both sides agree on:
+Every helper borrows its inputs and returns a new owned reference (or nothing). `list_append` keeps its own incref of the stored item; `obj_getitem` hands you an increfed element you own; comparisons return immortal `True`/`False` singletons that need no decref. Small ints (-5 to 256) are immortal singletons too, returned directly instead of allocated. The object layout both sides agree on:
 
 ```text
-int  (24 bytes): +0 refcnt:i64 | +8 type:ptr | +16 value:i64
-list (40 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len | +24 cap | +32 items:ptr
+int   (24 bytes): +0 refcnt:i64 | +8 type:ptr | +16 value:i64
+str   (32 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len | +24 bytes:ptr
+list  (40 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len | +24 cap | +32 items:ptr
+dict  (48 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len | +24 cap | +32 index:ptr | +40 entries:ptr
+range (48 bytes): +0 refcnt:i64 | +8 type:ptr | +16 len | +24 start | +32 step | +40 stop
 ```
 
 `_start` mmaps one 64 MiB arena, calls `main_main`, exits. Integer overflow aborts (`OverflowError`); negative or past-the-end indexing aborts (`IndexError`); anything outside the subset never reaches assembly — the frontend refuses it with `aython: unsupported: ...`.
