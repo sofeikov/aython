@@ -2,7 +2,7 @@
 
 Generates straight-line-plus-branches programs (assign, int/float
 arithmetic with promotion, lists, tuples, ``print``/``len``/``append``,
-str/dict methods, everyday builtins, comprehensions, ``in``/``is``,
+str/dict/set methods, everyday builtins, comprehensions, ``in``/``is``,
 ``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``, and
 non-recursive user functions), builds each with the judge pipeline, and
 compares ELF vs CPython exactly like ``judge.check_file`` does — but
@@ -13,7 +13,8 @@ Termination is by construction, not timeout: ``while`` loops are always
 ``i = 0`` ... ``while i < K`` with the increment unconditionally last in
 the body (no ``if`` inside loop bodies), ``for`` loops iterate fresh
 bounded anonymous iterables (never a tracked name being mutated) and
-comprehensions use the same single-``for``-plus-``if`` shape, and calls
+comprehensions use single- or multi-``for`` shapes with ``if`` filters
+plus optional one-level nesting, and calls
 form a DAG (later functions may call earlier ones only; recursion stays
 in the curated corpus). Integer literals stay small so i64 overflow
 cannot occur; any ``OverflowError``-vs-success split would be the
@@ -1366,16 +1367,76 @@ class Fuzzer:
             arg = f"[{self.int_expr(env, 1)}]"
         return [f"print({op}({arg}))"]
 
-    def compop(self, env: Env, scope: list[str] | None) -> list[str]:
-        """Render one list/dict comprehension with a single for plus if.
-
-        Iterables are small bounded displays or tracked pools with known
-        element types; the target is forgotten afterwards (aython leaks
-        it like a ``for`` target while CPython keeps comprehensions
-        scoped, so reading it later would diverge).
+    def _comp_filter(self, target: str, elem_kind: str) -> str:
+        """Render one optional ``if`` filter fragment for a target.
 
         Args:
-            env: Tracked names; the result is recorded, the target is not.
+            target: Name to compare (the first name of a tuple target).
+            elem_kind: ``"str"`` for a string comparison, else an int one.
+
+        Returns:
+            ``" if <test>"`` most of the time, else ``""``.
+        """
+        r = self.rng
+        if r.random() >= 0.6:
+            return ""
+        if elem_kind == "str":
+            return f" if {target} {r.choice(['==', '!=', '<', '>', '<=', '>='])} {repr(r.choice(STR_LITERALS))}"
+        return f" if {target} {r.choice(['<', '>', '==', '!=', '<=', '>='])} {r.randint(0, 5)}"
+
+    def _nested_comp_expr(self, env: Env, scope: list[str] | None) -> str:
+        """Render one inner list comprehension as an outer element.
+
+        The inner loop is a single ``for`` over a fresh anonymous int
+        list with an optional filter; its element may read the outer
+        comprehension targets already tracked in ``env`` (ints only),
+        giving depth-2 coverage with outer references. The inner
+        iterable is built before the inner target is registered, so it
+        can never read itself.
+
+        Args:
+            env: Tracked names with the outer targets visible as ints.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            Source text of the inner comprehension.
+        """
+        r = self.rng
+        n = r.randint(0, MAX_LIST_LEN)
+        elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+        inner = self.fresh("q")
+        env.ints.append(inner)
+        if scope is not None:
+            scope.append(inner)
+        filt = self._comp_filter(inner, "int")
+        base = r.choice([inner] + [name for name in env.ints if name != inner])
+        elt = r.choice([base, f"{base} * 2", f"{base} + 1"])
+        return f"[{elt} for {inner} in [{elts}]{filt}]"
+
+    def compop(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render one list/dict/set comprehension with fors plus ifs.
+
+        Shapes cover the generalized subset: single-``for`` list/dict
+        comprehensions, single- and multi-``for`` set comprehensions,
+        multi-``for`` nests (two, rarely three levels), and nested
+        comprehensions (an inner list comprehension as the outer
+        element). Extra levels stay on the int path: later iterables
+        are built before their own target is registered (so they may
+        read earlier targets but never themselves) as fresh int lists,
+        ``range`` windows over an int expression, or literal pair lists
+        with flat tuple targets. Set elements are ints only (sometimes
+        modulo-folded for dummy/table-growth coverage), so printing a
+        result stays deterministic on both sides — str members are never
+        generated, matching the corpus rule (tracked lists and dicts
+        are excluded as set sources: a tracked list may hold strs from
+        an earlier str-path comprehension, and dict keys may be strs).
+        The target is forgotten
+        afterwards (aython leaks it like a ``for`` target while CPython
+        keeps comprehensions scoped, so reading it later would diverge).
+
+        Args:
+            env: Tracked names; the result is recorded, every target is
+                dropped again.
             scope: Enclosing function slots, or None at top level.
 
         Returns:
@@ -1383,29 +1444,69 @@ class Fuzzer:
         """
         r = self.rng
         iterable, elem_kind = self.sound_iterable(env)
-        target = self.fresh("q")
         snap = self.snapshot(env)
+        targets: list[str] = []
+        first = self.fresh("q")
+        targets.append(first)
         if elem_kind == "str":
-            env.strs[target] = 1
+            env.strs[first] = 1
         else:
-            env.ints.append(target)
+            env.ints.append(first)
         if scope is not None:
-            scope.append(target)
-        if r.random() < 0.6:
+            scope.append(first)
+        clauses: list[tuple[str, str]] = [(first, iterable)]
+        filters: list[str] = [self._comp_filter(first, elem_kind)]
+        # Extra levels stay int-only: a str outer target keeps the
+        # single-for shape below.
+        if elem_kind != "str" and r.random() < 0.35:
+            extra = 2 if r.random() < 0.15 else 1
+            for _ in range(extra):
+                shape = r.choice(["list", "range", "pairs"])
+                if shape == "pairs":
+                    pairs = ", ".join(
+                        f"({self.int_expr(env, 1)}, {self.int_expr(env, 1)})"
+                        for _ in range(r.randint(1, 3))
+                    )
+                    inner_iter = f"[{pairs}]"
+                    first2 = self.fresh("q")
+                    second2 = self.fresh("q")
+                    targets += [first2, second2]
+                    env.ints += [first2, second2]
+                    if scope is not None:
+                        scope += [first2, second2]
+                    clauses.append((f"{first2}, {second2}", inner_iter))
+                    filters.append(self._comp_filter(first2, "int"))
+                else:
+                    if shape == "list":
+                        elts = ", ".join(self.int_expr(env, 1) for _ in range(r.randint(0, 3)))
+                        inner_iter = f"[{elts}]"
+                    else:
+                        base = self.int_expr(env, 1)
+                        inner_iter = f"range({base}, ({base}) + {r.randint(1, 3)})"
+                    target = self.fresh("q")
+                    targets.append(target)
+                    env.ints.append(target)
+                    if scope is not None:
+                        scope.append(target)
+                    clauses.append((target, inner_iter))
+                    filters.append(self._comp_filter(target, "int"))
+        suffix = "".join(f" for {target} in {inner_iter}{filt}" for (target, inner_iter), filt in zip(clauses, filters))
+        # Set results print table-ordered, so their members must be
+        # int-certain: a tracked list may hold strs from an earlier
+        # str-path comprehension (recorded only as length 0), and dict
+        # keys may be strs, so either source falls back to list/dict
+        # (whose prints are insertion-ordered and deterministic).
+        set_safe = iterable not in env.lists and iterable not in env.dicts
+        if elem_kind == "str" or r.random() < 0.4:
             if elem_kind == "str":
-                cond = f"{target} {r.choice(['==', '!=', '<', '>', '<=', '>='])} {repr(r.choice(STR_LITERALS))}"
+                elt = first if r.random() < 0.7 else f"{first} + {repr(r.choice(STR_LITERALS))}"
+                line = f"[{elt}{suffix}]"
+            elif len(clauses) == 1 and r.random() < 0.25:
+                line = f"[{self._nested_comp_expr(env, scope)}{suffix}]"
             else:
-                cond = f"{target} {r.choice(['<', '>', '==', '!=', '<=', '>='])} {r.randint(0, 5)}"
-            filt = f" if {cond}"
-        else:
-            filt = ""
-        if r.random() < 0.5:
-            if elem_kind == "str":
-                elt = target if r.random() < 0.7 else f"{target} + {repr(r.choice(STR_LITERALS))}"
-                line = f"[{elt} for {target} in {iterable}{filt}]"
-            else:
-                elt = r.choice([target, f"{target} * 2", f"{target} + 1", f"({target} * {r.randint(0, 3)})"])
-                line = f"[{elt} for {target} in {iterable}{filt}]"
+                base = r.choice(targets)
+                elt = r.choice([base, f"{base} * 2", f"{base} + 1", f"({base} * {r.randint(0, 3)})", f"({base} % 3)"])
+                line = f"[{elt}{suffix}]"
             name = self.fresh("c")
             if scope is not None:
                 scope.append(name)
@@ -1417,18 +1518,34 @@ class Fuzzer:
             if scope is not None and name not in scope:
                 scope.append(name)
             return [f"{name} = {line}"]
-        if elem_kind == "str":
-            key = target
-            val: str = self.int_expr(env, 1)
-        else:
-            key = r.choice([target, f"{target} * 2"])
-            val = self.int_expr(env, 1)
-        line = f"{{{key}: {val} for {target} in {iterable}{filt}}}"
-        name = self.fresh("e")
+        if not set_safe or r.random() < 0.6:
+            if elem_kind == "str":
+                key = first
+                val: str = self.int_expr(env, 1)
+            else:
+                base = r.choice(targets)
+                key = r.choice([base, f"{base} * 2"])
+                val = self.int_expr(env, 1)
+            line = f"{{{key}: {val}{suffix}}}"
+            name = self.fresh("e")
+            if scope is not None:
+                scope.append(name)
+            self.restore(env, snap)
+            env.dicts[name] = (0, set())
+            if scope is not None and name not in scope:
+                scope.append(name)
+            return [f"{name} = {line}"]
+        base = r.choice(targets)
+        elt = r.choice([base, f"{base} * 2", f"{base} + 1", f"({base} % 3)", f"({base} * {r.randint(0, 3)})"])
+        line = f"{{{elt}{suffix}}}"
+        name = self.fresh("s")
         if scope is not None:
             scope.append(name)
         self.restore(env, snap)
-        env.dicts[name] = (0, set())
+        # Members are ints by construction (never strs), so printing
+        # the result stays deterministic; track empty so later
+        # remove/pop stay guarded while add/discard/in/len stay sound.
+        env.sets[name] = set()
         if scope is not None and name not in scope:
             scope.append(name)
         return [f"{name} = {line}"]

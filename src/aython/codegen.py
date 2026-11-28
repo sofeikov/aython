@@ -1706,6 +1706,8 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
         return _emit_listcomp(node, frame, depth)
     if isinstance(node, ast.DictComp):
         return _emit_dictcomp(node, frame, depth)
+    if isinstance(node, ast.SetComp):
+        return _emit_setcomp(node, frame, depth)
     if isinstance(node, ast.JoinedStr):
         return _emit_joinedstr(node, frame, depth)
     raise CodegenError(f"unexpected expression {type(node).__name__}")
@@ -2108,75 +2110,73 @@ def _emit_set(node: ast.Set, frame: Frame, depth: int) -> list[str]:
     return lines
 
 
-def _emit_comp_prologue(n: int, kind: str, frame: Frame, depth: int) -> tuple[list[str], str, str, str, str, str, str, str]:
-    """Render the loop header temps for a comprehension.
+# Comprehension loop temps per generator level: the parked iterable, the
+# raw counter, the length snapshot, the per-pass index, the unpack
+# element, the unpack length, the filter value, and the filter negation
+# (8 slots). The result pointer lives below all levels.
+COMP_LEVEL_TEMPS = 8
+# Body temps above every level: element (list/set) or key plus value
+# (dict), with spares so nested displays inside elt/key/value never
+# touch a parked loop temp.
+COMP_BODY_TEMPS = 4
+
+
+def _comp_target_names(target: ast.expr) -> list[str]:
+    """Return the bound names of one comprehension generator target.
 
     Args:
-        n: Unused label suffix placeholder (kept for symmetry with callers).
-        kind: Unused kind word (``list`` or ``dict``) for debug comments.
-        frame: Frame layout for slots and temps.
-        depth: Temp base; result lives at ``depth``, the loop owns the
-            six slots above it.
+        target: Validated flat target: a plain ``Name`` or a flat tuple
+            of ``Name`` nodes, like the ``for`` target.
 
     Returns:
-        A tuple of lines plus the seven temp operands (result, iterable,
-        counter, length, index, unpack element, unpack length) in order.
-        The lines are empty; this helper only centralizes temp naming so
-        list and dict comprehensions share one layout.
+        The target names in order.
+
+    Raises:
+        CodegenError: On any other shape (a frontend bug: validation
+            admits flat targets only).
     """
-    _ = (n, kind)
-    t_res = _temp(frame, depth)
-    t_iter = _temp(frame, depth + 1)
-    t_ctr = _temp(frame, depth + 2)
-    t_len = _temp(frame, depth + 3)
-    t_idx = _temp(frame, depth + 4)
-    t_unp = _temp(frame, depth + 5)
-    t_unl = _temp(frame, depth + 6)
-    return [], t_res, t_iter, t_ctr, t_len, t_idx, t_unp, t_unl
-
-
-def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
-    """Emit a list comprehension via a live ``for`` plus ``append``.
-
-    The single generator desugars exactly like :func:`_emit_for` (parked
-    iterable, raw counter, per-pass length checks with the dict/set size-change
-    guard, positional element access with tuple-target unpacking), except
-    the body first runs every ``if`` filter (falsy jumps to the continue
-    label) and then appends the element. The target shares the enclosing
-    scope and leaks afterwards, like a ``for`` target, unlike CPython.
-
-    Args:
-        node: Validated ``ListComp`` with one generator and optional ifs.
-        frame: Frame layout for slots and temps.
-        depth: Temp base; result at ``depth``, loop temps above, body
-            temps at ``depth + 7``.
-
-    Returns:
-        Assembly lines leaving the owned new list in rax.
-    """
-    if len(node.generators) != 1:
-        raise CodegenError("unexpected ListComp arity")
-    gen = node.generators[0]
-    target = gen.target
-    unpack: list[str] | None = None
+    if isinstance(target, ast.Name):
+        return [target.id]
     if isinstance(target, ast.Tuple):
-        unpack = [e.id for e in target.elts]
-        assert all(isinstance(e, ast.Name) for e in target.elts)
-        name = ",".join(unpack)
-    elif isinstance(target, ast.Name):
-        name = target.id
-    else:
-        raise CodegenError("unexpected comprehension target")
-    n = _next_label()
-    _, t_res, t_iter, t_ctr, t_len, t_idx, t_unp, t_unl = _emit_comp_prologue(n, "list", frame, depth)
-    body_base = depth + 7
-    t_cval, t_cnorm, t_elem = _temp(frame, body_base), _temp(frame, body_base + 1), _temp(frame, body_base + 2)
-    sub = body_base + 3
-    lines = [f"# line {_line_no(node)}: [elt for {name} in <iter>] (new list, for + filters + append)"]
-    lines += [
-        f"call {RUNTIME_LIST_NEW}  # rax = new owned empty result list",
-        f"mov {t_res}, rax  # the growing result lives here for the whole comprehension",
-    ]
+        names: list[str] = []
+        for element in target.elts:
+            assert isinstance(element, ast.Name)
+            names.append(element.id)
+        return names
+    raise CodegenError("unexpected comprehension target")
+
+
+def _emit_comp_header(
+    gen: ast.comprehension, names: list[str], n: int, frame: Frame, base: int, sub: int
+) -> list[str]:
+    """Emit one comprehension loop level through its target store.
+
+    Evaluates this level's iterable (re-run on every pass of the level
+    above, like CPython re-evaluating inner iterables), parks it with a
+    raw counter and a length snapshot, then emits the top label with
+    the live-length check (dicts and sets abort ``RuntimeError`` on
+    resize, like CPython), the bound test, the positional element fetch
+    (``dict_key_at``/``set_at`` dispatch, like ``for``), and the target
+    store with tuple-target unpacking.
+
+    Args:
+        gen: This level's ``for`` clause with iterable and filters.
+        names: Validated flat target names for this level.
+        n: Label suffix unique to this level.
+        frame: Frame layout for slots and temps.
+        base: Temp base for this level's eight loop temps.
+        sub: Temp base for sub-expressions, above every parked temp.
+
+    Returns:
+        Assembly lines ending with the element stored in its slots.
+    """
+    t_iter = _temp(frame, base)
+    t_ctr = _temp(frame, base + 1)
+    t_len = _temp(frame, base + 2)
+    t_idx = _temp(frame, base + 3)
+    t_unp = _temp(frame, base + 4)
+    t_unl = _temp(frame, base + 5)
+    lines = [f"# level: for {','.join(names)} in <iter> (park iterable, walk 0..len-1)"]
     lines += _emit_expr(gen.iter, frame, sub)
     lines += [
         f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
@@ -2214,22 +2214,13 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, r8  # arg = live length (re-read next pass)",
         f"call {RUNTIME_DECREF}  # released; the bound test already consumed it",
     ]
-    if unpack is None:
-        assert isinstance(target, ast.Name)
+    for uname in names:
         lines += [
-            f"mov rdi, {_slot(frame, name)}  # arg = old target value",
+            f"mov rdi, {_slot(frame, uname)}  # arg = old {uname} value",
             f"call {RUNTIME_DECREF}  # release it before the new element arrives",
-            f"lea rax, {SINGLETON_NONE}[rip]  # slot must always hold a valid pointer",
-            f"mov {_slot(frame, name)}, rax  # park immortal None until the new element lands",
+            f"lea rax, {SINGLETON_NONE}[rip]  # every slot must hold a valid pointer",
+            f"mov {_slot(frame, uname)}, rax  # park immortal None until the new element lands",
         ]
-    else:
-        for uname in unpack:
-            lines += [
-                f"mov rdi, {_slot(frame, uname)}  # arg = old {uname} value",
-                f"call {RUNTIME_DECREF}  # release it before the new element arrives",
-                f"lea rax, {SINGLETON_NONE}[rip]  # every slot must hold a valid pointer",
-                f"mov {_slot(frame, uname)}, rax  # park immortal None until unpacking lands",
-            ]
     lines += [
         f"mov rdi, {t_ctr}  # arg = raw counter value (reloaded: calls clobbered rcx)",
         f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
@@ -2257,14 +2248,14 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
         f"call {RUNTIME_SET_AT}  # rax = owned element at table position i",
         f".Lcomp_store_{n}:  # rax = owned element; the slot already waits as None",
     ]
-    if unpack is None:
+    if len(names) == 1 and not isinstance(gen.target, ast.Tuple):
         lines += [
-            f"mov {_slot(frame, name)}, rax  # target takes ownership (old value already gone)",
+            f"mov {_slot(frame, names[0])}, rax  # target takes ownership (old value already gone)",
             f"mov rdi, {t_idx}  # release the index (single-use)",
             f"call {RUNTIME_DECREF}  # freed here; the element lives on in its slot",
         ]
     else:
-        count = len(unpack)
+        count = len(names)
         lines += [
             f"mov {t_unp}, rax  # park the owned element for the unpack",
             f"mov rdi, {t_idx}  # release the position index (single-use)",
@@ -2278,7 +2269,7 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
             f"mov rdi, {t_unl}  # release the element length (single-use)",
             f"call {RUNTIME_DECREF}  # (the arity test already consumed it)",
         ]
-        for i, uname in enumerate(unpack):
+        for i, uname in enumerate(names):
             lines += [
                 f"movabs rdi, {i}  # arg = raw position {i} inside the element",
                 f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
@@ -2294,6 +2285,31 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
             f"mov rdi, {t_unp}  # release the parked element",
             f"call {RUNTIME_DECREF}  # (every part was increfed out of it already)",
         ]
+    return lines
+
+
+def _emit_comp_filters(gen: ast.comprehension, n: int, frame: Frame, base: int, sub: int) -> list[str]:
+    """Emit one level's ``if`` filters, each skipping to the level's continue label.
+
+    Every condition evaluates to an owned value, negates through the
+    immortal ``not`` helper, and jumps to ``.Lcomp_cont_<n>`` when falsy,
+    so a failed filter skips the inner levels and the insert but still
+    advances this level's counter.
+
+    Args:
+        gen: This level's ``for`` clause holding the ``if`` conditions.
+        n: Label suffix unique to this level.
+        frame: Frame layout for slots and temps.
+        base: Temp base for this level's eight loop temps (the last two
+            park the filter value and its negation).
+        sub: Temp base for sub-expressions, above every parked temp.
+
+    Returns:
+        Assembly lines running each filter in order.
+    """
+    t_cval = _temp(frame, base + 6)
+    t_cnorm = _temp(frame, base + 7)
+    lines: list[str] = []
     for cond in gen.ifs:
         lines += _emit_expr(cond, frame, sub)
         lines += [
@@ -2306,19 +2322,32 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
             f"mov rax, {t_cnorm}  # reload (!filter): calls clobbered rax AND flags",
             f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
             f"cmp rax, rcx  # !filter == False means the filter passed",
-            f"jne .Lcomp_cont_{n}  # falsy filter skips the append",
+            f"jne .Lcomp_cont_{n}  # falsy filter skips the element",
         ]
-    lines += _emit_expr(node.elt, frame, sub)
-    lines += [
-        f"mov {t_elem}, rax  # park the owned new element",
-        f"mov rdi, {t_res}  # arg1 = result list (helper borrows it)",
-        f"mov rsi, {t_elem}  # arg2 = element (helper takes its own incref)",
-        f"call {RUNTIME_LIST_APPEND}  # result grows by one",
-        f"mov rdi, {t_elem}  # release our reference to the element",
-        f"call {RUNTIME_DECREF}  # (the result keeps its own incref from the append)",
-    ]
-    lines += [
-        f".Lcomp_cont_{n}:  # filters failed here; advance to the next position",
+    return lines
+
+
+def _emit_comp_footer(n: int, frame: Frame, base: int) -> list[str]:
+    """Emit one level's continue/end labels: advance, loop back, release.
+
+    The continue label sits after the inner levels and the insert, so
+    filtered-out elements still advance the counter; the end label
+    releases the parked iterable and length snapshot, then falls
+    through to the level above (or to the result move for level zero).
+
+    Args:
+        n: Label suffix unique to this level.
+        frame: Frame layout for slots and temps.
+        base: Temp base for this level's eight loop temps.
+
+    Returns:
+        Assembly lines closing this level's loop.
+    """
+    t_iter = _temp(frame, base)
+    t_ctr = _temp(frame, base + 1)
+    t_len = _temp(frame, base + 2)
+    return [
+        f".Lcomp_cont_{n}:  # filters or body done here; advance to the next position",
         f"inc qword ptr {t_ctr}  # advance the raw counter",
         f"jmp .Lcomp_top_{n}  # re-read the (possibly grown) length",
         f".Lcomp_end_{n}:  # exhausted: release what the loop held",
@@ -2326,191 +2355,59 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
         f"call {RUNTIME_DECREF}  # (the loop is done with it)",
         f"mov rdi, {t_len}  # release the length snapshot",
         f"call {RUNTIME_DECREF}  # (the index died each pass already)",
-        f"mov rax, {t_res}  # rax = owned result list for our caller",
     ]
-    return lines
 
 
-def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
-    """Emit a dict comprehension via a live ``for`` plus setitem.
+def _emit_comp_insert(
+    kind: str, payloads: list[ast.expr], t_res: str, t_held: list[str], frame: Frame, sub: int
+) -> list[str]:
+    """Emit the innermost comprehension body: append, setitem, or add.
 
-    The loop machinery matches :func:`_emit_listcomp` (same parked
-    iterable, raw counter, dict/set size-change guard, and unpacking);
-    the body runs every ``if`` filter and then inserts the key/value
-    pair with ``obj_setitem`` (unhashable keys abort ``TypeError``,
-    like a dict display). The target shares the enclosing scope.
+    Runs only when every level's filters passed. List bodies append the
+    element, dict bodies insert the key/value pair (unhashable keys
+    abort ``TypeError``, like a dict display), and set bodies add the
+    element (duplicates collapse silently, like a set display).
 
     Args:
-        node: Validated ``DictComp`` with key, value, and one generator.
+        kind: ``"list"``, ``"dict"``, or ``"set"``.
+        payloads: ``[elt]`` for list/set, ``[key, value]`` for dict.
+        t_res: Temp operand holding the growing result collection.
+        t_held: Body temps above every loop level (element, or key plus
+            value).
         frame: Frame layout for slots and temps.
-        depth: Temp base; result at ``depth``, loop temps above, body
-            temps at ``depth + 7``.
+        sub: Temp base for sub-expressions, above every parked temp.
 
     Returns:
-        Assembly lines leaving the owned new dict in rax.
+        Assembly lines inserting one element into the result.
     """
-    if len(node.generators) != 1:
-        raise CodegenError("unexpected DictComp arity")
-    gen = node.generators[0]
-    target = gen.target
-    unpack: list[str] | None = None
-    if isinstance(target, ast.Tuple):
-        unpack = [e.id for e in target.elts]
-        assert all(isinstance(e, ast.Name) for e in target.elts)
-        name = ",".join(unpack)
-    elif isinstance(target, ast.Name):
-        name = target.id
-    else:
-        raise CodegenError("unexpected comprehension target")
-    n = _next_label()
-    _, t_res, t_iter, t_ctr, t_len, t_idx, t_unp, t_unl = _emit_comp_prologue(n, "dict", frame, depth)
-    body_base = depth + 7
-    t_cval, t_cnorm, t_key, t_val = (
-        _temp(frame, body_base),
-        _temp(frame, body_base + 1),
-        _temp(frame, body_base + 2),
-        _temp(frame, body_base + 3),
-    )
-    sub = body_base + 4
-    lines = [f"# line {_line_no(node)}: {{k: v for {name} in <iter>}} (new dict, for + filters + setitem)"]
-    lines += [
-        f"call {RUNTIME_DICT_NEW}  # rax = new owned empty result dict",
-        f"mov {t_res}, rax  # the growing result lives here for the whole comprehension",
-    ]
-    lines += _emit_expr(gen.iter, frame, sub)
-    lines += [
-        f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
-        f"mov qword ptr {t_ctr}, 0  # raw counter = 0 (plain integer, never an object)",
-        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
-        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict/set-change checks",
-        f"mov {t_len}, rax  # park the snapshot (an owned int object)",
-    ]
-    lines.append(f".Lcomp_top_{n}:  # every pass re-reads the live length")
-    lines += [
-        f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
-        f"call {RUNTIME_OBJ_LEN}  # rax = owned live length",
-        f"mov r8, rax  # r8 = live length object (caller-saved: consumed before any call)",
-        f"mov rax, [r8 + 16]  # rax = live length value",
-        f"mov r9, {t_len}  # r9 = snapshot length object (borrowed read)",
-        f"cmp rax, [r9 + 16]  # same size as loop entry?",
-        f"je .Lcomp_bound_{n}  # unchanged: skip the change check",
-        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
-        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
-        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
-        f"cmp rcx, rdx  # is the iterable a dict?",
-        f"je .Lcomp_abort_{n}  # dicts abort on resize, like CPython",
-        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
-        f"cmp rcx, rdx  # is the iterable a set?",
-        f"jne .Lcomp_bound_{n}  # neither: live iteration stays correct",
-        f".Lcomp_abort_{n}:  # dict/set resized mid-loop",
-        f"mov rdi, r8  # arg = live length (release before aborting)",
-        f"call {RUNTIME_DECREF}  # drop it; abort paths still clean up",
-        f"jmp abort_runtime  # CPython raises RuntimeError on resize mid-loop",
-        f".Lcomp_bound_{n}:  # size ok: test the counter against the length",
-        f"mov rax, [r8 + 16]  # rax reloads live length value (uniform on all paths here)",
-        f"mov rcx, {t_ctr}  # rcx = raw counter value",
-        f"cmp rcx, rax  # counter reached length?",
-        f"jae .Lcomp_end_{n}  # done: exit with locals and target owned",
-        f"mov rdi, r8  # arg = live length (re-read next pass)",
-        f"call {RUNTIME_DECREF}  # released; the bound test already consumed it",
-    ]
-    if unpack is None:
-        assert isinstance(target, ast.Name)
-        lines += [
-            f"mov rdi, {_slot(frame, name)}  # arg = old target value",
-            f"call {RUNTIME_DECREF}  # release it before the new element arrives",
-            f"lea rax, {SINGLETON_NONE}[rip]  # slot must always hold a valid pointer",
-            f"mov {_slot(frame, name)}, rax  # park immortal None until the new element lands",
-        ]
-    else:
-        for uname in unpack:
+    if kind in ("list", "set"):
+        (elt,) = payloads
+        t_elem = t_held[0]
+        lines = _emit_expr(elt, frame, sub)
+        if kind == "list":
             lines += [
-                f"mov rdi, {_slot(frame, uname)}  # arg = old {uname} value",
-                f"call {RUNTIME_DECREF}  # release it before the new element arrives",
-                f"lea rax, {SINGLETON_NONE}[rip]  # every slot must hold a valid pointer",
-                f"mov {_slot(frame, uname)}, rax  # park immortal None until unpacking lands",
+                f"mov {t_elem}, rax  # park the owned new element",
+                f"mov rdi, {t_res}  # arg1 = result list (helper borrows it)",
+                f"mov rsi, {t_elem}  # arg2 = element (helper takes its own incref)",
+                f"call {RUNTIME_LIST_APPEND}  # result grows by one",
+                f"mov rdi, {t_elem}  # release our reference to the element",
+                f"call {RUNTIME_DECREF}  # (the result keeps its own incref from the append)",
             ]
-    lines += [
-        f"mov rdi, {t_ctr}  # arg = raw counter value (reloaded: calls clobbered rcx)",
-        f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
-        f"mov {t_idx}, rax  # park the owned index",
-        f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
-        f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
-        f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
-        f"cmp rcx, rdx  # dicts need positional key access",
-        f"je .Lcomp_dict_{n}  # dict path uses dict_key_at",
-        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
-        f"cmp rcx, rdx  # sets need positional table access",
-        f"je .Lcomp_set_{n}  # set path uses set_at",
-        f"mov rdi, {t_iter}  # arg1 = container (helper borrows it)",
-        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
-        f"call {RUNTIME_OBJ_GETITEM}  # rax = owned element (lists/strs/ranges)",
-        f"jmp .Lcomp_store_{n}  # join the shared store",
-        f".Lcomp_dict_{n}:  # dict path: positional key lookup",
-        f"mov rdi, {t_iter}  # arg1 = dict (helper borrows it)",
-        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
-        f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
-        f"jmp .Lcomp_store_{n}  # join the shared store",
-        f".Lcomp_set_{n}:  # set path: positional table lookup",
-        f"mov rdi, {t_iter}  # arg1 = set (helper borrows it)",
-        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
-        f"call {RUNTIME_SET_AT}  # rax = owned element at table position i",
-        f".Lcomp_store_{n}:  # rax = owned element; the slot already waits as None",
-    ]
-    if unpack is None:
-        lines += [
-            f"mov {_slot(frame, name)}, rax  # target takes ownership (old value already gone)",
-            f"mov rdi, {t_idx}  # release the index (single-use)",
-            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its slot",
-        ]
-    else:
-        count = len(unpack)
-        lines += [
-            f"mov {t_unp}, rax  # park the owned element for the unpack",
-            f"mov rdi, {t_idx}  # release the position index (single-use)",
-            f"call {RUNTIME_DECREF}  # freed here; the element lives on in its temp",
-            f"mov rdi, {t_unp}  # arg = element (helper borrows it)",
-            f"call {RUNTIME_OBJ_LEN}  # rax = new owned element length",
-            f"mov {t_unl}, rax  # park the owned element length",
-            f"mov rax, {t_unl}  # rax = element length object",
-            f"cmp qword ptr [rax + 16], {count}  # arity check: CPython raises ValueError here",
-            f"jne {RUNTIME_ABORT_VALUE}  # wrong element size aborts ValueError",
-            f"mov rdi, {t_unl}  # release the element length (single-use)",
-            f"call {RUNTIME_DECREF}  # (the arity test already consumed it)",
-        ]
-        for i, uname in enumerate(unpack):
+        else:
             lines += [
-                f"movabs rdi, {i}  # arg = raw position {i} inside the element",
-                f"call {RUNTIME_INT_NEW}  # rax = new owned int index",
-                f"mov {t_idx}, rax  # park the owned position index",
-                f"mov rdi, {t_unp}  # arg1 = element (helper borrows it)",
-                f"mov rsi, {t_idx}  # arg2 = position (helper borrows it)",
-                f"call {RUNTIME_UNPACK_GETITEM}  # rax = new owned part {i}",
-                f"mov {_slot(frame, uname)}, rax  # {uname} takes ownership (slot waited as None)",
-                f"mov rdi, {t_idx}  # release the position index (single-use)",
-                f"call {RUNTIME_DECREF}  # freed here; the part lives on in its slot",
+                f"mov {t_elem}, rax  # park the owned new element",
+                f"mov rdi, {t_res}  # arg1 = result set (helper borrows it)",
+                f"mov rsi, {t_elem}  # arg2 = element (helper takes its own incref)",
+                f"call {RUNTIME_SET_ADD}  # insert; dupes return quietly (returns None)",
+                f"mov rdi, {t_elem}  # release our reference to the element",
+                f"call {RUNTIME_DECREF}  # (the set keeps its own incref from the add)",
             ]
-        lines += [
-            f"mov rdi, {t_unp}  # release the parked element",
-            f"call {RUNTIME_DECREF}  # (every part was increfed out of it already)",
-        ]
-    for cond in gen.ifs:
-        lines += _emit_expr(cond, frame, sub)
-        lines += [
-            f"mov {t_cval}, rax  # park the owned filter value",
-            f"mov rdi, {t_cval}  # arg = filter value (helper borrows it)",
-            f"call {RUNTIME_NOT}  # rax = immortal (!filter)",
-            f"mov {t_cnorm}, rax  # park the immortal negation (no decref: immortal)",
-            f"mov rdi, {t_cval}  # release the filter value",
-            f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
-            f"mov rax, {t_cnorm}  # reload (!filter): calls clobbered rax AND flags",
-            f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
-            f"cmp rax, rcx  # !filter == False means the filter passed",
-            f"jne .Lcomp_cont_{n}  # falsy filter skips the insert",
-        ]
-    lines += _emit_expr(node.key, frame, sub)
+        return lines
+    key, value = payloads
+    t_key, t_val = t_held[0], t_held[1]
+    lines = _emit_expr(key, frame, sub)
     lines.append(f"mov {t_key}, rax  # park the owned key")
-    lines += _emit_expr(node.value, frame, sub)
+    lines += _emit_expr(value, frame, sub)
     lines += [
         f"mov {t_val}, rax  # park the owned value",
         f"mov rdi, {t_res}  # arg1 = result dict (helper borrows it)",
@@ -2518,22 +2415,195 @@ def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
         f"mov rdx, {t_val}  # arg3 = value (helper takes its own incref)",
         f"call {RUNTIME_OBJ_SETITEM}  # result[k] = v; unhashable keys abort TypeError",
         f"mov rdi, {t_key}  # release our reference to the key",
-        f"call {RUNTIME_DECREF}  # (the result keeps its own incref from the insert)",
+        f"call {RUNTIME_DECREF}  # (the dict keeps its own incref from the insert)",
         f"mov rdi, {t_val}  # release our reference to the value",
-        f"call {RUNTIME_DECREF}  # (the result keeps its own incref from the insert)",
-    ]
-    lines += [
-        f".Lcomp_cont_{n}:  # filters failed here; advance to the next position",
-        f"inc qword ptr {t_ctr}  # advance the raw counter",
-        f"jmp .Lcomp_top_{n}  # re-read the (possibly grown) length",
-        f".Lcomp_end_{n}:  # exhausted: release what the loop held",
-        f"mov rdi, {t_iter}  # release the parked iterable",
-        f"call {RUNTIME_DECREF}  # (the loop is done with it)",
-        f"mov rdi, {t_len}  # release the length snapshot",
-        f"call {RUNTIME_DECREF}  # (the index died each pass already)",
-        f"mov rax, {t_res}  # rax = owned result dict for our caller",
+        f"call {RUNTIME_DECREF}  # (the dict keeps its own incref from the insert)",
     ]
     return lines
+
+
+def _emit_comp_level(
+    generators: list[ast.comprehension],
+    names_per_level: list[list[str]],
+    level: int,
+    ns: list[int],
+    kind: str,
+    payloads: list[ast.expr],
+    frame: Frame,
+    depth: int,
+    t_res: str,
+    t_held: list[str],
+    sub: int,
+) -> list[str]:
+    """Emit one nesting level of a comprehension: header, filters, inner, footer.
+
+    The header parks this level's iterable and stores its target, the
+    filters skip to this level's continue label when falsy, and the
+    inner part is either the next level's whole loop (which exhausts
+    and releases itself on every pass of this level) or, at the deepest
+    level, the single insert into the result.
+
+    Args:
+        generators: Every ``for`` clause of the comprehension.
+        names_per_level: Validated flat target names per clause.
+        level: Index of the clause to emit here.
+        ns: Label suffixes, one unique id per clause.
+        kind: ``"list"``, ``"dict"``, or ``"set"``.
+        payloads: ``[elt]`` for list/set, ``[key, value]`` for dict.
+        frame: Frame layout for slots and temps.
+        depth: Temp base of the whole comprehension.
+        t_res: Temp operand holding the growing result collection.
+        t_held: Body temps above every loop level.
+        sub: Temp base for sub-expressions, above every parked temp.
+
+    Returns:
+        Assembly lines for this level wrapped around the inner levels.
+    """
+    gen = generators[level]
+    names = names_per_level[level]
+    n = ns[level]
+    base = depth + 1 + level * COMP_LEVEL_TEMPS
+    lines = _emit_comp_header(gen, names, n, frame, base, sub)
+    lines += _emit_comp_filters(gen, n, frame, base, sub)
+    if level + 1 < len(generators):
+        lines += _emit_comp_level(
+            generators, names_per_level, level + 1, ns, kind, payloads, frame, depth, t_res, t_held, sub
+        )
+    else:
+        lines += _emit_comp_insert(kind, payloads, t_res, t_held, frame, sub)
+    lines += _emit_comp_footer(n, frame, base)
+    return lines
+
+
+def _emit_comprehension(
+    generators: list[ast.comprehension], payloads: list[ast.expr], kind: str, node: ast.expr, frame: Frame, depth: int
+) -> list[str]:
+    """Emit a list/dict/set comprehension via nested live ``for`` loops.
+
+    Every generator becomes one loop level: the iterable evaluates once
+    per pass of the level above (inner iterables re-evaluate, like
+    CPython), each level runs its own ``if`` filters, and only the
+    innermost level inserts (``list_append``/``obj_setitem``/``set_add``).
+    Each level carries the same parked-iterable/raw-counter/guard
+    machinery as :func:`_emit_for`. Targets share the enclosing scope
+    and leak afterwards, like ``for`` targets, unlike CPython. All
+    sub-expressions evaluate above every parked temp, so nested
+    comprehensions inside any iterable, filter, or payload never
+    clobber a live loop temp.
+
+    Args:
+        generators: The comprehension's ``for`` clauses, at least one.
+        payloads: ``[elt]`` for list/set, ``[key, value]`` for dict.
+        kind: ``"list"``, ``"dict"``, or ``"set"``.
+        node: The comprehension node, for the line comment only.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; the result lives at ``depth``, each level
+            owns ``COMP_LEVEL_TEMPS`` slots above it, and body temps
+            sit above every level.
+
+    Returns:
+        Assembly lines leaving the owned new collection in rax.
+
+    Raises:
+        CodegenError: On an empty generator list, an unknown kind, or
+            a payload arity mismatch (all frontend bugs).
+    """
+    if not generators:
+        raise CodegenError("unexpected comprehension without generators")
+    if kind == "list":
+        new_helper = RUNTIME_LIST_NEW
+        want = 1
+        article = "new list"
+        tail = "nested for + filters + append"
+    elif kind == "dict":
+        new_helper = RUNTIME_DICT_NEW
+        want = 2
+        article = "new dict"
+        tail = "nested for + filters + setitem"
+    elif kind == "set":
+        new_helper = RUNTIME_SET_NEW
+        want = 1
+        article = "new set"
+        tail = "nested for + filters + add"
+    else:
+        raise CodegenError(f"unexpected comprehension kind {kind}")
+    if len(payloads) != want:
+        raise CodegenError("unexpected comprehension payload arity")
+    names_per_level = [_comp_target_names(gen.target) for gen in generators]
+    summary = " for ".join(",".join(names) for names in names_per_level)
+    ns = [_next_label() for _ in generators]
+    count = len(generators)
+    t_res = _temp(frame, depth)
+    body_base = depth + 1 + count * COMP_LEVEL_TEMPS
+    t_held = [_temp(frame, body_base + i) for i in range(COMP_BODY_TEMPS)]
+    sub = body_base + COMP_BODY_TEMPS
+    lines = [f"# line {_line_no(node)}: comprehension for {summary} ({article}, {tail})"]
+    lines += [
+        f"call {new_helper}  # rax = new owned empty result",
+        f"mov {t_res}, rax  # the growing result lives here for the whole comprehension",
+    ]
+    lines += _emit_comp_level(generators, names_per_level, 0, ns, kind, payloads, frame, depth, t_res, t_held, sub)
+    lines.append(f"mov rax, {t_res}  # rax = owned result for our caller")
+    return lines
+
+
+def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
+    """Emit a list comprehension via nested live ``for`` loops plus ``append``.
+
+    Every generator desugars to one loop level in
+    :func:`_emit_comprehension`; each level's ``if`` filters skip the
+    inner levels and the append, which runs only when every filter
+    passes. Targets share the enclosing scope and leak afterwards, like
+    ``for`` targets, unlike CPython.
+
+    Args:
+        node: Validated ``ListComp`` with elt and one or more generators.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; the result plus per-level loop temps above it.
+
+    Returns:
+        Assembly lines leaving the owned new list in rax.
+    """
+    return _emit_comprehension(node.generators, [node.elt], "list", node, frame, depth)
+
+
+def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
+    """Emit a dict comprehension via nested live ``for`` loops plus setitem.
+
+    The generators desugar in :func:`_emit_comprehension` exactly like
+    list comprehensions, except the innermost body inserts the key/value
+    pair with ``obj_setitem`` (unhashable keys abort ``TypeError``, like
+    a dict display). Targets share the enclosing scope.
+
+    Args:
+        node: Validated ``DictComp`` with key, value, and generators.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; the result plus per-level loop temps above it.
+
+    Returns:
+        Assembly lines leaving the owned new dict in rax.
+    """
+    return _emit_comprehension(node.generators, [node.key, node.value], "dict", node, frame, depth)
+
+
+def _emit_setcomp(node: ast.SetComp, frame: Frame, depth: int) -> list[str]:
+    """Emit a set comprehension via nested live ``for`` loops plus ``add``.
+
+    The generators desugar in :func:`_emit_comprehension` exactly like
+    list comprehensions, except the innermost body inserts the element
+    with ``set_add`` (duplicates collapse silently and unhashable
+    elements abort ``TypeError``, like a set display). Targets share
+    the enclosing scope.
+
+    Args:
+        node: Validated ``SetComp`` with elt and one or more generators.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; the result plus per-level loop temps above it.
+
+    Returns:
+        Assembly lines leaving the owned new set in rax.
+    """
+    return _emit_comprehension(node.generators, [node.elt], "set", node, frame, depth)
 
 
 def _emit_joinedstr(node: ast.JoinedStr, frame: Frame, depth: int) -> list[str]:
