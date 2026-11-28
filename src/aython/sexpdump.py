@@ -1,0 +1,1003 @@
+"""Reference tree printer for the self-hosted parser track (slice 3).
+
+Parses a source file with :mod:`ast` and prints the canonical sexp the
+``parser/parse.s`` tree printer must match byte-for-byte: one
+s-expression per top-level statement, names and literals spelled out.
+The assembly is the implementation under test; this module is the
+oracle the ``sexp`` diff in CI compares it against. Any rule change
+here must land in ``parse.s`` too, and vice versa.
+
+The sexp is deliberately syntactic: it spells what is written, not
+what the host frontend accepts. Semantic checks (unknown calls,
+arity, use-before-assignment) stay in ``frontend.py``; both sides
+accept that syntactic superset identically, so refusal-parity files
+still diff clean. The one intentional over-refusal shared here is
+``\\\\u``/``\\\\U``/``\\\\x``/``\\\\N`` escapes in string literals
+(the tokenizer keeps contents verbatim, so the assembly cannot tell
+whether they decode to ASCII; the reference refuses any literal whose
+decoded value is non-ASCII).
+
+Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
+``except``)::
+
+    (assign <target> <expr>)      target: (name x) | (index b i) | (tuple ...)
+    (augassign <op> (name x) <expr>)   op: one of + - *
+    (expr <call>)
+    (if <test> (block ...) (block ...))
+    (while <test> (block ...))
+    (for <target> <iter> (block ...))
+    (def <name> (<params>) (block ...))
+    (return)  (return <expr>)
+    (del <base> <index>)
+    (try (block ...) (handler <kind|*> (block ...)) ...)
+    (raise <Kind>)  (raise <Kind> <args>)
+
+    (num <digits>)  (float <text>)  (str "<escaped>")
+    (name <id>)  (bool True|False)  (none)
+    (binop <op> <l> <r>)  (unary <op> <x>)  (boolop and|or <v> ...)
+    (cmp <op> <l> <r>)    op: < <= == != > >= is is-not in not-in
+    (call <callee> <args>)  callee: (name f) | (attr <recv> <meth>)
+    (kw (name <k>) <v>)
+    (list ...)  (tuple ...)  (dict (pair <k> <v>) ...)
+    (index <base> <idx>)  (slice <base> <lo> <hi> <step>)
+    (listcomp <elt> (comp <t> <iter> <ifs>))
+    (dictcomp <k> <v> (comp <t> <iter> <ifs>))
+    (fstr (lit "...") (field <expr>) ...)
+
+Errors abort with one ``parser: <what> (line N)`` stderr line and exit
+1, matching the assembly's error policy. ``bad token`` covers grammar
+mismatches (including :mod:`ast` syntax errors); ``unsupported``
+covers recognized-but-refused shapes.
+"""
+
+import ast
+import logging
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+# Bounds of the boxed signed 64-bit integer model from core-design.md.
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+# Magnitude allowed for a bare literal; 2**63 itself is only legal
+# directly under unary minus (it spells INT64_MIN).
+ABS_LITERAL_MAX = 2**63
+# Binary, unary, and comparison operators admitted, with sexp spellings.
+BINOP_SPELLING = {
+    ast.Add: "+",
+    ast.Sub: "-",
+    ast.Mult: "*",
+    ast.Div: "/",
+    ast.FloorDiv: "//",
+    ast.Mod: "%",
+}
+UNARY_SPELLING = {ast.USub: "-", ast.Not: "not"}
+CMP_SPELLING = {
+    ast.Lt: "<",
+    ast.LtE: "<=",
+    ast.Eq: "==",
+    ast.NotEq: "!=",
+    ast.Gt: ">",
+    ast.GtE: ">=",
+    ast.Is: "is",
+    ast.IsNot: "is-not",
+    ast.In: "in",
+    ast.NotIn: "not-in",
+}
+# Augmented-assignment operators admitted, with sexp spellings.
+AUG_SPELLING = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}
+# Exception handler kinds the runtime can unwind (bare ``*`` included).
+EXC_KINDS = {
+    "Exception",
+    "TypeError",
+    "IndexError",
+    "KeyError",
+    "ValueError",
+    "RuntimeError",
+    "ZeroDivisionError",
+    "OverflowError",
+    "MemoryError",
+    "RecursionError",
+    "FileNotFoundError",
+}
+# String escapes that may decode outside ASCII; both sides refuse
+# literals containing a backslash followed by one of these.
+RISKY_ESCAPES = ("u", "U", "x", "N")
+# Byte values with meaning in the sexp string escaper below.
+BYTE_BACKSLASH = 0x5C
+BYTE_DOUBLE_QUOTE = 0x22
+BYTE_NEWLINE = 0x0A
+BYTE_TAB = 0x09
+BYTE_CR = 0x0D
+BYTE_DEL = 0x7F
+BYTE_PRINTABLE_MIN = 0x20
+
+
+class SexpError(Exception):
+    """Tree-printer refusal carrying the exact stderr line (no newline)."""
+
+
+def _bad_token(line: int) -> SexpError:
+    """Build a grammar-mismatch error.
+
+    Args:
+        line: 1-based physical line number of the offending construct.
+
+    Returns:
+        A ``SexpError`` spelling ``parser: bad token (line <N>)``.
+    """
+    return SexpError(f"parser: bad token (line {line})")
+
+
+def _unsupported(line: int) -> SexpError:
+    """Build a recognized-but-refused error.
+
+    Args:
+        line: 1-based physical line number of the offending construct.
+
+    Returns:
+        A ``SexpError`` spelling ``parser: unsupported (line <N>)``.
+    """
+    return SexpError(f"parser: unsupported (line {line})")
+
+
+def _escape(text: str) -> str:
+    """Escape a literal chunk for ``(str "...")`` / ``(lit "...")``.
+
+    Args:
+        text: Decoded string contents.
+
+    Returns:
+        The chunk with backslash, quote, and control bytes escaped;
+        printable ASCII passes through verbatim.
+    """
+    out: list[str] = []
+    for char in text:
+        code = ord(char)
+        if code == BYTE_BACKSLASH:
+            out.append("\\\\")
+        elif code == BYTE_DOUBLE_QUOTE:
+            out.append('\\"')
+        elif code == BYTE_NEWLINE:
+            out.append("\\n")
+        elif code == BYTE_TAB:
+            out.append("\\t")
+        elif code == BYTE_CR:
+            out.append("\\r")
+        elif code < BYTE_PRINTABLE_MIN or code == BYTE_DEL:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def dump_path(path: Path) -> list[str]:
+    """Parse one source file into canonical sexp lines.
+
+    Args:
+        path: Program ``.py`` file to parse.
+
+    Returns:
+        One sexp string per top-level statement.
+
+    Raises:
+        SexpError: With ``parser: cannot open`` when the file cannot
+            be read, or the first refusal with its line number.
+    """
+    try:
+        source = path.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SexpError("parser: cannot open") from exc
+    return dump_source(source, str(path))
+
+
+def dump_source(source: str, filename: str) -> list[str]:
+    """Parse source text into canonical sexp lines.
+
+    Args:
+        source: Full text of the candidate program.
+        filename: Name used in syntax-error line numbers only.
+
+    Returns:
+        One sexp string per top-level statement.
+
+    Raises:
+        SexpError: On the first refusal with its line number.
+    """
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError as exc:
+        raise _bad_token(exc.lineno or 1) from exc
+    lines = source.splitlines()
+    dumper = _Dumper(lines)
+    return [dumper.statement(node, 0) for node in tree.body]
+
+
+class _Dumper:
+    """Recursive-descent sexp writer over a :mod:`ast` tree."""
+
+    def __init__(self, lines: list[str]) -> None:
+        """Remember the source lines for verbatim literal spellings.
+
+        Args:
+            lines: Source text split into physical lines (no newlines).
+        """
+        self._lines = lines
+        self._depth = 0
+
+    def _segment(self, node: ast.AST) -> str:
+        """Fetch the verbatim source text of one node.
+
+        Args:
+            node: Node whose source slice to return.
+
+        Returns:
+            The exact source characters, stripped of surrounding space.
+        """
+        segment = ast.get_source_segment("\n".join(self._lines), node)
+        if segment is None:
+            raise _bad_token(getattr(node, "lineno", 1))
+        return segment.strip()
+
+    def _clause_line(self, keyword: str, after_lineno: int) -> int:
+        """Locate a clause keyword line at or above a body start.
+
+        The assembly parser reports the keyword itself (``else``,
+        ``finally``) as the first unsupported token; the ``ast`` tree
+        only knows where the clause body starts. Scanning upward from
+        the body start for the keyword line reproduces the assembly
+        verdict, including same-line suites (``else: print(1)``). Only
+        single-line strings exist, so a raw scanned line cannot hide
+        inside a multiline literal.
+
+        Args:
+            keyword: Clause keyword to find (``else`` or ``finally``).
+            after_lineno: 1-based line where the clause body starts.
+
+        Returns:
+            1-based line number of the keyword.
+        """
+        for idx in range(after_lineno - 1, -1, -1):
+            stripped = self._lines[idx].strip()
+            rest = stripped[len(keyword):]
+            if stripped.startswith(keyword) and (not rest or rest[0] in ": \t"):
+                return idx + 1
+        return after_lineno
+
+    def statement(self, node: ast.stmt, depth: int) -> str:
+        """Render one statement node as a sexp string.
+
+        Args:
+            node: The statement to render.
+            depth: Function-nesting depth (``def`` only at zero).
+
+        Returns:
+            The canonical sexp for the statement.
+
+        Raises:
+            SexpError: On any shape outside the syntactic subset.
+        """
+        line = getattr(node, "lineno", 1)
+        if isinstance(node, ast.Assign):
+            return self._assign(node)
+        if isinstance(node, ast.AugAssign):
+            return self._augassign(node)
+        if isinstance(node, ast.Expr):
+            return self._expr_statement(node)
+        if isinstance(node, ast.If):
+            return self._if(node, depth)
+        if isinstance(node, ast.While):
+            if node.orelse:
+                raise _unsupported(self._clause_line("else", node.orelse[0].lineno))
+            test = self.expr(node.test)
+            body = self._block(node.body, depth)
+            return f"(while {test} {body})"
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            return self._for(node, depth)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return self._def(node, depth)
+        if isinstance(node, ast.Return):
+            if depth == 0:
+                raise _unsupported(line)
+            if node.value is None:
+                return "(return)"
+            return f"(return {self.expr(node.value)})"
+        if isinstance(node, ast.Delete):
+            return self._delete(node)
+        if isinstance(node, ast.Try):
+            return self._try(node, depth)
+        if isinstance(node, ast.Raise):
+            return self._raise(node)
+        raise _unsupported(line)
+
+    def _block(self, stmts: list[ast.stmt], depth: int) -> str:
+        """Render a statement list as an inline ``(block ...)`` sexp.
+
+        Args:
+            stmts: Statements of the block (never empty in the subset).
+            depth: Function-nesting depth for the statements.
+
+        Returns:
+            The inline block sexp.
+        """
+        inner = " ".join(self.statement(stmt, depth) for stmt in stmts)
+        if inner:
+            return f"(block {inner})"
+        return "(block)"
+
+    def _assign(self, node: ast.Assign) -> str:
+        """Render a plain assignment.
+
+        Args:
+            node: The ``Assign`` node; must hold exactly one target.
+
+        Returns:
+            The ``(assign ...)`` sexp.
+
+        Raises:
+            SexpError: On multiple targets or unsupported target kinds.
+        """
+        line = node.lineno
+        if len(node.targets) != 1:
+            raise _unsupported(line)
+        target = self._target(node.targets[0])
+        value = self.expr(node.value)
+        return f"(assign {target} {value})"
+
+    def _target(self, node: ast.expr) -> str:
+        """Render an assignment target.
+
+        Args:
+            node: Target in ``Store`` context: a plain name, a
+                subscript with a name base, or a flat tuple of names.
+
+        Returns:
+            The target sexp.
+
+        Raises:
+            SexpError: On any other target shape.
+        """
+        line = getattr(node, "lineno", 1)
+        if isinstance(node, ast.Name):
+            return f"(name {node.id})"
+        if isinstance(node, ast.Subscript):
+            return self._subscript(node, store=True)
+        if isinstance(node, ast.Tuple):
+            names: list[str] = []
+            for element in node.elts:
+                if not isinstance(element, ast.Name):
+                    raise _unsupported(line)
+                names.append(f"(name {element.id})")
+            return f"(tuple {' '.join(names)})"
+        raise _unsupported(line)
+
+    def _augassign(self, node: ast.AugAssign) -> str:
+        """Render an augmented assignment.
+
+        Args:
+            node: The ``AugAssign`` node; the target must be a name.
+
+        Returns:
+            The ``(augassign ...)`` sexp.
+
+        Raises:
+            SexpError: On other operators or non-name targets.
+        """
+        line = node.lineno
+        if type(node.op) not in AUG_SPELLING:
+            raise _unsupported(line)
+        if not isinstance(node.target, ast.Name):
+            raise _unsupported(line)
+        op = AUG_SPELLING[type(node.op)]
+        value = self.expr(node.value)
+        return f"(augassign {op} (name {node.target.id}) {value})"
+
+    def _expr_statement(self, node: ast.Expr) -> str:
+        """Render a bare-expression statement (calls only).
+
+        Args:
+            node: The ``Expr`` statement node.
+
+        Returns:
+            The ``(expr ...)`` sexp.
+
+        Raises:
+            SexpError: If the expression is not a call.
+        """
+        line = node.lineno
+        if not isinstance(node.value, ast.Call):
+            raise _unsupported(line)
+        return f"(expr {self.expr(node.value)})"
+
+    def _if(self, node: ast.If, depth: int) -> str:
+        """Render an ``if``/``elif``/``else`` statement.
+
+        Args:
+            node: The ``If`` node; ``elif`` arrives nested in orelse.
+            depth: Function-nesting depth for the branches.
+
+        Returns:
+            The ``(if ...)`` sexp with both branch blocks spelled.
+        """
+        test = self.expr(node.test)
+        then = self._block(node.body, depth)
+        otherwise = self._block(node.orelse, depth)
+        return f"(if {test} {then} {otherwise})"
+
+    def _for(self, node: ast.For | ast.AsyncFor, depth: int) -> str:
+        """Render a ``for x in ...`` loop.
+
+        Args:
+            node: The ``For`` node; the target is a plain name or a
+                flat tuple of names.
+            depth: Function-nesting depth for the body.
+
+        Returns:
+            The ``(for ...)`` sexp.
+
+        Raises:
+            SexpError: On ``else`` clauses, async loops, or bad targets.
+        """
+        line = node.lineno
+        if isinstance(node, ast.AsyncFor):
+            raise _unsupported(line)
+        if node.orelse:
+            raise _unsupported(self._clause_line("else", node.orelse[0].lineno))
+        target = node.target
+        if isinstance(target, ast.Name):
+            rendered_target = f"(name {target.id})"
+        elif isinstance(target, ast.Tuple):
+            names: list[str] = []
+            for element in target.elts:
+                if not isinstance(element, ast.Name):
+                    raise _unsupported(line)
+                names.append(f"(name {element.id})")
+            rendered_target = f"(tuple {' '.join(names)})"
+        else:
+            raise _unsupported(line)
+        walked = self.expr(node.iter)
+        body = self._block(node.body, depth)
+        return f"(for {rendered_target} {walked} {body})"
+
+    def _def(self, node: ast.FunctionDef | ast.AsyncFunctionDef, depth: int) -> str:
+        """Render a top-level function definition.
+
+        Args:
+            node: The ``def`` node with a plain positional signature.
+            depth: Function-nesting depth; definitions only at zero.
+
+        Returns:
+            The ``(def ...)`` sexp.
+
+        Raises:
+            SexpError: On nested defs, decorators, defaults, varargs,
+                keyword-only args, or annotations.
+        """
+        line = node.lineno
+        if depth != 0:
+            raise _unsupported(line)
+        if isinstance(node, ast.AsyncFunctionDef):
+            raise _unsupported(line)
+        if node.decorator_list:
+            raise _unsupported(line)
+        if node.args.vararg is not None or node.args.kwarg is not None:
+            raise _unsupported(line)
+        if node.args.kwonlyargs:
+            raise _unsupported(line)
+        if node.args.defaults or node.args.kw_defaults:
+            raise _unsupported(line)
+        if node.returns is not None:
+            raise _unsupported(line)
+        params: list[str] = []
+        for arg in node.args.args:
+            if arg.annotation is not None:
+                raise _unsupported(line)
+            params.append(arg.arg)
+        body = self._block(node.body, depth + 1)
+        return f"(def {node.name} ({' '.join(params)}) {body})"
+
+    def _delete(self, node: ast.Delete) -> str:
+        """Render ``del d[k]`` (single index only).
+
+        Args:
+            node: The ``Delete`` node holding exactly one subscript.
+
+        Returns:
+            The ``(del ...)`` sexp.
+
+        Raises:
+            SexpError: On multiple targets, non-subscripts, slices,
+                multi-indices, or non-name bases.
+        """
+        line = node.lineno
+        if len(node.targets) != 1:
+            raise _unsupported(line)
+        target = node.targets[0]
+        if not isinstance(target, ast.Subscript):
+            raise _unsupported(line)
+        if isinstance(target.slice, ast.Slice):
+            raise _unsupported(line)
+        if isinstance(target.slice, ast.Tuple):
+            raise _unsupported(line)
+        if not isinstance(target.value, ast.Name):
+            raise _unsupported(line)
+        base = self.expr(target.value)
+        index = self.expr(target.slice)
+        return f"(del {base} {index})"
+
+    def _try(self, node: ast.Try, depth: int) -> str:
+        """Render a ``try``/``except`` block.
+
+        Args:
+            node: The ``Try`` node with body and handler list.
+            depth: Function-nesting depth for the bodies.
+
+        Returns:
+            The ``(try ...)`` sexp.
+
+        Raises:
+            SexpError: On ``else``/``finally``, ``as`` bindings, or
+                handler kinds outside the supported set.
+        """
+        line = node.lineno
+        if node.orelse:
+            raise _unsupported(self._clause_line("else", node.orelse[0].lineno))
+        if node.finalbody:
+            raise _unsupported(self._clause_line("finally", node.finalbody[0].lineno))
+        if not node.handlers:
+            raise _unsupported(line)
+        body = self._block(node.body, depth)
+        handlers: list[str] = []
+        for handler in node.handlers:
+            if handler.name is not None:
+                raise _unsupported(handler.lineno or line)
+            if handler.type is None:
+                kind = "*"
+            elif isinstance(handler.type, ast.Name) and handler.type.id in EXC_KINDS:
+                kind = handler.type.id
+            else:
+                raise _unsupported(handler.lineno or line)
+            handlers.append(f"(handler {kind} {self._block(handler.body, depth)})")
+        return f"(try {body} {' '.join(handlers)})"
+
+    def _raise(self, node: ast.Raise) -> str:
+        """Render an explicit ``raise`` of a supported kind.
+
+        Args:
+            node: The ``Raise`` node; ``raise <Kind>`` or
+                ``raise <Kind>(...)`` with any name callee.
+
+        Returns:
+            The ``(raise ...)`` sexp.
+
+        Raises:
+            SexpError: On bare raise, causes, or non-name shapes.
+        """
+        line = node.lineno
+        if node.exc is None:
+            raise _unsupported(line)
+        if node.cause is not None:
+            raise _unsupported(line)
+        exc = node.exc
+        if isinstance(exc, ast.Name):
+            return f"(raise (name {exc.id}))"
+        if isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
+            args = " ".join([f"(name {exc.func.id})"] + [self.expr(arg) for arg in exc.args])
+            if exc.keywords:
+                raise _unsupported(line)
+            if exc.args:
+                return f"(raise {args})"
+            return f"(raise (name {exc.func.id}))"
+        raise _unsupported(line)
+
+    def expr(self, node: ast.expr) -> str:
+        """Render one expression node as a sexp string.
+
+        Args:
+            node: The expression to render.
+
+        Returns:
+            The canonical sexp for the expression.
+
+        Raises:
+            SexpError: On any shape outside the syntactic subset.
+        """
+        line = getattr(node, "lineno", 1)
+        if isinstance(node, ast.Constant):
+            return self._constant(node)
+        if isinstance(node, ast.Name):
+            return f"(name {node.id})"
+        if isinstance(node, ast.List):
+            return f"(list {' '.join(self.expr(e) for e in node.elts)})" if node.elts else "(list)"
+        if isinstance(node, ast.Tuple):
+            return f"(tuple {' '.join(self.expr(e) for e in node.elts)})" if node.elts else "(tuple)"
+        if isinstance(node, ast.Dict):
+            return self._dict(node)
+        if isinstance(node, ast.BinOp):
+            return self._binop(node)
+        if isinstance(node, ast.UnaryOp):
+            return self._unaryop(node)
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, (ast.And, ast.Or)):
+                raise _unsupported(line)
+            op = "and" if isinstance(node.op, ast.And) else "or"
+            return f"(boolop {op} {' '.join(self.expr(v) for v in node.values)})"
+        if isinstance(node, ast.Compare):
+            return self._compare(node)
+        if isinstance(node, ast.Subscript):
+            return self._subscript(node, store=False)
+        if isinstance(node, ast.Call):
+            return self._call(node)
+        if isinstance(node, ast.ListComp):
+            return self._listcomp(node)
+        if isinstance(node, ast.DictComp):
+            return self._dictcomp(node)
+        if isinstance(node, ast.JoinedStr):
+            return self._joinedstr(node)
+        if isinstance(node, ast.IfExp):
+            raise _unsupported(line)
+        if isinstance(node, (ast.GeneratorExp, ast.SetComp)):
+            raise _unsupported(line)
+        if isinstance(node, ast.Set):
+            raise _unsupported(line)
+        if isinstance(node, ast.Starred):
+            raise _unsupported(line)
+        if isinstance(node, ast.Attribute):
+            raise _unsupported(line)
+        if isinstance(node, ast.NamedExpr):
+            raise _unsupported(line)
+        raise _unsupported(line)
+
+    def _constant(self, node: ast.Constant) -> str:
+        """Render a literal constant with its verbatim spelling.
+
+        Args:
+            node: The ``Constant`` node; int/float/bool/None/str.
+
+        Returns:
+            The leaf sexp, with ints spelled verbatim from source.
+
+        Raises:
+            SexpError: On bytes/ellipsis literals, non-decimal int
+                spellings, out-of-range ints, risky string escapes, or
+                non-ASCII string values.
+        """
+        line = node.lineno
+        value = node.value
+        if value is None:
+            return "(none)"
+        if isinstance(value, bool):
+            return f"(bool {value})"
+        if isinstance(value, int):
+            text = self._segment(node)
+            if not text.isascii() or not text.isdigit():
+                raise _unsupported(line)
+            if len(text) > 1 and text.startswith("0"):
+                raise _bad_token(line)
+            if value != int(text):
+                raise _unsupported(line)
+            if not INT64_MIN <= value <= INT64_MAX:
+                raise _unsupported(line)
+            return f"(num {text})"
+        if isinstance(value, float):
+            return f"(float {self._segment(node)})"
+        if isinstance(value, str):
+            if not value.isascii():
+                raise _unsupported(line)
+            raw = self._segment(node)
+            quote = raw[0] if raw else '"'
+            inner = raw[1:-1] if len(raw) >= 2 else ""
+            cursor = 0
+            while cursor < len(inner):
+                if inner[cursor] == "\\" and cursor + 1 < len(inner) and inner[cursor + 1] in RISKY_ESCAPES:
+                    raise _unsupported(line)
+                cursor += 2 if inner[cursor] == "\\" else 1
+            _ = quote
+            return f'(str "{_escape(value)}")'
+        raise _unsupported(line)
+
+    def _binop(self, node: ast.BinOp) -> str:
+        """Render a binary operation.
+
+        Args:
+            node: The ``BinOp`` node with an admitted operator.
+
+        Returns:
+            The ``(binop ...)`` sexp.
+
+        Raises:
+            SexpError: On power, bitwise, or other operators.
+        """
+        line = node.lineno
+        if type(node.op) not in BINOP_SPELLING:
+            raise _unsupported(line)
+        op = BINOP_SPELLING[type(node.op)]
+        return f"(binop {op} {self.expr(node.left)} {self.expr(node.right)})"
+
+    def _unaryop(self, node: ast.UnaryOp) -> str:
+        """Render a unary operation.
+
+        Args:
+            node: The ``UnaryOp`` node; ``-x`` or ``not x``. A literal
+                ``-(2**63)`` spelling ``INT64_MIN`` is admitted even
+                though the bare magnitude overflows.
+
+        Returns:
+            The ``(unary ...)`` sexp.
+
+        Raises:
+            SexpError: On ``+x``/``~x``.
+        """
+        line = node.lineno
+        if isinstance(node.op, ast.Not):
+            return f"(unary not {self.expr(node.operand)})"
+        if not isinstance(node.op, ast.USub):
+            raise _unsupported(line)
+        operand = node.operand
+        if (
+            isinstance(operand, ast.Constant)
+            and isinstance(operand.value, int)
+            and not isinstance(operand.value, bool)
+            and operand.value == ABS_LITERAL_MAX
+        ):
+            text = self._segment(operand)
+            if text != "9223372036854775808":
+                raise _unsupported(line)
+            return f"(unary - (num {text}))"
+        return f"(unary - {self.expr(operand)})"
+
+    def _compare(self, node: ast.Compare) -> str:
+        """Render a single comparison.
+
+        Args:
+            node: The ``Compare`` node with exactly one operator.
+
+        Returns:
+            The ``(cmp ...)`` sexp.
+
+        Raises:
+            SexpError: On chained comparisons or other operators.
+        """
+        line = node.lineno
+        if len(node.ops) != 1 or len(node.comparators) != 1:
+            raise _unsupported(line)
+        if type(node.ops[0]) not in CMP_SPELLING:
+            raise _unsupported(line)
+        op = CMP_SPELLING[type(node.ops[0])]
+        return f"(cmp {op} {self.expr(node.left)} {self.expr(node.comparators[0])})"
+
+    def _subscript(self, node: ast.Subscript, store: bool) -> str:
+        """Render a subscript read or store target.
+
+        Args:
+            node: The ``Subscript`` node.
+            store: True for an assignment target (slices refused).
+
+        Returns:
+            The ``(index ...)`` or ``(slice ...)`` sexp.
+
+        Raises:
+            SexpError: On slices in store position.
+        """
+        line = node.lineno
+        base = self.expr(node.value)
+        index = node.slice
+        if isinstance(index, ast.Slice):
+            if store:
+                raise _unsupported(line)
+            return f"(slice {base} {self._bound(index.lower)} {self._bound(index.upper)} {self._bound(index.step)})"
+        if isinstance(index, ast.Tuple):
+            if store:
+                elts = " ".join(self.expr(e) for e in index.elts)
+                return f"(index {base} (tuple {elts})" + ")"
+            elts = " ".join(self.expr(e) for e in index.elts)
+            if elts:
+                return f"(index {base} (tuple {elts}))"
+            return f"(index {base} (tuple))"
+        return f"(index {base} {self.expr(index)})"
+
+    def _bound(self, node: ast.expr | None) -> str:
+        """Render an optional slice bound.
+
+        Args:
+            node: The bound expression, or None when omitted.
+
+        Returns:
+            The bound sexp, or ``_`` when omitted.
+        """
+        if node is None:
+            return "_"
+        return self.expr(node)
+
+    def _call(self, node: ast.Call) -> str:
+        """Render a call with positional and keyword arguments.
+
+        Args:
+            node: The ``Call`` node; the callee is a plain name or an
+                attribute (methods), never a bare expression.
+
+        Returns:
+            The ``(call ...)`` sexp.
+
+        Raises:
+            SexpError: On ``**`` keywords or computed callees.
+        """
+        line = node.lineno
+        func = node.func
+        if isinstance(func, ast.Name):
+            callee = f"(name {func.id})"
+        elif isinstance(func, ast.Attribute):
+            callee = f"(attr {self.expr(func.value)} {func.attr})"
+        else:
+            raise _unsupported(line)
+        args: list[str] = []
+        for arg in node.args:
+            if isinstance(arg, ast.Starred):
+                raise _unsupported(line)
+            args.append(self.expr(arg))
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise _unsupported(line)
+            args.append(f"(kw (name {keyword.arg}) {self.expr(keyword.value)})")
+        if args:
+            return f"(call {callee} {' '.join(args)})"
+        return f"(call {callee})"
+
+    def _comprehension_target(self, target: ast.expr) -> str:
+        """Render a comprehension target.
+
+        Args:
+            target: The ``for`` target; a plain name or a flat tuple
+                of plain names.
+
+        Returns:
+            The target sexp.
+
+        Raises:
+            SexpError: On non-name or nested targets.
+        """
+        line = getattr(target, "lineno", 1)
+        if isinstance(target, ast.Name):
+            return f"(name {target.id})"
+        if isinstance(target, ast.Tuple):
+            names: list[str] = []
+            for element in target.elts:
+                if not isinstance(element, ast.Name):
+                    raise _unsupported(line)
+                names.append(f"(name {element.id})")
+            return f"(tuple {' '.join(names)})"
+        raise _unsupported(line)
+
+    def _generator(self, gen: ast.comprehension) -> str:
+        """Render one comprehension generator clause.
+
+        Args:
+            gen: The generator with target, iterable, and filters.
+
+        Returns:
+            The ``(comp ...)`` sexp.
+
+        Raises:
+            SexpError: On async generators.
+        """
+        line = getattr(gen, "lineno", 1)
+        if gen.is_async:
+            raise _unsupported(line)
+        parts = [self._comprehension_target(gen.target), self.expr(gen.iter)]
+        parts.extend(self.expr(cond) for cond in gen.ifs)
+        return f"(comp {' '.join(parts)})"
+
+    def _has_nested_comp(self, node: ast.AST) -> bool:
+        """Decide whether a subtree holds a nested comprehension.
+
+        Args:
+            node: Root of the subtree to inspect.
+
+        Returns:
+            True when the subtree contains a comprehension anywhere.
+        """
+        for child in ast.walk(node):
+            if isinstance(child, (ast.ListComp, ast.DictComp, ast.GeneratorExp, ast.SetComp)):
+                return True
+        return False
+
+    def _listcomp(self, node: ast.ListComp) -> str:
+        """Render a list comprehension.
+
+        Args:
+            node: The ``ListComp`` node with one generator.
+
+        Returns:
+            The ``(listcomp ...)`` sexp.
+
+        Raises:
+            SexpError: On multiple generators or nested comprehensions.
+        """
+        line = node.lineno
+        if len(node.generators) != 1:
+            raise _unsupported(line)
+        gen = node.generators[0]
+        if self._has_nested_comp(gen.iter) or self._has_nested_comp(node.elt):
+            raise _unsupported(line)
+        for cond in gen.ifs:
+            if self._has_nested_comp(cond):
+                raise _unsupported(line)
+        return f"(listcomp {self.expr(node.elt)} {self._generator(gen)})"
+
+    def _dictcomp(self, node: ast.DictComp) -> str:
+        """Render a dict comprehension.
+
+        Args:
+            node: The ``DictComp`` node with one generator.
+
+        Returns:
+            The ``(dictcomp ...)`` sexp.
+
+        Raises:
+            SexpError: On multiple generators or nested comprehensions.
+        """
+        line = node.lineno
+        if len(node.generators) != 1:
+            raise _unsupported(line)
+        gen = node.generators[0]
+        if self._has_nested_comp(gen.iter) or self._has_nested_comp(node.key) or self._has_nested_comp(node.value):
+            raise _unsupported(line)
+        for cond in gen.ifs:
+            if self._has_nested_comp(cond):
+                raise _unsupported(line)
+        return f"(dictcomp {self.expr(node.key)} {self.expr(node.value)} {self._generator(gen)})"
+
+    def _joinedstr(self, node: ast.JoinedStr) -> str:
+        """Render an ``f"..."`` string.
+
+        Args:
+            node: The ``JoinedStr`` node with literal and placeholder
+                parts.
+
+        Returns:
+            The ``(fstr ...)`` sexp.
+
+        Raises:
+            SexpError: On conversions, format specs, or non-ASCII
+                literal chunks.
+        """
+        line = node.lineno
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                if not part.value.isascii():
+                    raise _unsupported(line)
+                parts.append(f'(lit "{_escape(part.value)}")')
+            elif isinstance(part, ast.FormattedValue):
+                if part.conversion != -1:
+                    raise _unsupported(line)
+                if part.format_spec is not None:
+                    raise _unsupported(line)
+                parts.append(f"(field {self.expr(part.value)})")
+            else:
+                raise _unsupported(line)
+        if parts:
+            return f"(fstr {' '.join(parts)})"
+        return "(fstr)"
+
+    def _dict(self, node: ast.Dict) -> str:
+        """Render a dict display.
+
+        Args:
+            node: The ``Dict`` node with parallel keys and values.
+
+        Returns:
+            The ``(dict ...)`` sexp.
+
+        Raises:
+            SexpError: On ``**`` unpacking.
+        """
+        line = node.lineno
+        pairs: list[str] = []
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                raise _unsupported(line)
+            pairs.append(f"(pair {self.expr(key)} {self.expr(value)})")
+        if pairs:
+            return f"(dict {' '.join(pairs)})"
+        return "(dict)"

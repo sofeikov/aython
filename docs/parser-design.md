@@ -51,6 +51,43 @@ and indentation are suppressed inside `([{` brackets, like CPython.
 4. **Tree printer.** Canonical sexp output. When it is byte-stable, the
    emitter moves.
 
+## Slice 3 (done)
+
+`parser/parse.s` reuses the slice-2 reader and tokenizer front end
+(open/read into the 64 MiB arena, bump-allocated 32-byte tokens), then
+runs a recursive-descent parser over the token array and prints the
+canonical sexp: one s-expression per top-level statement, names and
+literals spelled out. `src/aython/sexpdump.py` (wired as
+`aython sexpdump`) is the Python oracle that dumps `ast` the same way;
+CI sexp-diffs every `tests/mvp/*.py` file (stdout byte-identical when
+both sides accept, exit-1 parity when both refuse).
+
+Node layout (bump-allocated, 8-byte aligned): `+0` tag id,
+`+8` info word (high 32 = aux op id or leaf text length, low 32 =
+source line), `+16` child count, `+24` child pointers. Expression
+levels mirror CPython precedence (`or`/`and`/`not`/comparison/add/mul/
+unary/postfix); floats reassemble from adjacent `INT`/`OP(.)`/`NAME`
+tokens by pointer arithmetic (`1e-300` is four tokens); f-string
+fields re-tokenize inline from the same file image. Errors keep the
+track policy: one `parser: <what> (line N)` stderr line, exit 1, no
+recovery. Refusal whats stay coarse (`bad token` vs `unsupported`);
+wording parity with the reference is exit-code only, since the oracle
+spells refusals from `ast` shapes.
+
+What changed in the building: the sexp is deliberately syntactic, not
+a second frontend. Semantic checks (unknown calls, arity,
+use-before-assignment, method-name vocabulary, non-ASCII escapes past
+`\u`/`\U`/`\x`/`\N`) stay in `frontend.py`; both sexp sides accept
+that syntactic superset identically, so refusal-parity files
+(`rej_float_conv`, `rej_global`, `rej_kwargs`, …) still diff clean and
+no corpus file is excluded. Same-line suites (`if x: y = 1`,
+`def f(): return 1`) parse like the multiline form. Refusal wording
+matches the frontend where both refuse (`unsupported`), with the
+offending construct's line: `else`/`finally` clauses report their
+keyword line, `except` handlers report the `except` line, and a second
+`for` in a comprehension reports `unsupported` at its `for` (the
+generic junk path stays `bad token`).
+
 ## Conventions (track-wide)
 
 - Same assembly standards as `runtime.s`: `.intel_syntax noprefix`,

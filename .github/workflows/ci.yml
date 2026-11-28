@@ -24,6 +24,8 @@ jobs:
       - run: /tmp/dump.elf parser/dump.s | diff - parser/dump.s && seq 1 3000 | /tmp/dump.elf /dev/stdin | diff - <(seq 1 3000) && ! /tmp/dump.elf /nonexistent && ! /tmp/dump.elf
       - run: as -o /tmp/tok.o parser/tok.s && cc -o /tmp/tok.elf /tmp/tok.o
       - run: for f in tests/mvp/*.py; do uv run aython tokdump "$f" > /tmp/tok_ref.out; /tmp/tok.elf "$f" > /tmp/tok_got.out; diff /tmp/tok_ref.out /tmp/tok_got.out || exit 1; done && printf 'x = 1\n\x01\n' > /tmp/tok_bad.py && ! /tmp/tok.elf /tmp/tok_bad.py && /tmp/tok.elf /tmp/tok_bad.py 2>&1 | grep -q "^parser: bad byte (line 2)$"
+      - run: as -o /tmp/parse.o parser/parse.s && cc -o /tmp/parse.elf /tmp/parse.o
+      - run: for f in tests/mvp/*.py; do uv run aython sexpdump "$f" > /tmp/sexp_ref.out 2>/tmp/sexp_ref.err; ref_code=$?; /tmp/parse.elf "$f" > /tmp/sexp_got.out 2>/tmp/sexp_got.err; got_code=$?; if [ $ref_code -eq 0 ] && [ $got_code -eq 0 ]; then diff /tmp/sexp_ref.out /tmp/sexp_got.out || exit 1; elif [ $ref_code -ne 0 ] && [ $got_code -ne 0 ]; then true; else echo "sexp mismatch on $f (ref=$ref_code got=$got_code)"; exit 1; fi; done; echo SEXP-IDENTICAL
       - run: uv run aython fuzz --count 150 --seed 7
       - run: uv run aython fuzz --count 100 --seed 4242
       - run: uv run docsite build --out build/site
