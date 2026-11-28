@@ -14,9 +14,9 @@ tuple-of-names unpacked per element), ``try``/``except``/``finally`` (no
 ``else``, no ``as`` bindings; bare ``raise`` only re-raising inside an
 ``except`` body), ``raise <Kind>`` (or ``Kind(...)``),
 ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
-with positional args and ``return`` (parameter, return, and variable
-annotations are parsed and ignored — never evaluated, never stored),
-and ``Expr``
+with positional args, defaults, ``*args`` (or bare ``*``), keyword-only
+args, ``**kwargs`` (parameter, return, and variable annotations are
+parsed and ignored — never evaluated, never stored), and ``Expr``
 holding a ``Call`` (or a bare ``str`` literal, which is a docstring
 and is skipped silently). Supported expressions:
 int/float/bool/None constants, ASCII-only ``str`` literals, ``List``,
@@ -143,11 +143,51 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     variables: list[str] = []
     funcs: dict[str, list[str]] = {}
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _register_def(node, funcs)
+        _register_top_defs(node, funcs)
     for node in tree.body:
         check_statement(node, variables, funcs, None)
     return variables, funcs
+
+
+def _register_top_defs(node: ast.stmt, funcs: dict[str, list[str]]) -> None:
+    """Register every scope-None ``def`` in a first pass, however nested.
+
+    Top-level compounds (``if``/``while``/``for``/``try`` bodies) may
+    hold conditional defs; their defaults evaluate when the branch runs
+    (see codegen's statement-level ``def`` case), but their names must
+    still resolve for forward references and mutual recursion, exactly
+    like module-level defs. Defs inside a function body stay refused by
+    ``check_statement``; this walk never descends into one.
+
+    Args:
+        node: Statement to scan for definitions.
+        funcs: Function table, extended in source order.
+
+    Raises:
+        FrontendError: On bad signatures (via ``_register_def``).
+    """
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        _register_def(node, funcs)
+        return
+    if isinstance(node, ast.If):
+        for stmt in node.body:
+            _register_top_defs(stmt, funcs)
+        for stmt in node.orelse:
+            _register_top_defs(stmt, funcs)
+    elif isinstance(node, ast.While):
+        for stmt in node.body:
+            _register_top_defs(stmt, funcs)
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        for stmt in node.body:
+            _register_top_defs(stmt, funcs)
+    elif isinstance(node, ast.Try):
+        for stmt in node.body:
+            _register_top_defs(stmt, funcs)
+        for handler in node.handlers:
+            for stmt in handler.body:
+                _register_top_defs(stmt, funcs)
+        for stmt in node.finalbody:
+            _register_top_defs(stmt, funcs)
 
 
 def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -181,7 +221,7 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         if scope is not None:
             raise _unsupported("nested def (define functions at top level only)")
-        _check_def(node, funcs)
+        _check_def(node, funcs, variables, scope)
     elif isinstance(node, ast.Return):
         _check_return(node, variables, funcs, scope)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
@@ -732,9 +772,12 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
     ``_check_binop`` admits and the runtime dispatches (non-set operands
     abort ``TypeError``, like CPython). Set difference reuses ``-``,
     which ``_check_binop`` already admits and the runtime dispatches.
+    User-function calls admit keyword arguments (``f(a=1)``), ``*``
+    unpacking of any iterable, and ``**`` unpacking of a dict; builtins
+    and methods stay positional-only.
 
     Args:
-        node: The ``Call`` node; keyword arguments are never admitted.
+        node: The ``Call`` node; keywords and stars only on user functions.
         funcs: Function table; a bare-name call must resolve here or to
             a builtin.
         scope: Enclosing function slots, or None at module top level.
@@ -742,9 +785,21 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
     Raises:
         FrontendError: On unknown functions or keywords.
     """
+    func = node.func
+    if isinstance(func, ast.Name) and func.id in funcs:
+        for argument in node.args:
+            if isinstance(argument, ast.Starred):
+                check_expr(argument.value, variables, funcs, scope)
+            else:
+                check_expr(argument, variables, funcs, scope)
+        for keyword in node.keywords:
+            check_expr(keyword.value, variables, funcs, scope)
+        return
     if node.keywords:
         raise _unsupported("keyword arguments")
-    func = node.func
+    for argument in node.args:
+        if isinstance(argument, ast.Starred):
+            raise _unsupported("starred call arguments")
     if isinstance(func, ast.Name) and func.id == "print":
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
@@ -795,10 +850,6 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
             else:
                 wanted = f"{low} to {high} arguments"
             raise _unsupported(f"{func.id} arity ({wanted})")
-        for argument in node.args:
-            check_expr(argument, variables, funcs, scope)
-        return
-    if isinstance(func, ast.Name) and func.id in funcs:
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
         return
@@ -1121,47 +1172,75 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
 
     Registration runs as a first pass over the module so that mutual
     recursion and forward references resolve while bodies validate.
+    Flexible signatures are admitted: positional defaults, ``*args``
+    (or a bare ``*`` separating keyword-only params), keyword-only
+    params with or without defaults, and ``**kwargs``.
 
     Args:
-        node: The ``def`` node; must be a plain positional signature.
+        node: The ``def`` node with a flexible (but unannotated) signature.
         funcs: Function table, extended with name plus a slot list
-            holding the parameter names (bodies append locals later).
+            holding the parameter names in binding order (positionals,
+            then ``*args`` when named, then keyword-only, then
+            ``**kwargs`` when named; bodies append locals later).
 
     Raises:
-        FrontendError: On async defs, decorators, defaults, ``*args``,
-            keyword-only args, or duplicate definitions. Parameter and
-            return annotations are parsed and ignored (never evaluated).
+        FrontendError: On async defs, decorators, positional-only params,
+            or duplicate definitions. Parameter and return annotations
+            are parsed and ignored (never evaluated).
     """
     if isinstance(node, ast.AsyncFunctionDef):
         raise _unsupported("async def")
     if node.decorator_list:
         raise _unsupported("decorated def")
-    if node.args.vararg is not None or node.args.kwarg is not None:
-        raise _unsupported("starred def arguments")
-    if node.args.kwonlyargs:
-        raise _unsupported("keyword-only def arguments")
-    if node.args.defaults or node.args.kw_defaults:
-        raise _unsupported("def argument defaults")
+    if node.args.posonlyargs:
+        raise _unsupported("positional-only def arguments")
+    seen: set[str] = set()
+    for arg in list(node.args.args) + list(node.args.kwonlyargs):
+        if arg.arg in seen:
+            raise _unsupported(f"duplicate argument {arg.arg!r}")
+        seen.add(arg.arg)
+    if node.args.vararg is not None:
+        if node.args.vararg.arg in seen:
+            raise _unsupported(f"duplicate argument {node.args.vararg.arg!r}")
+        seen.add(node.args.vararg.arg)
+    if node.args.kwarg is not None:
+        if node.args.kwarg.arg in seen:
+            raise _unsupported(f"duplicate argument {node.args.kwarg.arg!r}")
+        seen.add(node.args.kwarg.arg)
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
     if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
         raise _unsupported(f"def {node.name} (builtin name)")
-    funcs[node.name] = [arg.arg for arg in node.args.args]
+    slots: list[str] = [arg.arg for arg in node.args.args]
+    if node.args.vararg is not None:
+        slots.append(node.args.vararg.arg)
+    slots.extend(arg.arg for arg in node.args.kwonlyargs)
+    if node.args.kwarg is not None:
+        slots.append(node.args.kwarg.arg)
+    funcs[node.name] = slots
 
 
-def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]]) -> None:
-    """Validate one top-level function body.
+def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]], variables: list[str], scope: list[str] | None) -> None:
+    """Validate one top-level function body plus its default expressions.
+
+    Default values run at ``def`` execution time in the defining scope
+    (like CPython), so they validate against the outer variables, not
+    the function slots; the body validates against the slots.
 
     Args:
         node: The ``def`` node, already registered by ``_register_def``.
         funcs: Function table; the body's assignments append locals to
             this function's slot list.
+        variables: Outer accumulator for reads inside defaults.
+        scope: Outer scope for reads inside defaults (None at top level).
 
     Raises:
         FrontendError: On nested defs; inner statements are validated
             with the function's own scope (params plus assigned names).
     """
     assert isinstance(node, ast.FunctionDef)
+    for default in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+        check_expr(default, variables, funcs, scope)
     global _in_handler_depth
     saved = _in_handler_depth
     _in_handler_depth = 0

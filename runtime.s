@@ -8381,6 +8381,9 @@ list_extend:  # entry: list and iterable, both borrowed -> void
     lea rcx, [rip + type_list]  # list tag
     cmp rax, rcx  # list iterable?
     je list_extend_list  # fast path: borrowed pointers, no boxing
+    lea rcx, [rip + type_tuple]  # tuple tag (same 40-byte layout as lists)
+    cmp rax, rcx  # tuple iterable?
+    je list_extend_list  # same fast path: items buffer shares the layout
     lea rcx, [rip + type_str]  # str tag
     cmp rax, rcx  # str iterable?
     je list_extend_str  # one-char strings via str_index

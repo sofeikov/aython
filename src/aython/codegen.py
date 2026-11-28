@@ -59,7 +59,14 @@ OWN_IF_TEST = 2
 # keep the legacy stack layout. Both sides branch on the same length
 # test against the same tuple, and the callee checks arity before
 # adopting, so a mismatched call aborts before touching either layout.
+# Flexible calls (any keyword, ``*``/``**`` unpacking, or a flexible
+# callee) use the general mode instead: the caller builds an owned
+# positional list plus an owned keyword dict, passes them in
+# ``rdi``/``rsi`` with ``r10d = -1``, and the callee binds them to its
+# params (adopting both containers). ``-1`` never collides with a real
+# argc, which is always non-negative.
 REG_ARG_ORDER = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+GENERAL_ARGC = -1
 
 # Suffixes for generated branch labels. Handed out by _next_label, which
 # counts up from 1 per generate() call. Module-global rather than threaded
@@ -77,7 +84,11 @@ _str_seq = 0
 # function being emitted (None for the top-level main). Same deal as the
 # label counter: set once per generate(), read by the emitters that need
 # arity and slot layout without threading another parameter everywhere.
+# _func_flexible records which callees need the general mode (defaults,
+# *args, keyword-only, or **kwargs), so call emission can choose the
+# mode without threading the tree through every emitter.
 _func_params: dict[str, list[str]] = {}
+_func_flexible: dict[str, bool] = {}
 _current_fn: str | None = None
 # Lexical try-nesting depth of the statement being emitted. _emit_try
 # bumps it around the body so _emit_return can pop every active handler
@@ -291,6 +302,7 @@ SINGLETON_EMPTY_TUPLE = "empty_tuple"
 # Type markers referenced by generated dispatch code.
 TYPE_DICT = "type_dict"
 TYPE_SET = "type_set"
+TYPE_STR = "type_str"
 # Exception machinery: handler stack push/pop, explicit raise, and
 # propagate-to-outer for unmatched handlers. Keep kind ids in sync with
 # frontend.EXC_KINDS and the exc_check table in runtime.s.
@@ -394,7 +406,7 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     Raises:
         CodegenError: If an unexpected node reaches the emitter.
     """
-    global _label_seq, _func_params, _current_fn, _str_pool, _str_seq, _try_depth
+    global _label_seq, _func_params, _func_flexible, _current_fn, _str_pool, _str_seq, _try_depth
     global _try_stack, _except_stack, _exc_base
     _label_seq = 0  # branch labels start over for each program
     _str_pool = {}
@@ -405,6 +417,7 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     total_nodes = sum(1 for _ in ast.walk(tree))
     _exc_base = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS  # save area starts above statement temps
     _func_params = funcs
+    _func_flexible = {name: _is_flexible(tree, name) for name in funcs}
     frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
     log.debug("codegen: nvars=%d funcs=%d", frame.nvars, len(funcs))
     lines = _file_header_lines()
@@ -413,11 +426,13 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     _current_fn = None
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            lines += _emit_def_defaults(node, frame)
             continue  # declarations emit as fn_<name> below, not inline
         lines += _emit_stmt(node, frame, 0)
     lines += _epilogue_lines(frame)
     for name in funcs:
         lines += _emit_function(tree, name)
+    lines += _defaults_bss_lines(tree)
     lines += _rodata_lines()
     lines += _footer_lines()
     return "\n".join(lines) + "\n"
@@ -677,6 +692,10 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         return _emit_try(node, frame, depth)
     elif isinstance(node, ast.Raise):
         return _emit_raise(node, frame, depth)
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if _current_fn is not None:
+            raise CodegenError("nested def (frontend refuses these)")
+        return _emit_def_defaults(node, frame)
     raise CodegenError(f"unexpected statement {type(node).__name__}")
 
 
@@ -1049,16 +1068,19 @@ def _emit_while(node: ast.While, frame: Frame, depth: int) -> list[str]:
 def _emit_function(tree: ast.Module, name: str) -> list[str]:
     """Emit one user function as ``fn_<name>`` with its own frame.
 
-    Params arrive in the ``REG_ARG_ORDER`` registers for signatures up
-    to six wide (wider ones keep the legacy stack layout above the
-    return address, ``[rbp+16+8*i]`` holding param ``i``); either way a
-    count sits in ``r10d``. The callee checks the count first (wrong
-    arity aborts ``TypeError``, like CPython), adopts each arg pointer
-    into its slot (ownership transfers; the caller must not decref),
-    inits the rest to ``None``, and runs the body. Falling off the end
-    returns ``None``. Native stack depth is the recursion limit; deep
-    recursion faults instead of aborting cleanly (documented, not
-    guarded).
+    Exact-positional defs keep the register/stack fast path: params
+    arrive in ``REG_ARG_ORDER`` (or the legacy stack layout past six)
+    with the count in ``r10d``; the callee checks arity and adopts.
+    Flexible defs (defaults, ``*args``, keyword-only, ``**kwargs``) take
+    the general mode only: the caller builds an owned positional list
+    plus an owned keyword dict (``rdi``/``rsi``, ``r10d = -1``) and the
+    callee binds them below. Simple defs accept both modes, branching
+    on ``r10d`` first. Defaults live in ``.bss`` statics evaluated once
+    at each ``def`` execution (see ``_emit_def_defaults``); the prologue
+    increfs them into params, so mutable defaults stay shared like
+    CPython. Falling off the end returns ``None``. Native stack depth
+    is the recursion limit; deep recursion faults instead of aborting
+    cleanly (documented, not guarded).
 
     Args:
         tree: Module sizing the shared temp-area upper bound.
@@ -1072,7 +1094,9 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
     slots = _func_params[name]
     body_node = _find_def(tree, name)
     assert body_node is not None
-    nparams = len(body_node.args.args)
+    pos, defaults, vararg, kwonly, kw_defaults, kwarg = _sig_info(tree, name)
+    nparams = len(pos)
+    flexible = _is_flexible(tree, name)
     frame = Frame(
         var_index={s: i for i, s in enumerate(slots)},
         nvars=len(slots),
@@ -1080,24 +1104,44 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
     )
     sym = _fn_sym(name)
     lines = _header_lines(sym)
-    lines += _prologue_lines(frame, _frame_bytes(tree, frame), nparams)
-    if nparams <= len(REG_ARG_ORDER):
+    if flexible:
+        lines += _prologue_lines(frame, _frame_bytes(tree, frame), 0)
         lines += [
-            f"# adopt params: caller passed arg0..arg{nparams - 1 if nparams else 0} in registers, count in r10d",
-            f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
-            f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
+            f"# general-mode entry: rdi = owned pos list, rsi = owned kw dict, r10d = -1",
+            f"cmp r10d, {GENERAL_ARGC}  # flexible callees only take the general mode",
+            f"jne abort_type  # a fast-mode call here is a caller bug; TypeError surfaces it",
         ]
-        for i in range(nparams):
-            lines.append(f"mov {_slot(frame, slots[i])}, {REG_ARG_ORDER[i]}  # arg{i}: caller's owned ref, adopted not increfed")
+        lines += _emit_general_bind(tree, name, frame)
     else:
+        # Init every slot to None: the fast path below overwrites the
+        # params (forgetting immortal None is safe), while the general
+        # path releases each None before storing (a no-op either way).
+        lines += _prologue_lines(frame, _frame_bytes(tree, frame), 0)
         lines += [
-            f"# adopt params: wide call, caller pushed arg0..arg{nparams - 1} on the stack, count in r10d",
-            f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
-            f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
+            f"cmp r10d, {GENERAL_ARGC}  # general mode (pos list + kw dict)?",
+            f"je .Lgeneral_{sym}  # yes: bind below, then join the body",
         ]
-        for i in range(nparams):
-            lines.append(f"mov rax, [rbp+{16 + 8 * i}]  # arg{i}: caller's owned ref on the stack, adopted not increfed")
-            lines.append(f"mov {_slot(frame, slots[i])}, rax  # param slot takes ownership; caller forgets it")
+        if nparams <= len(REG_ARG_ORDER):
+            lines += [
+                f"# adopt params: caller passed arg0..arg{nparams - 1 if nparams else 0} in registers, count in r10d",
+                f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
+                f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
+            ]
+            for i in range(nparams):
+                lines.append(f"mov {_slot(frame, slots[i])}, {REG_ARG_ORDER[i]}  # arg{i}: caller's owned ref, adopted not increfed")
+        else:
+            lines += [
+                f"# adopt params: wide call, caller pushed arg0..arg{nparams - 1} on the stack, count in r10d",
+                f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
+                f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
+            ]
+            for i in range(nparams):
+                lines.append(f"mov rax, [rbp+{16 + 8 * i}]  # arg{i}: caller's owned ref on the stack, adopted not increfed")
+                lines.append(f"mov {_slot(frame, slots[i])}, rax  # param slot takes ownership; caller forgets it")
+        lines.append(f"jmp .Lbody_{sym}  # fast path bound: join the body")
+        lines.append(f".Lgeneral_{sym}:  # general-mode binding for an exact-positional def")
+        lines += _emit_general_bind(tree, name, frame)
+        lines.append(f".Lbody_{sym}:  # both modes join here with params owned")
     lines.append(f"# body of {name} (every return jumps forward to .Lret_{sym}):")
     # Body statements are emitted into a buffer so the shared epilogue
     # can be appended once, after them, under the return label.
@@ -1131,7 +1175,10 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
 
 
 def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
-    """Locate a top-level function definition by name.
+    """Locate a function definition by name, however nested in compounds.
+
+    Conditional defs (inside top-level ``if``/``while``/``for``/``try``)
+    register like module-level ones; this searches both.
 
     Args:
         tree: Validated module to search.
@@ -1141,10 +1188,126 @@ def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
         The ``FunctionDef`` node, or None if it is not top-level
         (which the frontend forbids, so None means a frontend bug).
     """
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    return None
+    def _scan(stmts: list[ast.stmt]) -> ast.FunctionDef | None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == name:
+                return stmt
+            if isinstance(stmt, ast.If):
+                found = _scan(stmt.body) or _scan(stmt.orelse)
+                if found is not None:
+                    return found
+            elif isinstance(stmt, ast.While):
+                found = _scan(stmt.body)
+                if found is not None:
+                    return found
+            elif isinstance(stmt, ast.For):
+                found = _scan(stmt.body)
+                if found is not None:
+                    return found
+            elif isinstance(stmt, ast.Try):
+                found = _scan(stmt.body)
+                if found is not None:
+                    return found
+                for handler in stmt.handlers:
+                    found = _scan(handler.body)
+                    if found is not None:
+                        return found
+                found = _scan(stmt.finalbody)
+                if found is not None:
+                    return found
+        return None
+    return _scan(tree.body)
+
+
+def _sig_info(tree: ast.Module, name: str) -> tuple[list[str], list[ast.expr], str | None, list[str], list[ast.expr | None], str | None]:
+    """Unpack a validated ``def`` signature for binding decisions.
+
+    Args:
+        tree: Validated module holding the definition.
+        name: Function name from the global table.
+
+    Returns:
+        ``(pos, defaults, vararg, kwonly, kw_defaults, kwarg)`` where
+        ``pos`` holds positional names, ``defaults`` the trailing
+        positional default exprs, ``vararg`` the ``*args`` name or None,
+        ``kwonly`` the keyword-only names, ``kw_defaults`` their
+        defaults (None where required), and ``kwarg`` the ``**kwargs``
+        name or None.
+
+    Raises:
+        CodegenError: If the definition is missing (frontend bug).
+    """
+    node = _find_def(tree, name)
+    if node is None:
+        raise CodegenError(f"missing def {name}")
+    pos = [arg.arg for arg in node.args.args]
+    defaults = list(node.args.defaults)
+    vararg = node.args.vararg.arg if node.args.vararg is not None else None
+    kwonly = [arg.arg for arg in node.args.kwonlyargs]
+    kw_defaults = list(node.args.kw_defaults)
+    kwarg = node.args.kwarg.arg if node.args.kwarg is not None else None
+    return pos, defaults, vararg, kwonly, kw_defaults, kwarg
+
+
+def _is_flexible(tree: ast.Module, name: str) -> bool:
+    """Decide whether a function needs general-mode binding.
+
+    Args:
+        tree: Validated module holding the definition.
+        name: Function name from the global table.
+
+    Returns:
+        True when the signature carries defaults, ``*args`` (or a bare
+        ``*`` with keyword-only params), keyword-only params, or
+        ``**kwargs``; only exact-positional defs stay on the fast path.
+    """
+    pos, defaults, vararg, kwonly, kw_defaults, kwarg = _sig_info(tree, name)
+    _ = pos
+    return bool(defaults) or vararg is not None or bool(kwonly) or kwarg is not None
+
+
+def _is_general_call(node: ast.Call) -> bool:
+    """Decide whether a call site needs general-mode building.
+
+    Args:
+        node: Validated call to a user function.
+
+    Returns:
+        True when any argument is starred or any keyword is present
+        (plain ``name=value`` or ``**`` unpacking).
+    """
+    for argument in node.args:
+        if isinstance(argument, ast.Starred):
+            return True
+    return bool(node.keywords)
+
+
+def _default_label(name: str, index: int) -> str:
+    """Render the static slot holding one default value.
+
+    Args:
+        name: Function whose default this is.
+        index: Zero-based default number (positionals first, then
+            keyword-only with defaults, in source order).
+
+    Returns:
+        A symbol like ``fn_f__default_0`` in the ``.bss`` section.
+    """
+    return f"fn_{name}__default_{index}"
+
+
+def _default_count(tree: ast.Module, name: str) -> int:
+    """Count the default statics one function needs.
+
+    Args:
+        tree: Validated module holding the definition.
+        name: Function name from the global table.
+
+    Returns:
+        The number of positional defaults plus keyword-only defaults.
+    """
+    _, defaults, _, _, kw_defaults, _ = _sig_info(tree, name)
+    return len(defaults) + sum(1 for default in kw_defaults if default is not None)
 
 
 def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
@@ -1603,22 +1766,37 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
     return lines
 
 
-def _emit_user_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
-    """Emit a call to a user-defined function, registers first.
+def _emit_user_call(name: str, node: ast.Call, frame: Frame, depth: int) -> list[str]:
+    """Emit a call to a user-defined function, fast or general mode.
 
-    Each arg is evaluated to an owned temp, then moved into the
-    ``REG_ARG_ORDER`` registers; the count travels in ``r10d`` for the
-    callee's arity check. No stack traffic means no alignment pad and no
-    cleanup: ``rsp`` never moves, so the ``call`` always sees a
-    16-aligned ``rsp``. Calls wider than the register file keep the
-    legacy layout (args pushed reversed so arg0 lands deepest at
-    ``[rbp+16]`` in the callee, with an 8-byte pad for odd counts).
-    The callee adopts every arg (no incref); the caller owns the
-    returned ``rax``.
+    Exact-positional calls to exact-positional defs keep the register
+    (or stack-spill past six) fast path with the count in ``r10d``.
+    Anything else — a flexible callee, a keyword, or a ``*``/``**``
+    unpacking — builds an owned positional list plus an owned keyword
+    dict and calls with ``r10d = -1``; the callee binds them (see
+    ``_emit_general_bind``) and adopts both containers. The caller owns
+    the returned ``rax`` either way.
 
     Args:
         name: Validated function name in the global table.
-        args: Already-validated argument expressions.
+        node: Validated call to that function.
+        frame: Caller frame layout for slots and temps.
+        depth: Temp base for the call.
+
+    Returns:
+        Assembly lines leaving the owned result in rax.
+    """
+    if not _func_flexible.get(name, False) and not _is_general_call(node):
+        return _emit_fast_call(name, node.args, frame, depth)
+    return _emit_general_call(name, node, frame, depth)
+
+
+def _emit_fast_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit the register/stack fast path for a positional-only call.
+
+    Args:
+        name: Validated function name in the global table.
+        args: Already-validated positional argument expressions.
         frame: Caller frame layout for slots and temps.
         depth: Temp base; one slot per argument above it.
 
@@ -1629,6 +1807,7 @@ def _emit_user_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -
     lines = [f"# call {name}(...) ({n} args in registers, count in r10d)"]
     sub = depth + n + 1
     for i, arg in enumerate(args):
+        assert not isinstance(arg, ast.Starred)
         lines += _emit_expr(arg, frame, sub)
         lines.append(f"mov {_temp(frame, depth + i)}, rax  # park owned arg{i}")
     if n <= len(REG_ARG_ORDER):
@@ -1660,6 +1839,567 @@ def _emit_user_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -
     cleanup = 8 * (n + n % 2)
     if cleanup:
         lines.append(f"add rsp, {cleanup}  # drop our arg slots (ownership already transferred)")
+    return lines
+
+
+def _box_name_lines(name_str: str, frame: Frame, temp: str) -> list[str]:
+    """Emit code boxing a keyword name into a fresh owned ``str``.
+
+    Args:
+        name_str: Parameter name (ASCII identifier).
+        frame: Frame layout (unused; kept for symmetry).
+        temp: Memory operand parking the owned name.
+
+    Returns:
+        Assembly lines leaving the owned name in ``temp``.
+    """
+    _ = frame
+    label = _str_label(name_str)
+    raw = name_str.encode("utf-8")
+    return [
+        f"lea rdi, {label}[rip]  # keyword name {name_str!r} bytes",
+        f"mov rsi, {len(raw)}  # name length",
+        f"call {RUNTIME_STR_NEW}  # rax = new owned str for the lookup",
+        f"mov {temp}, rax  # park the owned name",
+    ]
+
+
+def _emit_def_defaults(node: ast.FunctionDef, frame: Frame) -> list[str]:
+    """Emit def-time evaluation of one function's default values.
+
+    Each default expression runs in the defining scope (the current
+    frame) in source order; the owned result moves into its
+    ``.bss`` static (releasing any previous value first, so a
+    re-executed ``def`` — e.g. inside an ``if`` or loop — replaces
+    rather than leaks). Mutable defaults therefore keep identity
+    across calls, matching CPython observably.
+
+    Args:
+        node: The ``def`` node whose defaults to evaluate.
+        frame: Defining-scope frame for slots and temps.
+
+    Returns:
+        Assembly lines evaluating and storing every default.
+    """
+    pos = [arg.arg for arg in node.args.args]
+    npos_defaults = len(node.args.defaults)
+    kwonly = [arg.arg for arg in node.args.kwonlyargs]
+    kw_defaults = list(node.args.kw_defaults)
+    pairs: list[tuple[str, ast.expr, int]] = []
+    index = 0
+    for default in node.args.defaults:
+        pairs.append((pos[len(pos) - npos_defaults + (index)], default, index))
+        index += 1
+    for name, default in zip(kwonly, kw_defaults):
+        if default is not None:
+            pairs.append((name, default, index))
+            index += 1
+    if not pairs:
+        return [f"# def {node.name}: no defaults to evaluate"]
+    lines = [f"# def {node.name}: evaluate {len(pairs)} default(s) into hidden statics"]
+    spill = _temp(frame, 0)
+    sub = 1
+    for param, default, static_index in pairs:
+        label = _default_label(node.name, static_index)
+        lines.append(f"# default for {param} -> {label}")
+        lines += _emit_expr(default, frame, sub)
+        lines += [
+            f"mov {spill}, rax  # park the owned default across the release call",
+            f"mov rdi, [rip + {label}]  # rdi = previous default (0 on first execution)",
+            "test rdi, rdi  # first execution?",
+            f"jz .Ldef{static_index}_{node.name}_first  # yes: nothing to release",
+            f"call {RUNTIME_DECREF}  # release the previous default object",
+            f".Ldef{static_index}_{node.name}_first:  # store the fresh default",
+            f"mov rax, {spill}  # rax = fresh owned default again",
+            f"mov [rip + {label}], rax  # static owns it; calls incref it out",
+        ]
+    return lines
+
+
+def _defaults_bss_lines(tree: ast.Module) -> list[str]:
+    """Emit the ``.bss`` statics holding per-function default values.
+
+    Walks top-level compounds as well as the module body, since
+    conditional defs carry defaults too.
+
+    Args:
+        tree: Validated module to scan for flexible defs.
+
+    Returns:
+        ``.bss`` lines reserving one quad per default, or nothing when
+        no function carries defaults.
+    """
+
+    def _scan(stmts: list[ast.stmt], out: list[str]) -> None:
+        """Collect one label pair per default in source order.
+
+        Args:
+            stmts: Statements to walk for defs.
+            out: Accumulator for the label lines.
+        """
+        for stmt in stmts:
+            if isinstance(stmt, ast.FunctionDef):
+                for index in range(_default_count(tree, stmt.name)):
+                    out.append(f"{_default_label(stmt.name, index)}:  # hidden default {index} for {stmt.name}")
+                    out.append("    .skip 8  # one owned PyObject* (0 until the def executes)")
+            elif isinstance(stmt, ast.If):
+                _scan(stmt.body, out)
+                _scan(stmt.orelse, out)
+            elif isinstance(stmt, ast.While):
+                _scan(stmt.body, out)
+            elif isinstance(stmt, ast.For):
+                _scan(stmt.body, out)
+            elif isinstance(stmt, ast.Try):
+                _scan(stmt.body, out)
+                for handler in stmt.handlers:
+                    _scan(handler.body, out)
+                _scan(stmt.finalbody, out)
+
+    entries: list[str] = []
+    _scan(tree.body, entries)
+    if not entries:
+        return []
+    return [".section .bss  # hidden per-function default slots (never heap objects)"] + entries
+
+
+def _emit_general_bind(tree: ast.Module, name: str, frame: Frame) -> list[str]:
+    """Emit general-mode binding of a pos list + kw dict to params.
+
+    On entry ``rdi`` holds the owned positional list and ``rsi`` the
+    owned keyword dict (both adopted from the caller). A fresh sentinel
+    list distinguishes present from missing keys through pointer
+    identity (``dict_get``/``dict_pop_default`` return the sentinel
+    itself on a miss, so no value can collide with it). Positional
+    params fill from the list first (a keyword for the same name is a
+    duplicate ``TypeError``), then from the dict, then from the static
+    default, else ``TypeError``. Excess positionals collect into a fresh
+    tuple for ``*args`` (or abort when there is none); keyword-only
+    params pop from the dict (or take defaults, else ``TypeError``);
+    leftovers move into ``**kwargs`` (or abort as unknown). The list,
+    the dict (unless moved into ``**kwargs``), and the sentinel are
+    released; params own their bound values.
+
+    Args:
+        tree: Validated module holding the signature.
+        name: Function being entered.
+        frame: Callee frame for slots and temps.
+
+    Returns:
+        Assembly lines binding every param or aborting ``TypeError``.
+    """
+    pos, defaults, vararg, kwonly, kw_defaults, kwarg = _sig_info(tree, name)
+    npos = len(pos)
+    npos_required = npos - len(defaults)
+    sym = _fn_sym(name)
+    t_pos = _temp(frame, 0)
+    t_kw = _temp(frame, 1)
+    t_sent = _temp(frame, 2)
+    t_len = _temp(frame, 3)
+    t_idx = _temp(frame, 4)
+    t_key = _temp(frame, 5)
+    t_val = _temp(frame, 6)
+    t_tmp = _temp(frame, 7)
+    t_tup = _temp(frame, 8)
+    t_raw_len = _temp(frame, 9)
+    t_raw_i = _temp(frame, 10)
+    static_base = 0
+    kw_static_base = len(defaults)
+    lines = [
+        f"# general bind for {name}: rdi = pos list, rsi = kw dict (both adopted)",
+        f"mov {t_pos}, rdi  # park the owned positional list",
+        f"mov {t_kw}, rsi  # park the owned keyword dict",
+        f"call {RUNTIME_LIST_NEW}  # rax = fresh empty list as the missing-key sentinel",
+        f"mov {t_sent}, rax  # park the sentinel (unique pointer: never a real value)",
+    ]
+    if vararg is None:
+        lines += [
+            f"mov rdi, {t_pos}  # arg = pos list (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = owned length",
+            f"mov {t_len}, rax  # park it",
+            f"mov rax, {t_len}  # rax = length object",
+            f"cmp qword ptr [rax + 16], {npos}  # more positionals than params?",
+            f"ja .Ltoomany_{sym}  # yes: TypeError (jump BEFORE the release: calls clobber flags)",
+            f"mov rdi, {t_len}  # release the length (fitting case)",
+            f"call {RUNTIME_DECREF}  # (the compare already consumed it)",
+            f"jmp .Lokcount_{sym}  # fitting: continue binding",
+            f".Ltoomany_{sym}:  # too many positionals",
+            f"mov rdi, {t_len}  # release the length (overflow case)",
+            f"call {RUNTIME_DECREF}  # (still owned here; abort discards the frame)",
+            f"jmp abort_type  # too many positional args: TypeError, like CPython",
+            f".Lokcount_{sym}:  # positional count fits",
+        ]
+    for i, pname in enumerate(pos):
+        n = _next_label()
+        lines += _box_name_lines(pname, frame, t_key)
+        has_default = i >= npos_required
+        static_index = static_base + (i - npos_required) if has_default else -1
+        lines += [
+            f"mov rdi, {t_pos}  # arg = pos list (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = owned length",
+            f"mov {t_len}, rax  # park it",
+            f"mov rax, {t_len}  # rax = length object",
+            f"cmp qword ptr [rax + 16], {i + 1}  # positional {i} present?",
+            f"jae .Lpos{i}_{n}_{sym}  # present: take it (jump BEFORE the release: calls clobber flags)",
+            f"mov rdi, {t_len}  # release the length (absent case)",
+            f"call {RUNTIME_DECREF}  # (the compare already consumed it)",
+            f"mov rdi, {t_kw}  # arg1 = kw dict (helper borrows it)",
+            f"mov rsi, {t_key}  # arg2 = name (helper borrows it)",
+            f"mov rdx, {t_sent}  # arg3 = sentinel for a miss",
+            f"call {RUNTIME_DICT_POP_DEFAULT}  # rax = owned value or sentinel (entry popped on hit)",
+            f"mov {t_tmp}, rax  # park the probe",
+            f"mov rax, {t_tmp}  # rax = probe pointer",
+            f"mov rcx, {t_sent}  # rcx = sentinel pointer",
+            f"cmp rax, rcx  # keyword present?",
+            f"jne .Lposkw{i}_{n}_{sym}  # yes: use the popped value",
+            f"mov rdi, {t_tmp}  # release the sentinel copy",
+            f"call {RUNTIME_DECREF}  # (the missing path keeps the sentinel alive)",
+        ]
+        if has_default:
+            label = _default_label(name, static_index)
+            lines += [
+                f"mov rax, [rip + {label}]  # rax = borrowed default for {pname}",
+                "mov rdi, rax  # arg = default (helper borrows it)",
+                f"call {RUNTIME_INCREF}  # own a copy for the param",
+                f"mov {t_val}, rax  # park the copy: the release call below clobbers rax",
+                f"mov rdi, {_slot(frame, pname)}  # release the None init",
+                f"call {RUNTIME_DECREF}  # (no-op on the immortal None)",
+                f"mov rax, {t_val}  # rax = default copy again",
+                f"mov {_slot(frame, pname)}, rax  # {pname} owns the default copy",
+            ]
+        else:
+            lines += [f"jmp abort_type  # missing required arg {pname}: TypeError, like CPython"]
+        lines += [
+            f"jmp .Lposdone{i}_{n}_{sym}  # bound from keyword/default: skip the positional path",
+            f".Lposkw{i}_{n}_{sym}:  # keyword filled positional {i}",
+            f"mov rdi, {_slot(frame, pname)}  # release the None init",
+            f"call {RUNTIME_DECREF}  # (no-op on the immortal None)",
+            f"mov rax, {t_tmp}  # rax = popped owned value",
+            f"mov {_slot(frame, pname)}, rax  # {pname} owns it",
+            f"jmp .Lposdone{i}_{n}_{sym}  # bound: skip the positional path",
+            f".Lpos{i}_{n}_{sym}:  # positional {i} present in the list",
+            f"mov rdi, {t_len}  # release the length (present case)",
+            f"call {RUNTIME_DECREF}  # (the compare already consumed it)",
+            f"movabs rdi, {i}  # raw index {i}",
+            f"call {RUNTIME_INT_NEW}  # rax = owned index box",
+            f"mov {t_idx}, rax  # park it",
+            f"mov rdi, {t_pos}  # arg1 = pos list (helper borrows it)",
+            f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+            f"call {RUNTIME_OBJ_GETITEM}  # rax = new owned element",
+            f"mov {t_val}, rax  # park it across the cleanup calls",
+            f"mov rdi, {t_idx}  # release the index",
+            f"call {RUNTIME_DECREF}  # (single-use)",
+            f"mov rdi, {t_kw}  # arg1 = kw dict (helper borrows it)",
+            f"mov rsi, {t_key}  # arg2 = name (helper borrows it)",
+            f"mov rdx, {t_sent}  # arg3 = sentinel for a miss",
+            f"call {RUNTIME_DICT_GET}  # rax = owned value or sentinel (dict untouched)",
+            f"mov {t_tmp}, rax  # park the probe",
+            f"mov rax, {t_tmp}  # rax = probe pointer",
+            f"mov rcx, {t_sent}  # rcx = sentinel pointer",
+            f"cmp rax, rcx  # keyword also present?",
+            f"je .Lposok{i}_{n}_{sym}  # no: the only value wins",
+            f"jmp abort_type  # got multiple values for {pname}: TypeError, like CPython",
+            f".Lposok{i}_{n}_{sym}:  # positional {i} is unique",
+            f"mov rdi, {t_tmp}  # release the sentinel copy",
+            f"call {RUNTIME_DECREF}  # (the missing path keeps the sentinel alive)",
+            f"mov rdi, {_slot(frame, pname)}  # release the None init",
+            f"call {RUNTIME_DECREF}  # (no-op on the immortal None)",
+            f"mov rax, {t_val}  # rax = owned positional element",
+            f"mov {_slot(frame, pname)}, rax  # {pname} owns it",
+            f".Lposdone{i}_{n}_{sym}:  # positional {i} bound",
+            f"mov rdi, {t_key}  # release the name (single-use)",
+            f"call {RUNTIME_DECREF}  # (names are rebuilt per param)",
+        ]
+    if vararg is not None:
+        n = _next_label()
+        lines += [
+            f"call {RUNTIME_TUPLE_NEW}  # rax = fresh empty tuple for *{vararg}",
+            f"mov {t_tup}, rax  # park it across the loop",
+            f"mov rdi, {t_pos}  # arg = pos list (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = owned length",
+            f"mov {t_len}, rax  # park it",
+            f"mov rax, {t_len}  # rax = length object",
+            f"mov rax, [rax + 16]  # rax = raw length value",
+            f"mov {t_raw_len}, rax  # raw length (plain integer, not an object)",
+            f"mov rdi, {t_len}  # release the length object",
+            f"call {RUNTIME_DECREF}  # (the count lives on raw)",
+            f"mov qword ptr {t_raw_i}, {npos}  # raw index starts past the positionals",
+            f".Lvarloop_{n}_{sym}:  # collect one excess positional per pass",
+            f"mov rax, {t_raw_i}  # rax = raw index",
+            f"cmp rax, {t_raw_len}  # exhausted?",
+            f"jae .Lvardone_{n}_{sym}  # yes: the tuple is complete",
+            f"mov rdi, rax  # arg = raw index value",
+            f"call {RUNTIME_INT_NEW}  # rax = owned index box",
+            f"mov {t_idx}, rax  # park it",
+            f"mov rdi, {t_pos}  # arg1 = pos list (helper borrows it)",
+            f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+            f"call {RUNTIME_OBJ_GETITEM}  # rax = new owned element",
+            f"mov {t_val}, rax  # park it",
+            f"mov rdi, {t_idx}  # release the index",
+            f"call {RUNTIME_DECREF}  # (single-use)",
+            f"mov rdi, {t_tup}  # arg1 = tuple (helper borrows it)",
+            f"mov rsi, {t_val}  # arg2 = element (helper takes its own incref)",
+            f"call {RUNTIME_TUPLE_APPEND}  # tuple grows by one",
+            f"mov rdi, {t_val}  # release our element ref",
+            f"call {RUNTIME_DECREF}  # (the tuple keeps its own incref)",
+            f"inc qword ptr {t_raw_i}  # next excess positional",
+            f"jmp .Lvarloop_{n}_{sym}  # collect it",
+            f".Lvardone_{n}_{sym}:  # *{vararg} complete",
+            f"mov rdi, {_slot(frame, vararg)}  # release the None init",
+            f"call {RUNTIME_DECREF}  # (no-op on the immortal None)",
+            f"mov rax, {t_tup}  # rax = owned excess tuple",
+            f"mov {_slot(frame, vararg)}, rax  # *{vararg} owns it",
+        ]
+    for j, kname in enumerate(kwonly):
+        n = _next_label()
+        kdefault = kw_defaults[j]
+        lines += _box_name_lines(kname, frame, t_key)
+        lines += [
+            f"mov rdi, {t_kw}  # arg1 = kw dict (helper borrows it)",
+            f"mov rsi, {t_key}  # arg2 = name (helper borrows it)",
+            f"mov rdx, {t_sent}  # arg3 = sentinel for a miss",
+            f"call {RUNTIME_DICT_POP_DEFAULT}  # rax = owned value or sentinel (entry popped on hit)",
+            f"mov {t_tmp}, rax  # park the probe",
+            f"mov rax, {t_tmp}  # rax = probe pointer",
+            f"mov rcx, {t_sent}  # rcx = sentinel pointer",
+            f"cmp rax, rcx  # keyword present?",
+            f"jne .Lkwonly{j}_{n}_{sym}  # yes: use the popped value",
+            f"mov rdi, {t_tmp}  # release the sentinel copy",
+            f"call {RUNTIME_DECREF}  # (the missing path keeps the sentinel alive)",
+        ]
+        if kdefault is not None:
+            static_index = kw_static_base + sum(1 for d in kw_defaults[:j] if d is not None)
+            label = _default_label(name, static_index)
+            lines += [
+                f"mov rax, [rip + {label}]  # rax = borrowed default for {kname}",
+                "mov rdi, rax  # arg = default (helper borrows it)",
+                f"call {RUNTIME_INCREF}  # own a copy for the param",
+                f"mov {t_val}, rax  # park the copy: the release call below clobbers rax",
+                f"mov rdi, {_slot(frame, kname)}  # release the None init",
+                f"call {RUNTIME_DECREF}  # (no-op on the immortal None)",
+                f"mov rax, {t_val}  # rax = default copy again",
+                f"mov {_slot(frame, kname)}, rax  # {kname} owns the default copy",
+            ]
+        else:
+            lines += [f"jmp abort_type  # missing keyword-only {kname}: TypeError, like CPython"]
+        lines += [
+            f"jmp .Lkwdone{j}_{n}_{sym}  # bound from default: skip the popped path",
+            f".Lkwonly{j}_{n}_{sym}:  # keyword supplied {kname}",
+            f"mov rdi, {_slot(frame, kname)}  # release the None init",
+            f"call {RUNTIME_DECREF}  # (no-op on the immortal None)",
+            f"mov rax, {t_tmp}  # rax = popped owned value",
+            f"mov {_slot(frame, kname)}, rax  # {kname} owns it",
+            f".Lkwdone{j}_{n}_{sym}:  # keyword-only {kname} bound",
+            f"mov rdi, {t_key}  # release the name (single-use)",
+            f"call {RUNTIME_DECREF}  # (names are rebuilt per param)",
+        ]
+    if kwarg is not None:
+        lines += [
+            f"# **{kwarg} takes the leftover keywords (ownership moves, no copy)",
+            f"mov rdi, {_slot(frame, kwarg)}  # release the None init",
+            f"call {RUNTIME_DECREF}  # (no-op on the immortal None)",
+            f"mov rax, {t_kw}  # rax = owned leftover dict",
+            f"mov {_slot(frame, kwarg)}, rax  # **{kwarg} owns it outright",
+            f"mov rdi, {t_pos}  # release the pos list",
+            f"call {RUNTIME_DECREF}  # (elements were increfed out already)",
+            f"mov rdi, {t_sent}  # release the sentinel",
+            f"call {RUNTIME_DECREF}  # (unique: freed here)",
+        ]
+    else:
+        lines += [
+            "# no **kwargs: leftovers are unknown keywords",
+            f"mov rdi, {t_kw}  # arg = kw dict (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = owned leftover count",
+            f"mov {t_len}, rax  # park it",
+            f"mov rax, {t_len}  # rax = length object",
+            f"cmp qword ptr [rax + 16], 0  # any keyword left?",
+            f"je .Lknown_{sym}  # none: clean (jump BEFORE the release: calls clobber flags)",
+            f"mov rdi, {t_len}  # release the length (unknown case)",
+            f"call {RUNTIME_DECREF}  # (still owned here; abort discards the frame)",
+            f"jmp abort_type  # unknown keyword: TypeError, like CPython",
+            f".Lknown_{sym}:  # no leftovers",
+            f"mov rdi, {t_len}  # release the length (clean case)",
+            f"call {RUNTIME_DECREF}  # (the compare already consumed it)",
+            f"mov rdi, {t_kw}  # release the empty dict",
+            f"call {RUNTIME_DECREF}  # (freed here)",
+            f"mov rdi, {t_pos}  # release the pos list",
+            f"call {RUNTIME_DECREF}  # (elements were increfed out already)",
+            f"mov rdi, {t_sent}  # release the sentinel",
+            f"call {RUNTIME_DECREF}  # (unique: freed here)",
+        ]
+    return lines
+
+
+def _emit_general_call(name: str, node: ast.Call, frame: Frame, depth: int) -> list[str]:
+    """Emit a general-mode call building a pos list plus a kw dict.
+
+    Positional arguments append in order; ``*xs`` extends via
+    ``list_extend`` (any iterable, ``TypeError`` otherwise, like
+    CPython). Plain ``k=v`` checks for duplicates with a sentinel
+    ``dict_get`` (overwriting would hide ``f(a=1, **{'a': 2})``);
+    ``**d`` requires a dict of string keys and merges with the same
+    duplicate check. Both containers transfer to the callee
+    (``r10d = -1``); the caller forgets them.
+
+    Args:
+        name: Validated function name in the global table.
+        node: Validated call with any keyword/star shape.
+        frame: Caller frame layout for slots and temps.
+        depth: Temp base for the two containers plus scratches.
+
+    Returns:
+        Assembly lines leaving the owned result in rax.
+    """
+    t_list = _temp(frame, depth)
+    t_dict = _temp(frame, depth + 1)
+    t_sent = _temp(frame, depth + 2)
+    t_elem = _temp(frame, depth + 3)
+    t_key = _temp(frame, depth + 4)
+    t_tmp = _temp(frame, depth + 5)
+    t_src = _temp(frame, depth + 6)
+    t_len = _temp(frame, depth + 7)
+    t_idx = _temp(frame, depth + 8)
+    t_raw_len = _temp(frame, depth + 9)
+    t_raw_i = _temp(frame, depth + 10)
+    sub = depth + 11
+    lines = [f"# general call {name}(...): build pos list + kw dict, r10d = -1"]
+    lines += [
+        f"call {RUNTIME_LIST_NEW}  # rax = fresh empty positional list",
+        f"mov {t_list}, rax  # park it across argument evaluation",
+        f"call {RUNTIME_DICT_NEW}  # rax = fresh empty keyword dict",
+        f"mov {t_dict}, rax  # park it across argument evaluation",
+        f"call {RUNTIME_LIST_NEW}  # rax = fresh empty list as the duplicate sentinel",
+        f"mov {t_sent}, rax  # park it (unique pointer: never a real value)",
+    ]
+    for argument in node.args:
+        if isinstance(argument, ast.Starred):
+            lines += _emit_expr(argument.value, frame, sub)
+            lines += [
+                f"mov {t_elem}, rax  # park the owned iterable",
+                f"mov rdi, {t_list}  # arg1 = pos list (helper borrows it)",
+                f"mov rsi, {t_elem}  # arg2 = iterable (helper borrows it)",
+                f"call {RUNTIME_LIST_EXTEND}  # append every element (TypeError when not iterable)",
+                f"mov rdi, {t_elem}  # release the iterable",
+                f"call {RUNTIME_DECREF}  # (elements were increfed out already)",
+            ]
+        else:
+            lines += _emit_expr(argument, frame, sub)
+            lines += [
+                f"mov {t_elem}, rax  # park the owned positional",
+                f"mov rdi, {t_list}  # arg1 = pos list (helper borrows it)",
+                f"mov rsi, {t_elem}  # arg2 = value (helper takes its own incref)",
+                f"call {RUNTIME_LIST_APPEND}  # list grows by one",
+                f"mov rdi, {t_elem}  # release our positional ref",
+                f"call {RUNTIME_DECREF}  # (the list keeps its own incref)",
+            ]
+    for keyword in node.keywords:
+        if keyword.arg is None:
+            n = _next_label()
+            lines += _emit_expr(keyword.value, frame, sub)
+            lines += [
+                f"mov {t_src}, rax  # park the owned ** source",
+                f"mov rax, {t_src}  # rax = source pointer",
+                f"mov rax, [rax + 8]  # rax = source type tag",
+                f"lea rcx, [rip + {TYPE_DICT}]  # rcx = dict tag address",
+                f"cmp rax, rcx  # is the ** source a dict?",
+                f"jne abort_type  # no: TypeError, like CPython",
+                f"mov rdi, {t_src}  # arg = src dict (helper borrows it)",
+                f"call {RUNTIME_OBJ_LEN}  # rax = owned entry count",
+                f"mov {t_len}, rax  # park it",
+                f"mov rax, {t_len}  # rax = length object",
+                f"mov rax, [rax + 16]  # rax = raw count value",
+                f"mov {t_raw_len}, rax  # raw count (plain integer, not an object)",
+                f"mov rdi, {t_len}  # release the length object",
+                f"call {RUNTIME_DECREF}  # (the count lives on raw)",
+                f"mov qword ptr {t_raw_i}, 0  # raw entry cursor starts at zero",
+                f".Lmerge_{n}:  # merge one ** entry per pass",
+                f"mov rax, {t_raw_i}  # rax = raw cursor",
+                f"cmp rax, {t_raw_len}  # exhausted?",
+                f"jae .Lmerged_{n}  # yes: the dict is merged",
+                f"mov rdi, rax  # arg = raw cursor value",
+                f"call {RUNTIME_INT_NEW}  # rax = owned index box",
+                f"mov {t_idx}, rax  # park it",
+                f"mov rdi, {t_src}  # arg1 = src dict (helper borrows it)",
+                f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+                f"call {RUNTIME_DICT_KEY_AT}  # rax = new owned key at position i",
+                f"mov {t_key}, rax  # park it",
+                f"mov rdi, {t_idx}  # release the index",
+                f"call {RUNTIME_DECREF}  # (single-use)",
+                f"mov rax, {t_key}  # rax = key pointer",
+                f"mov rax, [rax + 8]  # rax = key type tag",
+                f"lea rcx, [rip + {TYPE_STR}]  # rcx = str tag address",
+                f"cmp rax, rcx  # is the ** key a string?",
+                f"jne abort_type  # no: keywords must be strings, like CPython",
+                f"mov rdi, {t_src}  # arg1 = src dict (helper borrows it)",
+                f"mov rsi, {t_key}  # arg2 = key (helper borrows it)",
+                f"call {RUNTIME_OBJ_GETITEM}  # rax = new owned value",
+                f"mov {t_elem}, rax  # park it",
+                f"mov rdi, {t_dict}  # arg1 = kw dict (helper borrows it)",
+                f"mov rsi, {t_key}  # arg2 = key (helper borrows it)",
+                f"mov rdx, {t_sent}  # arg3 = sentinel for a miss",
+                f"call {RUNTIME_DICT_GET}  # rax = owned value or sentinel (dict untouched)",
+                f"mov {t_tmp}, rax  # park the probe",
+                f"mov rax, {t_tmp}  # rax = probe pointer",
+                f"mov rcx, {t_sent}  # rcx = sentinel pointer",
+                f"cmp rax, rcx  # duplicate keyword?",
+                f"je .Lmergeok_{n}  # no: the key is fresh",
+                f"jmp abort_type  # got multiple values: TypeError, like CPython",
+                f".Lmergeok_{n}:  # fresh ** key",
+                f"mov rdi, {t_tmp}  # release the sentinel copy",
+                f"call {RUNTIME_DECREF}  # (the missing path keeps the sentinel alive)",
+                f"mov rdi, {t_dict}  # arg1 = kw dict (helper borrows it)",
+                f"mov rsi, {t_key}  # arg2 = key (helper borrows it)",
+                f"mov rdx, {t_elem}  # arg3 = value (helper takes its own incref)",
+                f"call {RUNTIME_OBJ_SETITEM}  # dict[k] = v",
+                f"mov rdi, {t_key}  # release our key ref",
+                f"call {RUNTIME_DECREF}  # (the dict keeps its own incref)",
+                f"mov rdi, {t_elem}  # release our value ref",
+                f"call {RUNTIME_DECREF}  # (the dict keeps its own incref)",
+                f"inc qword ptr {t_raw_i}  # next ** entry",
+                f"jmp .Lmerge_{n}  # merge it",
+                f".Lmerged_{n}:  # ** source merged",
+                f"mov rdi, {t_src}  # release the source dict",
+                f"call {RUNTIME_DECREF}  # (entries were increfed out already)",
+            ]
+        else:
+            n = _next_label()
+            lines += _emit_expr(keyword.value, frame, sub)
+            lines += [
+                f"mov {t_elem}, rax  # park the owned keyword value",
+            ]
+            lines += _box_name_lines(keyword.arg, frame, t_key)
+            lines += [
+                f"mov rdi, {t_dict}  # arg1 = kw dict (helper borrows it)",
+                f"mov rsi, {t_key}  # arg2 = name (helper borrows it)",
+                f"mov rdx, {t_sent}  # arg3 = sentinel for a miss",
+                f"call {RUNTIME_DICT_GET}  # rax = owned value or sentinel (dict untouched)",
+                f"mov {t_tmp}, rax  # park the probe",
+                f"mov rax, {t_tmp}  # rax = probe pointer",
+                f"mov rcx, {t_sent}  # rcx = sentinel pointer",
+                f"cmp rax, rcx  # duplicate keyword?",
+                f"je .Lkwok_{n}  # no: the key is fresh",
+                f"jmp abort_type  # got multiple values: TypeError, like CPython",
+                f".Lkwok_{n}:  # fresh keyword {keyword.arg}",
+                f"mov rdi, {t_tmp}  # release the sentinel copy",
+                f"call {RUNTIME_DECREF}  # (the missing path keeps the sentinel alive)",
+                f"mov rdi, {t_dict}  # arg1 = kw dict (helper borrows it)",
+                f"mov rsi, {t_key}  # arg2 = name (helper borrows it)",
+                f"mov rdx, {t_elem}  # arg3 = value (helper takes its own incref)",
+                f"call {RUNTIME_OBJ_SETITEM}  # dict[k] = v",
+                f"mov rdi, {t_key}  # release our name ref",
+                f"call {RUNTIME_DECREF}  # (the dict keeps its own incref)",
+                f"mov rdi, {t_elem}  # release our value ref",
+                f"call {RUNTIME_DECREF}  # (the dict keeps its own incref)",
+            ]
+    lines += [
+        f"mov rdi, {t_list}  # arg1 = pos list (adopted by the callee)",
+        f"mov rsi, {t_dict}  # arg2 = kw dict (adopted by the callee)",
+        f"mov r10d, {GENERAL_ARGC}  # general mode for the callee's bind prologue",
+        f"call {_fn_sym(name)}  # rax = owned result; containers adopted, not borrowed",
+        f"mov {t_elem}, rax  # park the result: the sentinel release below clobbers rax",
+        f"mov rdi, {t_sent}  # release the sentinel (callers keep no refs)",
+        f"call {RUNTIME_DECREF}  # (unique: freed here)",
+        f"mov rax, {t_elem}  # rax = owned result again for our caller",
+    ]
     return lines
 
 
@@ -3180,7 +3920,7 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
     """
     func = node.func
     if isinstance(func, ast.Name) and func.id in _func_params:
-        return _emit_user_call(func.id, node.args, frame, depth)
+        return _emit_user_call(func.id, node, frame, depth)
     if isinstance(func, ast.Name) and func.id == "range":
         return _emit_range_call(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "read_file":

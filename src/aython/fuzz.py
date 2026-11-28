@@ -71,7 +71,7 @@ MAX_STMTS = 6
 MAX_NEST = 2
 MAX_FUNCS = 2
 MAX_PARAMS = 2
-MAX_ARGS = 3
+MAX_KWONLY = 2
 # Float pool: finite small decimals only (no inf/nan literals). Every
 # entry parses to a finite f64 and prints via the Ryu port byte-identical
 # to CPython repr (verified with pass_float_edge.py plus a probe printing
@@ -95,6 +95,29 @@ KNOWN_DIVERGENCE = "OverflowError"
 
 
 @dataclass
+class FlexSig:
+    """A generated flexible function signature with int defaults.
+
+    Args:
+        pos: Positional parameter names in order.
+        defaults: Positional names carrying int defaults (trailing).
+        vararg: Whether ``*args`` collects excess positionals.
+        kwonly: Keyword-only parameter names in order.
+        kwdefaults: Keyword-only names carrying int defaults.
+        kwarg: Whether ``**kwargs`` collects unknown keywords.
+        tag: Unique numeric tag scoping the ``*``/``**`` names.
+    """
+
+    pos: list[str] = field(default_factory=list)
+    defaults: dict[str, int] = field(default_factory=dict)
+    vararg: bool = False
+    kwonly: list[str] = field(default_factory=list)
+    kwdefaults: dict[str, int] = field(default_factory=dict)
+    kwarg: bool = False
+    tag: int = 0
+
+
+@dataclass
 class Env:
     """Names the generator may use, with tracked shapes.
 
@@ -111,7 +134,7 @@ class Env:
             order-observable operation stays deterministic on both
             sides; strings are excluded because CPython randomizes
             their hashes per run).
-        funcs: Defined functions mapped to parameter counts.
+        funcs: Defined functions mapped to flexible signatures.
     """
 
     ints: list[str] = field(default_factory=list)
@@ -121,7 +144,7 @@ class Env:
     strs: dict[str, int] = field(default_factory=dict)
     dicts: dict[str, tuple[int, set]] = field(default_factory=dict)
     sets: dict[str, set] = field(default_factory=dict)
-    funcs: dict[str, int] = field(default_factory=dict)
+    funcs: dict[str, FlexSig] = field(default_factory=dict)
 
 
 # ASCII-only pool for generated literals (non-ASCII is refused outright).
@@ -1926,25 +1949,145 @@ class Fuzzer:
             self.restore(env, snap)
         return lines
 
-    def funcdef(self, env: Env, fname: str, nparams: int) -> list[str]:
+    def flex_sig(self, tag: int) -> FlexSig:
+        """Draw one random flexible signature with int defaults.
+
+        Positional counts stay 0-2; trailing positionals may default to
+        small ints. ``*args``, keyword-only params (required or int
+        defaulted), and ``**kwargs`` each appear with independent
+        probability, keeping every shape common enough to cover.
+
+        Args:
+            tag: Unique numeric tag scoping the ``*``/``**`` names.
+
+        Returns:
+            The drawn signature.
+        """
+        r = self.rng
+        npos = r.randint(0, MAX_PARAMS)
+        pos = [f"p{i}" for i in range(npos)]
+        defaults: dict[str, int] = {}
+        if npos and r.random() < 0.5:
+            for name in pos[r.randint(0, npos - 1):]:
+                defaults[name] = r.randint(INT_LO, INT_HI)
+        vararg = r.random() < 0.3
+        kwonly: list[str] = []
+        kwdefaults: dict[str, int] = {}
+        if r.random() < 0.35:
+            for i in range(r.randint(1, MAX_KWONLY)):
+                name = f"w{i}"
+                kwonly.append(name)
+                if r.random() < 0.5:
+                    kwdefaults[name] = r.randint(INT_LO, INT_HI)
+        kwarg = r.random() < 0.3
+        return FlexSig(pos=pos, defaults=defaults, vararg=vararg, kwonly=kwonly, kwdefaults=kwdefaults, kwarg=kwarg, tag=tag)
+
+    def flex_call(self, env: Env, fname: str, sig: FlexSig) -> str:
+        """Render one valid call to a flexible signature.
+
+        Expanded positionals cover ``pos[0:m]`` (``m`` past every
+        required positional, plus extras only when ``*args`` exists);
+        one slice may spell as ``*[...]``. Keywords cover the rest plus
+        required keyword-only params (extras only when ``**kwargs``
+        exists); a subset may spell as ``**{...}``. Every value is a
+        small int expression, so both sides bind identically.
+
+        Args:
+            env: Top-level tracked names for argument values.
+            fname: Function name to call.
+            sig: The callee's flexible signature.
+
+        Returns:
+            Source text of the call.
+        """
+        r = self.rng
+        npos = len(sig.pos)
+        nrequired = npos - len(sig.defaults)
+        extra = r.randint(0, 2) if sig.vararg else 0
+        m = r.randint(nrequired, npos + extra)
+        values = [self.int_expr(env, 2) for _ in range(m)]
+        # Positional chunk: optionally spell one slice as *[...].
+        chunks: list[str] = []
+        if m >= 2 and r.random() < 0.35:
+            cut = r.randint(0, m - 1)
+            width = r.randint(1, m - cut)
+            if cut:
+                chunks.append(", ".join(values[:cut]))
+            chunks.append(f"*[{', '.join(values[cut:cut + width])}]")
+            if cut + width < m:
+                chunks.append(", ".join(values[cut + width:]))
+        elif values:
+            chunks.append(", ".join(values))
+        # Keywords: uncovered defaulted positionals, required kwonly,
+        # optional defaulted kwonly, extras when **kwargs exists.
+        kwpairs: list[tuple[str, str]] = []
+        for name in sig.pos[m:npos]:
+            if name in sig.defaults and r.random() < 0.5:
+                continue
+            kwpairs.append((name, self.int_expr(env, 2)))
+        for name in sig.kwonly:
+            if name in sig.kwdefaults and r.random() < 0.5:
+                continue
+            kwpairs.append((name, self.int_expr(env, 2)))
+        if sig.kwarg and r.random() < 0.5:
+            for i in range(r.randint(1, 2)):
+                kwpairs.append((f"z{i}", self.int_expr(env, 2)))
+        # Optionally spell a trailing subset as **{...}.
+        plain = list(kwpairs)
+        packed: list[tuple[str, str]] = []
+        if plain and r.random() < 0.35:
+            cut = r.randint(0, len(plain) - 1)
+            packed = plain[cut:]
+            plain = plain[:cut]
+        parts = list(chunks)
+        parts += [f"{name}={value}" for name, value in plain]
+        if packed:
+            inner = ", ".join(f"{name!r}: {value}" for name, value in packed)
+            parts.append(f"**{{{inner}}}")
+        return f"{fname}({', '.join(parts)})"
+
+    def funcdef(self, env: Env, fname: str, sig: "FlexSig") -> list[str]:
         """Render one non-recursive function definition.
 
         Bodies use straight-line code plus ``if``; calls may only target
-        earlier functions (DAG, so every call terminates).
+        earlier functions (DAG, so every call terminates). Positional
+        and keyword-only params are modeled as ints; ``*args``/``**kwargs``
+        names exist as slots but are never read (they hold a tuple/dict).
 
         Args:
             env: Top-level tracked names for call arguments.
             fname: Fresh function name.
-            nparams: Positional parameter count (0-2).
+            sig: Flexible signature to emit.
 
         Returns:
             Source lines for the whole definition.
         """
         r = self.rng
-        params = [f"p{i}" for i in range(nparams)]
-        slots: list[str] = list(params)
-        local = Env(ints=list(params), floats=[], lists={}, tuples={}, strs={}, dicts={}, funcs=dict(env.funcs))
-        lines = [f"def {fname}({', '.join(params)}):"]
+        parts: list[str] = []
+        for name in sig.pos:
+            if name in sig.defaults:
+                parts.append(f"{name}={sig.defaults[name]}")
+            else:
+                parts.append(name)
+        if sig.vararg:
+            parts.append(f"*v{sig.tag}")
+        elif sig.kwonly:
+            parts.append("*")
+        for name in sig.kwonly:
+            if name in sig.kwdefaults:
+                parts.append(f"{name}={sig.kwdefaults[name]}")
+            else:
+                parts.append(name)
+        if sig.kwarg:
+            parts.append(f"**k{sig.tag}")
+        slots: list[str] = list(sig.pos)
+        if sig.vararg:
+            slots.append(f"v{sig.tag}")
+        slots.extend(sig.kwonly)
+        if sig.kwarg:
+            slots.append(f"k{sig.tag}")
+        local = Env(ints=list(sig.pos) + list(sig.kwonly), floats=[], lists={}, tuples={}, strs={}, dicts={}, funcs=dict(env.funcs))
+        lines = [f"def {fname}({', '.join(parts)}):"]
         body: list[str] = []
         for _ in range(r.randint(1, 4)):
             for line in self.stmt(local, 1, False, slots):
@@ -1977,9 +2120,9 @@ class Fuzzer:
         chunks: list[str] = []
         for fi in range(r.randint(0, MAX_FUNCS)):
             fname = f"f{fi}"
-            env.funcs[fname] = r.randint(0, MAX_PARAMS)
-        for fname, nparams in env.funcs.items():
-            chunks.extend(self.funcdef(env, fname, nparams))
+            env.funcs[fname] = self.flex_sig(fi)
+        for fname, sig in env.funcs.items():
+            chunks.extend(self.funcdef(env, fname, sig))
         for _ in range(r.randint(3, MAX_STMTS)):
             chunks.extend(self.top_stmt(env))
         body = "\n".join(chunks)
@@ -2004,16 +2147,15 @@ class Fuzzer:
         r = self.rng
         if env.funcs and r.random() < 0.3:
             fname = r.choice(sorted(env.funcs))
-            nparams = env.funcs[fname]
-            # Bodies model every param as an int (arithmetic, ordering),
-            # so arguments must be int-valued; a string argument reaching
-            # `p0 < p0` would be the documented string-ordering divergence,
-            # not a bug. Return values stay unrestricted: they only ever
-            # flow into print or a bare call.
-            args = ", ".join(self.int_expr(env, 2) for _ in range(nparams))
+            sig = env.funcs[fname]
+            # Bodies model every int param as an int (arithmetic,
+            # ordering), so arguments must be int-valued; a string
+            # argument reaching `p0 < p0` would be the documented
+            # string-ordering divergence, not a bug. Return values stay
+            # unrestricted: they only ever flow into print or a bare call.
+            call = self.flex_call(env, fname, sig)
             if r.random() < 0.5:
-                return [f"print({fname}({args}))" if args else f"print({fname}())"]
-            call = f"{fname}({args})" if args else f"{fname}()"
+                return [f"print({call})"]
             return [call]
         if r.random() < 0.2:
             return self.for_stmt(env, None)

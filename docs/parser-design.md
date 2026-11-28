@@ -80,7 +80,7 @@ Node layout (bump-allocated, 8-byte aligned): `+0` tag id,
 `+8` info word (high 32 = aux op id or leaf text length, low 32 =
 source line), `+16` child count, `+24` child pointers. Expression
 levels mirror CPython precedence (`or`/`and`/`not`/comparison/`|`/
-`^`/`&`/shift/add/mul/unary/power/postfix (power right-associative, tighter than unary)); floats reassemble from adjacent
+`^`/`&`/shift/add/mul/unary/power/postfix (power right-associative, tighter than unary)); `def` headers parse the full flexible grammar (positional defaults, `*args` or bare `*`, keyword-only with or without defaults, `**kwargs`) and call tails parse `*`/`**` unpacking alongside keywords, reusing power's adjacency rule (a `**` is two `*` tokens with the second starting where the first ends, so `* *x` stays one unpacking whose rest dies in the operand parse); floats reassemble from adjacent
 `INT`/`OP(.)`/`NAME`
 tokens by pointer arithmetic (`1e-300` is four tokens); f-string
 fields re-tokenize inline from the same file image. Errors keep the
@@ -121,6 +121,14 @@ spelling an empty `(block)`) advance the cursor without pushing. The
 like `**` adjacency; annotated tuple/subscript targets stay
 `unsupported`. `parser/emit.s` is unaffected: no new sexp shape
 exists, so `emitdiff.sh` still passes unmodified.
+
+second star must start where the first ends. Flexible signatures landed
+after power the same way: new node tags 40–46 (`DEFAULT`, `VARARG`,
+`STAR` with 0 children for bare `*` and 1 for `*x`, `KWONLY`,
+`KWDEFAULT`, `KWARG`, `DSTAR`) spell params and unpackings, with plain
+positionals staying bare names so every pre-flexsig sexp is
+byte-identical; `raise` args keep stars refused (gated on the call's
+keyword flag, matching the reference).
 
 ## Slice 5 (done)
 
