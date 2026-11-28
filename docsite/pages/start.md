@@ -31,7 +31,7 @@ except ZeroDivisionError:
     print("caught")
 ```
 
-Allowed: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts (keys), and `range(...)`, `try`/`except` (no `else`, `finally`, or `as`), `raise <Kind>`, `and`/`or` chains, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`; ints, `True`/`False`/`None`, ASCII strings, lists, dicts, ranges; `+ - * // %` with Python floor semantics, unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi]` slices. Refused with `aython: unsupported: ...`: imports, and anything outside that list.
+Allowed: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts (keys), and `range(...)`, `try`/`except` (no `else`, `finally`, or `as`), `raise <Kind>`, `and`/`or` chains, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`; ints, `True`/`False`/`None`, ASCII strings, lists, dicts, ranges; `+ - * // %` with Python floor semantics, unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi:step]` slices. Refused with `aython: unsupported: ...`: imports, and anything outside that list.
 
 Integers are boxed signed 64-bit (small ints from -5 to 256 are shared singletons, like CPython's cache). Overflow aborts (`aython: OverflowError`) instead of growing a bigint. A runtime failure with no matching `except` prints one line to stderr and exits 1 — no tracebacks.
 

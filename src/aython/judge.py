@@ -7,7 +7,7 @@ Each corpus file carries a marker in a ``# mvp: ...`` comment:
   the ``<Kind>`` (e.g. ``ZeroDivisionError``); stdout is not compared.
 - ``abort:<Kind>`` — the ELF must abort with ``<Kind>`` on stderr while
   the CPython result is ignored. Used for documented deviations from
-  CPython: negative indices and i64 overflow.
+  CPython: i64 overflow.
 - ``reject:<substr>`` — the frontend must refuse with a message
   containing ``<substr>``; nothing is assembled or run.
 """

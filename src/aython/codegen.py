@@ -147,6 +147,7 @@ RUNTIME_LIST_APPEND = "list_append"
 RUNTIME_OBJ_GETITEM = "obj_getitem"
 RUNTIME_OBJ_SETITEM = "obj_setitem"
 RUNTIME_OBJ_SLICE = "obj_slice"
+RUNTIME_OBJ_SLICE_STEP = "obj_slice_step"
 RUNTIME_OBJ_LEN = "obj_len"
 RUNTIME_DICT_NEW = "dict_new"
 RUNTIME_STR_NEW = "str_new"
@@ -1479,8 +1480,10 @@ def _emit_dict(node: ast.Dict, frame: Frame, depth: int) -> list[str]:
 def _emit_subscript_load(node: ast.Subscript, frame: Frame, depth: int) -> list[str]:
     """Emit ``a[i]`` / ``d[k]`` / ``s[i]`` via ``obj_getitem``.
 
-    Lists check bounds (negative aborts), dicts hash and look up
-    (missing aborts ``KeyError``), strings return the one-char slice.
+    Lists, strings, and ranges adjust negative indices by the length
+    (``idx += len``) and abort ``IndexError`` only if still out of
+    range; dicts hash and look up (missing aborts ``KeyError``), and
+    strings return the one-char slice.
 
     Args:
         node: Validated load-context subscript.
@@ -1513,60 +1516,117 @@ def _emit_subscript_load(node: ast.Subscript, frame: Frame, depth: int) -> list[
 
 
 def _emit_subscript_slice(node: ast.Subscript, frame: Frame, depth: int) -> list[str]:
-    """Emit ``a[lo:hi]`` via ``obj_slice`` with CPython clamping.
+    """Emit ``a[lo:hi:step]`` via ``obj_slice`` or ``obj_slice_step``.
 
-    Omitted bounds fill in as 0 and ``len(a)`` (computed at runtime, so
-    they track the actual object). Negative bounds shift by the length
-    and clamp, exactly like CPython; only a step is refused, by the
-    frontend. Dicts and non-slices abort ``TypeError`` in the helper.
+    Without a step, omitted bounds fill in as 0 and ``len(a)``
+    (computed at runtime, so they track the actual object). With a
+    step, omitted bounds are passed as ``None`` so the runtime can
+    apply CPython's direction-dependent defaults (``0``/``len`` for a
+    positive stride, ``len-1``/``-1`` for a negative one). Negative
+    bounds shift by the length and clamp, exactly like CPython; a
+    zero step aborts ``ValueError`` in the helper, and an
+    empty-direction slice (``lo >= hi`` with positive step, or
+    ``lo <= hi`` with negative step) yields an empty of the same kind.
+    Dicts abort ``TypeError`` in the helper.
 
     Args:
         node: Validated load-context subscript with a ``Slice``.
         frame: Frame layout for slots and temps.
-        depth: Four spill slots (base, lo, hi, result).
+        depth: Four spill slots without a step (base, lo, hi,
+            result); five with a step (plus the step itself).
 
     Returns:
         Assembly lines leaving the owned slice in rax.
     """
     assert isinstance(node.slice, ast.Slice)
-    t_base, t_lo, t_hi, t_result = (
+    if node.slice.step is None:
+        t_base, t_lo, t_hi, t_result = (
+            _temp(frame, depth),
+            _temp(frame, depth + 1),
+            _temp(frame, depth + 2),
+            _temp(frame, depth + 3),
+        )
+        sub = depth + OWN_SUBSCRIPT + 1
+        lines = [f"# line {_line_no(node)}: a[lo:hi] (defaults 0/len, clamped like CPython)"]
+        lines += _emit_expr(node.value, frame, sub)
+        lines.append(f"mov {t_base}, rax  # park the owned container")
+        if node.slice.lower is not None:
+            lines += _emit_expr(node.slice.lower, frame, sub)
+        else:
+            lines += [
+                "# omitted lo means 0: box a fresh zero",
+                "movabs rdi, 0  # arg = raw 0 (not a pointer yet)",
+                f"call {RUNTIME_INT_NEW}  # rax = new owned int box",
+            ]
+        lines.append(f"mov {t_lo}, rax  # park the owned lo bound")
+        if node.slice.upper is not None:
+            lines += _emit_expr(node.slice.upper, frame, sub)
+        else:
+            lines += [
+                f"mov rdi, {t_base}  # arg = container (helper borrows it)",
+                f"call {RUNTIME_OBJ_LEN}  # rax = new owned length: omitted hi means len(a)",
+            ]
+        lines += [
+            f"mov {t_hi}, rax  # park the owned hi bound",
+            f"mov rdi, {t_base}  # arg1 = container (helper borrows it)",
+            f"mov rsi, {t_lo}  # arg2 = lo (helper borrows it)",
+            f"mov rdx, {t_hi}  # arg3 = hi (helper borrows it)",
+            f"call {RUNTIME_OBJ_SLICE}  # new owned slice; bounds clamped inside",
+            f"mov {t_result}, rax  # park the owned result across the cleanup calls",
+            f"mov rdi, {t_base}  # release the container",
+            f"call {RUNTIME_DECREF}  # (container temps die; the original lives in its slot)",
+            f"mov rdi, {t_lo}  # release the lo bound",
+            f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+            f"mov rdi, {t_hi}  # release the hi bound",
+            f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+            f"mov rax, {t_result}  # rax = owned slice for our caller",
+        ]
+        return lines
+    t_base, t_lo, t_hi, t_step, t_result = (
         _temp(frame, depth),
         _temp(frame, depth + 1),
         _temp(frame, depth + 2),
         _temp(frame, depth + 3),
+        _temp(frame, depth + 4),
     )
-    sub = depth + OWN_SUBSCRIPT + 1
-    lines = [f"# line {_line_no(node)}: a[lo:hi] (defaults 0/len, clamped like CPython)"]
+    sub = depth + OWN_SUBSCRIPT + 2
+    lines = [f"# line {_line_no(node)}: a[lo:hi:step] (None defaults, stride loop like CPython)"]
     lines += _emit_expr(node.value, frame, sub)
     lines.append(f"mov {t_base}, rax  # park the owned container")
     if node.slice.lower is not None:
         lines += _emit_expr(node.slice.lower, frame, sub)
     else:
         lines += [
-            "# omitted lo means 0: box a fresh zero",
-            "movabs rdi, 0  # arg = raw 0 (not a pointer yet)",
-            f"call {RUNTIME_INT_NEW}  # rax = new owned int box",
+            f"lea rax, {SINGLETON_NONE}[rip]  # omitted lo with a step means None (runtime picks the default)",
+            "mov rdi, rax  # arg = None singleton (helper borrows it)",
+            f"call {RUNTIME_INCREF}  # own a shared ref; no-op inside, kept for uniformity",
         ]
-    lines.append(f"mov {t_lo}, rax  # park the owned lo bound")
+    lines.append(f"mov {t_lo}, rax  # park the owned lo bound (or None)")
     if node.slice.upper is not None:
         lines += _emit_expr(node.slice.upper, frame, sub)
     else:
         lines += [
-            f"mov rdi, {t_base}  # arg = container (helper borrows it)",
-            f"call {RUNTIME_OBJ_LEN}  # rax = new owned length: omitted hi means len(a)",
+            f"lea rax, {SINGLETON_NONE}[rip]  # omitted hi with a step means None (runtime picks the default)",
+            "mov rdi, rax  # arg = None singleton (helper borrows it)",
+            f"call {RUNTIME_INCREF}  # own a shared ref; no-op inside, kept for uniformity",
         ]
+    lines.append(f"mov {t_hi}, rax  # park the owned hi bound (or None)")
+    lines += _emit_expr(node.slice.step, frame, sub)
     lines += [
-        f"mov {t_hi}, rax  # park the owned hi bound",
+        f"mov {t_step}, rax  # park the owned step",
         f"mov rdi, {t_base}  # arg1 = container (helper borrows it)",
-        f"mov rsi, {t_lo}  # arg2 = lo (helper borrows it)",
-        f"mov rdx, {t_hi}  # arg3 = hi (helper borrows it)",
-        f"call {RUNTIME_OBJ_SLICE}  # new owned slice; bounds clamped inside",
+        f"mov rsi, {t_lo}  # arg2 = lo or None (helper borrows it)",
+        f"mov rdx, {t_hi}  # arg3 = hi or None (helper borrows it)",
+        f"mov rcx, {t_step}  # arg4 = step (helper borrows it)",
+        f"call {RUNTIME_OBJ_SLICE_STEP}  # new owned slice; stride loop with CPython clamping",
         f"mov {t_result}, rax  # park the owned result across the cleanup calls",
         f"mov rdi, {t_base}  # release the container",
         f"call {RUNTIME_DECREF}  # (container temps die; the original lives in its slot)",
         f"mov rdi, {t_lo}  # release the lo bound",
         f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
         f"mov rdi, {t_hi}  # release the hi bound",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_step}  # release the step",
         f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
         f"mov rax, {t_result}  # rax = owned slice for our caller",
     ]
