@@ -215,6 +215,11 @@ def run_elf(elf_path: Path, argv: list[str] | None = None) -> tuple[bytes, bytes
 # Calls the frontend refuses to compile (``read_file``/``write_file``/
 # ``append_file``/``argv`` have no CPython builtin), detected so the oracle can shim them in.
 SHIM_CALL_RE = re.compile(r"\b(argv|read_file|write_file|append_file)\s*\(")
+# Relative imports (``from . import m``) only resolve inside a package,
+# which a script run as ``__main__`` never is, so the oracle execs those
+# files with a synthetic package rooted at the corpus directory (see
+# ``PKG_DRIVER``). A comment or string mentioning one shims harmlessly.
+RELATIVE_IMPORT_RE = re.compile(r"^\s*from\s+\.+", re.MULTILINE)
 
 # Driver for corpus files needing the shim: resets ``sys.argv`` to the
 # source plus extras (``-c`` would otherwise leave ``-c`` at [0]), then
@@ -247,6 +252,53 @@ def needs_shim(source: Path) -> bool:
     return bool(SHIM_CALL_RE.search(source.read_text(encoding="utf-8")))
 
 
+# Driver for corpus files with relative imports: like ``SHIM_DRIVER``,
+# but the entry runs as ``__main__`` of a synthetic nested package
+# (``aython_rel_gp.aython_rel_pkg`` rooted at the corpus directory with
+# its parent above it, from ``sys.argv[1]``/``sys.argv[2]``), so
+# ``from . import m`` resolves to the sibling ``m.py`` the ELF flattens
+# and ``from ..m import f`` walks up one directory — the same rule on
+# both sides. The helper keeps its file basename out of the picture: it
+# loads as ``...aython_rel_pkg.<base>``, so corpus checks only assert
+# the ``__name__ == "__main__"`` guard outcome, never the helper's
+# name. ``sys.path`` gains the corpus directory too, so a helper's
+# absolute sibling imports resolve exactly like the script-directory
+# rule.
+PKG_DRIVER = (
+    "import sys,builtins,types;"
+    "_pkgdir=sys.argv[1];"
+    "_parentdir=sys.argv[2];"
+    "sys.argv=[sys.argv[3]]+sys.argv[4:];"
+    "sys.path.insert(0,_parentdir);"
+    "sys.path.insert(0,_pkgdir);"
+    "_gp='aython_rel_gp';"
+    "_gpm=types.ModuleType(_gp);_gpm.__path__=[_parentdir];sys.modules[_gp]=_gpm;"
+    "_pkg='aython_rel_gp.aython_rel_pkg';"
+    "_mod=types.ModuleType(_pkg);_mod.__path__=[_pkgdir];sys.modules[_pkg]=_mod;"
+    "builtins.argv=lambda: list(sys.argv);"
+    "builtins.read_file=lambda p: open(p).read();"
+    "builtins.write_file=lambda p,d: open(p,'w').write(d);"
+    "builtins.append_file=lambda p,d: open(p,'a').write(d);"
+    "_src=sys.argv[0];"
+    "_g={'__name__':'__main__','__package__':_pkg,'__file__':_src};"
+    "exec(compile(open(_src,encoding='utf-8').read(),_src,'exec'),_g)"
+)
+
+
+def needs_package_shim(source: Path) -> bool:
+    """Decide whether the CPython oracle needs the package shim.
+
+    Args:
+        source: Program ``.py`` file to inspect.
+
+    Returns:
+        True when the text holds a relative ``from`` import, which only
+        resolves inside a package (a comment or string mentioning one
+        shims harmlessly: the driver matches direct execution otherwise).
+    """
+    return bool(RELATIVE_IMPORT_RE.search(source.read_text(encoding="utf-8")))
+
+
 def run_cpython(source: Path, argv: list[str] | None = None) -> tuple[bytes, bytes, int, bool]:
     """Execute a corpus file under CPython as the oracle.
 
@@ -258,6 +310,11 @@ def run_cpython(source: Path, argv: list[str] | None = None) -> tuple[bytes, byt
         ``(stdout, stderr, returncode, timed_out)`` as byte strings.
     """
     extra = list(argv or [])
+    if needs_package_shim(source):
+        resolved = source.resolve()
+        pkgdir = str(resolved.parent)
+        parentdir = str(resolved.parent.parent)
+        return run_capture([CPYTHON_CMD, "-c", PKG_DRIVER, pkgdir, parentdir, str(source)] + extra, CPYTHON_TIMEOUT_S)
     if extra or needs_shim(source):
         return run_capture([CPYTHON_CMD, "-c", SHIM_DRIVER, str(source)] + extra, CPYTHON_TIMEOUT_S)
     return run_capture([CPYTHON_CMD, str(source)], CPYTHON_TIMEOUT_S)

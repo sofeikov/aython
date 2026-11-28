@@ -972,6 +972,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # Aux op ids: binop 1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 10** 11<< 12>>;
 # unary 1- 2not 3~; boolop 1and
 # 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; aug 1+= 2-= 3*= 4**=.
+# from: aux is the leading-dot count (0 for absolute imports, 1 for
+# "from .", 2 for "from .."); a missing module ("from . import m")
+# spells an empty NAME leaf, so the module slot stays in place.
 .Pparse:  # tokens complete: parse the array, print the sexp, exit
     mov rax, [rip + tok_base]  # rax = first token
     mov rdi, rax  # rdi = parse cursor starts at the array
@@ -6168,7 +6171,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     xor r15d, r15d  # r15d = 0: plain import (star is junk here)
     lea rbx, [rdi + 32]  # rbx = cursor past "import"
     jmp .Pial_loop  # parse the alias list
-.Pfrom:  # "from" at rdi: a plain module plus plain import names
+.Pfrom:  # "from" at rdi: leading dots, a plain module, plain import names
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
     push rbx  # rbx keeps the cursor
@@ -6178,14 +6181,41 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Ptmp_mark  # rax = temp depth for the module plus aliases
     mov r13, rax  # r13 = mark for the collected pointers
     mov r15d, 1  # r15d = 1: from-import (star is refused here)
+    xor r10d, r10d  # r10d = level: leading-dot count (leaf calls only below, so it survives the alias loop)
     lea rbx, [rdi + 32]  # rbx = cursor past "from"
-    cmp qword ptr [rbx], 4  # OP kind (a leading dot)?
-    jne .Pf_modname  # no: a module name must follow
+.Pf_dots:  # one leading dot per pass
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pf_maybeimport  # no: the module (or junk) follows
     cmp qword ptr [rbx + 16], 1  # single-byte operator?
-    jne .Pf_modname  # no: a module name must follow
+    jne .Pf_maybeimport  # no: the module (or junk) follows
     mov rax, [rbx + 24]  # rax = operator text pointer
-    cmp byte ptr [rax], 0x2e  # "." dot (relative import)?
-    je .Pial_unsup  # yes: relative imports are refused
+    cmp byte ptr [rax], 0x2e  # "." dot?
+    jne .Pf_maybeimport  # no: the module (or junk) follows
+    inc r10d  # one more level
+    add rbx, 32  # rbx = cursor past the dot
+    jmp .Pf_dots  # check for another dot
+.Pf_maybeimport:  # dots done: "import" here means the module is absent
+    cmp qword ptr [rbx], 1  # NAME kind?
+    jne .Pf_modname  # no: a module name (or junk) follows
+    test r10d, r10d  # any dots?
+    jz .Pf_modname  # no: "import" here names the module (junk caught later)
+    mov rdi, rbx  # rdi = candidate token
+    lea rsi, [rip + k_import]  # compare against "import"
+    mov edx, 6  # six bytes
+    call .Ptok_is  # rax = 1 for the keyword (r10/rbx survive: only r8 dies besides inputs)
+    test eax, eax  # "import"?
+    jz .Pf_modname  # no: a module name (or junk) follows
+    mov esi, [rbx + 8]  # esi = "import" line for the empty module leaf
+    mov rdi, 14  # rdi = tag NAME
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (pointer, length)
+    call .Palloc  # rax = empty NAME node (r10/rbx survive: only rdi/rsi/rdx/rcx/r8/r9 die)
+    lea rcx, [rip + k_import]  # rcx = valid text pointer (length 0 prints nothing)
+    mov [rax + 24], rcx  # child 0 = text pointer
+    mov qword ptr [rax + 32], 0  # child 1 = zero text length, spelling "(name )"
+    mov rdi, rax  # rdi = empty module leaf to collect
+    call .Ptmp_push  # stash it as the first FROM child
+    jmp .Pf_keyword  # the "import" keyword follows
 .Pf_modname:  # module name at rbx
     cmp qword ptr [rbx], 1  # NAME kind?
     jne .Pial_bad  # no: junk where the module goes
@@ -6274,7 +6304,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov rax, [rbx + 24]  # rax = operator text pointer
     mov al, [rax]  # al = the operator byte
     cmp al, 0x2e  # "." dot?
-    je .Pial_unsup  # yes: dotted or relative imports are refused
+    je .Pial_unsup  # yes: dotted names are refused
     cmp al, 0x2a  # "*" star?
     jne .Pial_bad  # no: junk where the alias goes
     test r15d, r15d  # from-import mode?
@@ -6295,7 +6325,13 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 .Pial_is_import:  # plain-import mode: an IMPORT node
     mov rdi, 48  # rdi = tag IMPORT
 .Pial_alloc:  # rdi = tag, rsi = line, r14 = count
+    test r15d, r15d  # from-import mode?
+    jz .Pial_noaux  # no: an IMPORT node, aux stays 0
+    mov edx, r10d  # yes: aux keeps the dot level (r10d survives the alias loop)
+    jmp .Pial_aux  # share the allocation
+.Pial_noaux:  # plain-import aux
     xor edx, edx  # rdx = aux 0
+.Pial_aux:  # aux ready in edx
     mov rcx, r14  # rcx = child count
     call .Palloc  # rax = node (clobbers rdi/rsi/rdx/rcx only)
     mov r15, rax  # r15 keeps the node across .Ptmp_get calls
@@ -7670,9 +7706,32 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
     jmp .Pprint_out  # done with this node
-.Ppr_from:  # "(from (name MOD) ALIAS...)"
+.Ppr_from:  # "(from LEVEL (name MOD) ALIAS...)"
     lea rsi, [rip + s_from]  # "(from" head
     call .Pemit_c  # write the head
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    mov rax, [rbx + 8]  # rax = info word
+    shr rax, 32  # rax = dot level
+    lea rsi, [rip + numbuf + 32]  # rsi = scratch end, digits grow down
+    mov rcx, 10  # rcx = decimal divisor
+    test rax, rax  # level zero?
+    jnz .Pfr_loop  # no: divide out the digits
+    dec rsi  # yes: the single digit 0
+    mov byte ptr [rsi], 0x30  # spell zero
+    jmp .Pfr_done  # print the one byte
+.Pfr_loop:  # peel one decimal digit per pass
+    xor edx, edx  # clear the high half for div
+    div rcx  # rax = quotient, rdx = digit
+    add dl, 0x30  # digit to ASCII
+    dec rsi  # grow down one byte
+    mov [rsi], dl  # store the digit
+    test rax, rax  # quotient exhausted?
+    jnz .Pfr_loop  # no: peel the next digit
+.Pfr_done:  # rsi points at the first digit
+    lea rdx, [rip + numbuf + 32]  # rdx = scratch end
+    sub rdx, rsi  # rdx = digit count
+    call .Pemit  # write the digits (rbx survives: write_all spares it)
     xor r13d, r13d  # r13 = first child index
     mov r14, [rbx + 16]  # r14 = child count
     call .Ppr_kids  # print " <child>" for each child

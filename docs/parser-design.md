@@ -68,9 +68,12 @@ and indentation are suppressed inside `([{` brackets, like CPython.
    `from m import f [, g [as h]]` parse in `parse.s` (new `.Pimport`
    and `.Pfrom` over the shared alias loop, new node tags 47 `AS`,
    48 `IMPORT`, 49 `FROM`) and print as `(import <alias> ...)` and
-   `(from (name <mod>) <alias> ...)` with aliases as `(name X)` or
-   `(as X Y)`, byte-identical to the `sexpdump.py` reference. Dotted
-   modules, relative imports, and star imports refuse `unsupported` on
+   `(from <level> (<mod>) <alias> ...)` with aliases as `(name X)` or
+   `(as X Y)`, byte-identical to the `sexpdump.py` reference. The
+   level is the leading-dot count (0 for absolute imports); a missing
+   module (`from . import m`, level 1) spells an empty `(name )` child
+   so the module slot stays in place. Dotted modules (including dotted
+   parts after relative dots) and star imports refuse `unsupported` on
    both sides; parenthesized name lists refuse `bad token` on both
    sides; every other malformed shape refuses `bad token` on both
    sides. The emitter refuses the new nodes like every other
@@ -205,16 +208,29 @@ function bodies, where the frontend later refuses them as
 module-level-only). `.Pimport` and `.Pfrom` share one alias loop over
 the temp stack: each alias is a `NAME` leaf or an `AS` node (tag 47)
 wrapping the module and local leaves, collected into an `IMPORT`
-node (tag 48) or a `FROM` node (tag 49, module leaf first). Dotted
-modules, relative imports, and star imports refuse `unsupported` at
-the offending token; parenthesized name lists and every other
-malformed shape refuse `bad token`. The reference mirrors each rule
-(including the segment scan that keeps parenthesized lists a `bad
-token` refusal), so the sexp gate holds on importing corpus files.
-The tree printer spells the new nodes with the generic head-plus-kids
-shape (`(import` / `(from`, `(as` spelled from the two leaf texts),
-and the emitter refuses them like every other non-straight-line
-shape, so `emitdiff.sh` still passes unmodified.
+node (tag 48) or a `FROM` node (tag 49, module leaf first). `.Pfrom`
+counts the leading dots into the `FROM` aux word (the level: 0 for
+absolute imports, 1 for `from .`, 2 for `from ..`); `import` right
+after the dots means the module is absent (`from . import m`), spelled
+as an empty `(name )` leaf, while a `NAME` there is the module (a dot
+after it is a dotted module, refused). Dotted modules (including
+dotted parts after relative dots) and star imports refuse
+`unsupported` at the offending token; parenthesized name lists and
+every other malformed shape refuse `bad token`. The reference mirrors
+each rule (including the segment scan that keeps parenthesized lists
+a `bad token` refusal), so the sexp gate holds on importing corpus
+files, relative ones included. The tree printer spells the new nodes
+with the generic head-plus-kids shape (`(import` / `(from <level>`,
+`(as` spelled from the two leaf texts), and the emitter refuses them
+like every other non-straight-line shape, so `emitdiff.sh` still
+passes unmodified.
+
+What changed in the building: the plan spelled relative imports
+refused, but the frontend slice needed them, so `FROM` carries the dot
+level in aux (absolute imports spell `(from 0 ...)` too — both sides
+moved together, keeping the gate at zero mismatch) and the frontend
+refuses only what packages would need (level 3+ as above the
+top-level package, dotted parts after the dots).
 
 ## Conventions (track-wide)
 
