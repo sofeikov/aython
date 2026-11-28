@@ -54,6 +54,12 @@ OBJ_SUFFIX = ".o"
 ELF_SUFFIX = ".elf"
 RUNTIME_SRC_NAME = "runtime.s"
 RUNTIME_OBJ_NAME = "runtime.o"
+# Leak-probe harness entry symbol and artifact suffixes.
+LEAK_ENTRY = "leak_start"
+LEAK_ASM_SUFFIX = ".leak.s"
+LEAK_OBJ_SUFFIX = ".leak.o"
+LEAK_ELF_SUFFIX = ".leak.elf"
+LEAK_ARENA_BYTES = 67108864
 # Exit codes.
 EXIT_OK = 0
 
@@ -412,3 +418,127 @@ def check_many(paths: list[Path], runtime_src: Path) -> list[CheckResult]:
         One verdict per input file, in input order.
     """
     return [check_file(path, runtime_src) for path in paths]
+
+
+# Leak-probe harness: mmaps the 64 MiB arena like ``_start`` does, calls
+# the generated ``main_main`` twice in one process, and exits 0 only
+# when the second run moves the bump pointer by zero. A missing decref
+# would strand a header outside the free lists, forcing the rerun to
+# bump fresh bytes and tripping the ``leak:`` message. Probe programs
+# must stay header-only (big-int arithmetic, ``print``): item, byte,
+# and entry buffers leak by design, so any container use grows the bump
+# on purpose and fails this probe. ``{arena}`` is filled in from
+# ``LEAK_ARENA_BYTES`` so the probe and the runtime cannot drift apart.
+LEAK_HARNESS_ASM = """\
+.intel_syntax noprefix  # numbers/names need no % or $ below
+.text  # one entry point plus two message exits, no libc involved
+.globl leak_start  # the linker enters here (-e leak_start), not _start
+.type leak_start, @function  # marks it as code (not data) for the linker
+.p2align 4  # align the entry to 16 bytes for efficient fetching
+leak_start:  # entry: arena setup, two main_main calls, flatness assert
+    and rsp, -16  # align the stack: main_main expects call alignment
+    xor edi, edi  # mmap hint address 0 lets the kernel choose
+    mov rsi, {arena}  # ask for the arena, same size as the runtime
+    mov edx, 3  # prot read plus write
+    mov r10d, 0x22  # private anonymous memory, no file behind it
+    mov r8, -1  # no file descriptor for anonymous mmap
+    xor r9d, r9d  # offset 0
+    mov eax, 9  # syscall 9 is mmap
+    syscall  # trap to the kernel to reserve the arena
+    cmp rax, -4095  # check for error return near minus 1
+    jae leak_nomem  # mmap failed: spell it, exit 1
+    mov [rip + arena_base], rax  # remember the arena start (runtime bss)
+    mov [rip + arena_ptr], rax  # bump pointer starts empty at base
+    add rax, {arena}  # compute the arena end as base plus size
+    mov [rip + arena_end], rax  # remember the arena limit (runtime bss)
+    call main_main  # first run: headers bump, then recycle on return
+    call arena_used  # rax = arena bytes consumed by the first run
+    mov [rip + used1], rax  # park run-1 usage (rbx may not survive calls)
+    call main_main  # second run: free-list reuse must bump nothing
+    call arena_used  # rax = arena bytes consumed after both runs
+    cmp rax, [rip + used1]  # second run moved the bump pointer?
+    jne leak_grew  # yes: a header stranded outside the free lists
+    xor edi, edi  # exit status 0: arena flat across reruns
+    mov eax, 60  # syscall 60 is exit
+    syscall  # leave, kernel never returns
+    ud2  # crash if exit ever returned
+leak_grew:  # the rerun consumed fresh arena: a leak by the probe's rule
+    mov rdi, 2  # stderr fd
+    lea rsi, [rip + leak_msg]  # pointer to leak message bytes
+    mov rdx, leak_msg_end - leak_msg  # leak message byte count
+    mov eax, 1  # syscall 1 is write
+    syscall  # tell the user, errors ignored here
+    mov edi, 1  # exit status 1: failure
+    mov eax, 60  # syscall 60 is exit
+    syscall  # leave, kernel never returns
+    ud2  # crash if exit ever returned
+leak_nomem:  # mmap itself failed: no arena to probe
+    mov rdi, 2  # stderr fd
+    lea rsi, [rip + leak_nomem_msg]  # pointer to no-arena message bytes
+    mov rdx, leak_nomem_msg_end - leak_nomem_msg  # message byte count
+    mov eax, 1  # syscall 1 is write
+    syscall  # tell the user, errors ignored here
+    mov edi, 1  # exit status 1: failure
+    mov eax, 60  # syscall 60 is exit
+    syscall  # leave, kernel never returns
+    ud2  # crash if exit ever returned
+.section .rodata  # read-only message bytes
+leak_msg:  # printed when the rerun grows the arena
+    .ascii "leak: arena grew across reruns\\n"  # exact stderr bytes
+leak_msg_end:  # marker for end of leak bytes
+leak_nomem_msg:  # printed when the arena mmap fails
+    .ascii "leak: no arena\\n"  # exact stderr bytes
+leak_nomem_msg_end:  # marker for end of no-arena bytes
+.section .bss  # zeroed writable section for the saved usage
+used1:  # arena bytes consumed after the first run
+    .skip 8  # reserve 8 bytes for the run-1 usage
+.section .note.GNU-stack,"",@progbits  # mark stack non-executable for safety
+"""
+
+
+def leak_check(source: Path, runtime_src: Path) -> CheckResult:
+    """Assert a program leaves the arena flat across back-to-back runs.
+
+    Builds ``source`` to its ``main_main`` object, links it with the
+    runtime and the double-call harness above, then runs the result:
+    exit 0 plus silence means the rerun bumped zero fresh bytes (every
+    header recycled through the free lists). Only header-only programs
+    qualify — anything allocating item, byte, or entry buffers fails by
+    design, since those buffers are never reused.
+
+    Args:
+        source: Probe ``.py`` file; ``.leak.*`` artifacts land beside it.
+        runtime_src: Path to ``runtime.s`` providing the arena helpers.
+
+    Returns:
+        The verdict with the flatness evidence, or the build/run
+        failure that stopped the probe.
+    """
+    try:
+        elf_path = build_program(source, runtime_src)
+    except frontend.FrontendError as exc:
+        return CheckResult(source.name, "leak", False, f"frontend refused probe case: {exc}")
+    except subprocess.CalledProcessError as exc:
+        return CheckResult(source.name, "leak", False, f"toolchain failed: {exc}")
+    harness_asm = source.with_suffix(LEAK_ASM_SUFFIX)
+    harness_obj = source.with_suffix(LEAK_OBJ_SUFFIX)
+    harness_elf = source.with_suffix(LEAK_ELF_SUFFIX)
+    try:
+        harness_asm.write_text(LEAK_HARNESS_ASM.format(arena=LEAK_ARENA_BYTES), encoding="utf-8")
+        subprocess.run([ASSEMBLER_CMD, "-o", str(harness_obj), str(harness_asm)], check=True)
+        prog_obj = elf_path.with_suffix(OBJ_SUFFIX)
+        runtime_obj = elf_path.parent / RUNTIME_OBJ_NAME
+        subprocess.run(
+            [LINKER_CMD, "-o", str(harness_elf), str(prog_obj), str(runtime_obj), str(harness_obj), "-e", LEAK_ENTRY],
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        return CheckResult(source.name, "leak", False, f"probe toolchain failed: {exc}")
+    out, err, rc, timed_out = run_capture([str(harness_elf)], ELF_TIMEOUT_S)
+    _ = out
+    if timed_out:
+        return CheckResult(source.name, "leak", False, "probe ELF timed out")
+    if rc != EXIT_OK:
+        text = err.decode("utf-8", errors="replace").strip()
+        return CheckResult(source.name, "leak", False, f"probe failed: {text}")
+    return CheckResult(source.name, "leak", True, "arena flat across reruns")

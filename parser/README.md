@@ -1,7 +1,13 @@
-# Parser track (self-hosted reader)
+# Parser track (self-hosted reader + tokenizer)
 
 Slice 1 of `docs/parser-design.md`: `dump.s` copies a file to stdout
 with raw syscalls only — the I/O half the future tokenizer needs.
+
+Slice 2: `tok.s` reads the file into a 64 MiB arena, tokenizes the MVP
+subset (`NAME`, `INT`, `STR` in either quote style, punctuation,
+`NEWLINE`/`INDENT`/`DEDENT`/`EOF`) into a bump-allocated array, and
+replays it one token per line. The first bad byte aborts with
+`parser: <what> (line N)` on stderr and exit 1.
 
 ```bash
 as -o dump.o dump.s && ld -o dump.elf dump.o -e _start
@@ -10,6 +16,16 @@ seq 1 3000 > /tmp/big.txt && ./dump.elf /tmp/big.txt | diff - /tmp/big.txt && ec
 ./dump.elf /nonexistent; echo "exit=$? (want 1)"
 ./dump.elf; echo "exit=$? (want 1)"
 rm -f dump.o dump.elf
+
+as -o tok.o tok.s && ld -o tok.elf tok.o -e _start
+for f in ../tests/mvp/*.py; do
+  uv run aython tokdump "$f" > /tmp/ref.out
+  ./tok.elf "$f" > /tmp/got.out
+  diff /tmp/ref.out /tmp/got.out || echo "DIFF in $f"
+done && echo TOKENS-IDENTICAL
+./tok.elf /nonexistent; echo "exit=$? (want 1)"
+printf 'x = 1\n\x01\n' > /tmp/bad.py && ./tok.elf /tmp/bad.py; echo "exit=$? (want 1)"
+rm -f tok.o tok.elf
 ```
 
 Errors print one `parser: ...` line to stderr and exit 1, matching the

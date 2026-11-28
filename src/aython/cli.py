@@ -10,6 +10,7 @@ import typer
 from . import judge
 from . import bench as bench_mod
 from . import fuzz as fuzz_mod
+from . import tokdump as tokdump_mod
 
 log = logging.getLogger("aython")
 
@@ -83,13 +84,22 @@ def run(
 def check(
     files: list[Path] = typer.Argument(..., help="Corpus .py files to check."),
     runtime: Path | None = typer.Option(None, help="Path to runtime.s (default: beside program or cwd)."),
+    leak: bool = typer.Option(False, help="Also run the arena-flatness probe on each file (header-only programs only)."),
     verbose: bool = typer.Option(False, help="Debug logging."),
 ) -> None:
     """Differential-check corpus files against their ``# mvp:`` markers.
 
+    With ``--leak``, each file additionally runs the double-call probe
+    (``judge.leak_check``): the program body executes twice in one
+    process and the second run must bump zero fresh arena bytes. Only
+    header-only programs qualify — anything allocating item, byte, or
+    entry buffers fails by design, since those buffers are never
+    reused; in practice pass ``tests/mvp/pass_leak*.py`` files.
+
     Args:
         files: Corpus files, each checked per its marker.
         runtime: Optional explicit ``runtime.s`` location.
+        leak: Run the arena-flatness probe on each file too.
         verbose: Enable debug logging.
 
     Returns:
@@ -102,6 +112,8 @@ def check(
         log.error("%s", exc)
         raise typer.Exit(EXIT_FAIL) from exc
     results = judge.check_many(list(files), runtime_src)
+    if leak:
+        results.extend(judge.leak_check(path, runtime_src) for path in files)
     failures = 0
     for result in results:
         if result.ok:
@@ -145,6 +157,36 @@ def fuzz(
         log.error("%s", exc)
         raise typer.Exit(EXIT_FAIL) from exc
     raise typer.Exit(fuzz_mod.fuzz(count, seed, out, runtime_src))
+
+
+@app.command()
+def tokdump(
+    source: Path = typer.Argument(..., help="Program .py file to tokenize."),
+    verbose: bool = typer.Option(False, help="Debug logging."),
+) -> None:
+    """Print the reference token lines for ``source``, one per line.
+
+    This is the oracle for ``parser/tok.s``: the CI diff compares this
+    output byte-for-byte against the assembly tokenizer. Tokenizer
+    refusals exit 1 after one ``parser: ...`` stderr line, matching the
+    runtime's error policy.
+
+    Args:
+        source: Program file to tokenize.
+        verbose: Enable debug logging.
+
+    Returns:
+        Nothing; exits 1 on tokenizer errors.
+    """
+    configure_logging(verbose)
+    try:
+        lines = tokdump_mod.dump_path(source)
+    except tokdump_mod.TokError as exc:
+        sys.stderr.write(str(exc) + "\n")
+        raise typer.Exit(EXIT_FAIL) from exc
+    for line in lines:
+        sys.stdout.write(line + "\n")
+    raise typer.Exit(EXIT_OK)
 
 
 @app.command()

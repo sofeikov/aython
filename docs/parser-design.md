@@ -30,9 +30,21 @@ that dumps `ast` the same way.
    `open`/`read`/`write`/`close`/`exit` and copies it to stdout.
    No arena, no parsing — it proves the syscall half (fd handling,
    chunk loop, partial writes, error exits) in project style.
-2. **Tokenizer.** Bytes to tokens (`NAME`, `INT`, `STR`, punctuation,
-   newlines/indent) in a bump-allocated token array. Tested by dumping
-   tokens for every corpus file and diffing against a Python reference.
+2. **Tokenizer (done).** `parser/tok.s` reads the file into the tail
+   of a fresh 64 MiB `mmap` arena, scans bytes to a bump-allocated
+   array of 32-byte tokens (`NAME`, `INT`, `STR`, punctuation,
+   `NEWLINE`/`INDENT`/`DEDENT`, `EOF`), then replays the array one
+   line per token. Tested by dumping tokens for every corpus file and
+   diffing against the `aython tokdump` Python reference, which
+   implements the same rules and the same `parser: ... (line N)`
+   errors.
+
+What changed in the building: the plan said single-quoted `STR`,
+but the corpus spells strings double-quoted, so both quote styles
+tokenize to the same `STR` contents. Punctuation covers the whole
+refusal corpus too (`/`, f-string braces, `@`), not just the MVP
+operators, so every `tests/mvp/*.py` file dumps cleanly. Newlines
+and indentation are suppressed inside `([{` brackets, like CPython.
 3. **Parser.** Recursive descent over the token array, one function per
    grammar rule, building arena nodes. Tested by sexp-diffing the corpus
    against the Python reference.
@@ -45,7 +57,8 @@ that dumps `ast` the same way.
   `.globl` + `.type` + `.p2align 4`, local `.L` labels, callee-saved
   discipline, `#` comments, `.note.GNU-stack`.
 - Same error policy: one `parser: <what>\n` line on stderr, exit 1.
-  No tracebacks, matching the runtime.
+  No tracebacks, matching the runtime. Tokenizer errors append the
+  line number (`parser: bad byte (line 3)`); the first bad byte wins.
 - Buffers live in `.bss` until the arena exists; the tokenizer takes
   the arena with it (slice 2 wires `mmap`, same 64 MiB size).
 - Every slice ships its check in `.github/workflows/ci.yml` next to
