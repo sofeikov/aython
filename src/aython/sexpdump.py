@@ -51,13 +51,15 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     ...)`` leaves (``(tuple)`` when empty), mirroring expression tuples.
     (raise <Kind>)  (raise <Kind> <args>)
     (import <alias> ...)         alias: (name <mod>) | (as <mod> <local>)
-    (from (name <mod>) <alias> ...)   alias: (name <f>) | (as <f> <local>)
+    (from <level> (<mod>) <alias> ...)   level: leading-dot count (0 for
+        absolute imports); (<mod>) is (name <mod>), or (name ) when the
+        module is absent (``from . import m``); alias: (name <f>) | (as <f> <local>)
 
-    Dotted module names (``import a.b``), relative imports (``from .
-    import x``), and star imports (``from m import *``) are refused on
-    both sides with ``unsupported``; parenthesized name lists
-    (``from m import (a, b)``) are refused on both sides with ``bad
-    token``. The sexp spells only plain single-name imports.
+    Dotted module names (``import a.b``, ``from .pkg.mod import x``) and
+    star imports (``from m import *``) are refused on both sides with
+    ``unsupported``; parenthesized name lists (``from m import (a, b)``)
+    are refused on both sides with ``bad token``. The sexp spells the
+    level of plain relative imports (``from .`` is 1, ``from ..`` is 2).
 
     (num <digits>)  (float <text>)  (str "<escaped>")
     (name <id>)  (bool True|False)  (none)
@@ -634,27 +636,33 @@ class _Dumper:
         return f"(import {' '.join(parts)})"
 
     def _from(self, node: ast.ImportFrom) -> str:
-        """Render a ``from m import f [as g]`` statement.
+        """Render a ``from m import f [as g]`` statement with its level.
+
+        Level 0 is an absolute import; level 1+ counts the leading dots
+        (``from .`` is 1, ``from ..`` is 2). A missing module (``from .
+        import m``) spells an empty ``(name )`` child, so the module slot
+        stays in place and the aliases after it stay unambiguous.
 
         Args:
             node: The ``ImportFrom`` node with a plain module and names.
 
         Returns:
-            The ``(from (name <mod>) ...)`` sexp with one child per name.
+            The ``(from <level> (<mod>) ...)`` sexp with one child per name.
 
         Raises:
-            SexpError: On relative imports, dotted modules, star
-                imports, dotted names (``unsupported``), or
-                parenthesized lists (``bad token``).
+            SexpError: On dotted modules, star imports, dotted names
+                (``unsupported``), or parenthesized lists (``bad token``).
         """
         line = node.lineno
-        if node.level != 0 or node.module is None:
-            raise _unsupported(line)
-        if "." in node.module:
+        level = node.level
+        if node.module is not None and "." in node.module:
             raise _unsupported(line)
         if "(" in self._segment(node):
             raise _bad_token(line)
-        parts = [f"(name {node.module})"]
+        if node.module is None:
+            parts = ["(name )"]
+        else:
+            parts = [f"(name {node.module})"]
         for alias in node.names:
             if alias.name == "*":
                 raise _unsupported(line)
@@ -664,7 +672,7 @@ class _Dumper:
                 parts.append(f"(as {alias.name} {alias.asname})")
             else:
                 parts.append(f"(name {alias.name})")
-        return f"(from {' '.join(parts)})"
+        return f"(from {level} {' '.join(parts)})"
 
     def _delete(self, node: ast.Delete) -> str:
         """Render ``del d[k]`` (single index only).

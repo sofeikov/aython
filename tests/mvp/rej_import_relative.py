@@ -1,3 +1,3 @@
-# mvp: reject:relative import
-from . import something
+# mvp: reject:relative import above top-level package
+from ...missing import x
 print(1)
