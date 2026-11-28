@@ -1155,10 +1155,19 @@ str_substr:  # rdi = borrowed str, rsi/rdx = lo/hi ints (borrowed) -> new owned 
     lea rcx, [rip + type_int]  # int tag
     mov rax, [r12 + 8]  # rax = lo tag at offset 8
     cmp rax, rcx  # compare lo tag against int
+    je str_substr_lo_ok_tag  # plain int bound, read its value below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare lo tag against bool
     jne abort_type  # non-int bounds are a TypeError, like CPython
+str_substr_lo_ok_tag:  # lo is int-like
     mov rax, [r13 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
     cmp rax, rcx  # compare hi tag against int
+    je str_substr_bounds_ok  # plain int bound, read values below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare hi tag against bool
     jne abort_type  # non-int bounds are a TypeError, like CPython
+str_substr_bounds_ok:  # both bounds are int-like
     mov r14, [r12 + 16]  # r14 = raw lo value
     mov r15, [r13 + 16]  # r15 = raw hi value
     mov rax, [rbx + 16]  # rax = string length for clamping
@@ -1231,10 +1240,17 @@ str_index:  # rdi = borrowed str, rsi = borrowed int -> new owned 1-char str
     lea rcx, [rip + type_int]  # int tag
     mov rax, [r12 + 8]  # rax = index tag at offset 8
     cmp rax, rcx  # compare index tag against int
+    je str_index_have  # plain int index, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare index tag against bool
     jne abort_type  # non-int indices are a TypeError, like CPython
+str_index_have:  # index is int-like
     mov rax, [r12 + 16]  # rax = raw index value
-    test rax, rax  # negative indices abort (MVP rule, like lists)
-    js abort_index  # negative index is an IndexError here
+    test rax, rax  # negative counts from the end, like CPython
+    jns str_index_bound  # non-negative needs no shift
+    add rax, [rbx + 16]  # idx += len
+    js abort_index  # still negative is an IndexError
+str_index_bound:  # rax = adjusted index
     cmp rax, [rbx + 16]  # compare index against length
     jae abort_index  # past-the-end is an IndexError
     mov r13, rax  # r13 keeps validated index across the call
@@ -2311,14 +2327,21 @@ obj_getitem:  # rdi = borrowed container, rsi = borrowed index/key
     cmp rax, rcx  # compare tag against range
     je obj_getitem_range  # ranges compute start + i*step
     jmp abort_type  # ints/bools/None are not subscriptable, like CPython
-obj_getitem_list:  # list path: int index, 0 <= i < len
+obj_getitem_list:  # list path: int-like index, negative counts from the end
     lea rcx, [rip + type_int]  # int tag
     mov rax, [r12 + 8]  # rax = index tag at offset 8
     cmp rax, rcx  # compare index tag against int
+    je obj_getitem_list_have  # plain int index, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare index tag against bool
     jne abort_type  # non-int list indices are a TypeError, like CPython
+obj_getitem_list_have:  # index is int-like
     mov rax, [r12 + 16]  # rax = raw index value
-    test rax, rax  # negative indices abort (MVP rule, unlike CPython)
-    js abort_index  # negative index is an IndexError here
+    test rax, rax  # negative counts from the end, like CPython
+    jns obj_getitem_list_bound  # non-negative needs no shift
+    add rax, [rbx + 16]  # idx += len
+    js abort_index  # still negative is an IndexError
+obj_getitem_list_bound:  # rax = adjusted index
     cmp rax, [rbx + 16]  # compare index against len
     jae abort_index  # past-the-end is an IndexError
     mov rcx, [rbx + 32]  # rcx = items buffer pointer
@@ -2380,10 +2403,17 @@ obj_setitem_list:  # list path: incref-new before decref-old (self-assign safe)
     lea rcx, [rip + type_int]  # int tag
     mov rax, [r12 + 8]  # rax = index tag at offset 8
     cmp rax, rcx  # compare index tag against int
+    je obj_setitem_list_have  # plain int index, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare index tag against bool
     jne abort_type  # non-int list indices are a TypeError, like CPython
+obj_setitem_list_have:  # index is int-like
     mov rax, [r12 + 16]  # rax = raw index value
-    test rax, rax  # negative indices abort (MVP rule, unlike CPython)
-    js abort_index  # negative index is an IndexError here
+    test rax, rax  # negative counts from the end, like CPython
+    jns obj_setitem_list_bound  # non-negative needs no shift
+    add rax, [rbx + 16]  # idx += len
+    js abort_index  # still negative is an IndexError
+obj_setitem_list_bound:  # rax = adjusted index
     cmp rax, [rbx + 16]  # compare index against len
     jae abort_index  # past-the-end is an IndexError
     mov r14, [rbx + 32]  # r14 keeps items buffer pointer
@@ -2550,10 +2580,17 @@ range_at:  # rdi = borrowed range, rsi = borrowed int -> new owned int
     lea rcx, [rip + type_int]  # int tag?
     mov rax, [r12 + 8]  # rax = index tag at offset 8
     cmp rax, rcx  # compare index tag against int
+    je range_at_have  # plain int index, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare index tag against bool
     jne abort_type  # non-int indices are a TypeError, like CPython
+range_at_have:  # index is int-like
     mov rax, [r12 + 16]  # rax = raw index value
-    test rax, rax  # negative indices abort (MVP rule, like lists)
-    js abort_index  # negative index is an IndexError here
+    test rax, rax  # negative counts from the end, like CPython
+    jns range_at_bound  # non-negative needs no shift
+    add rax, [rbx + 16]  # idx += len
+    js abort_index  # still negative is an IndexError
+range_at_bound:  # rax = adjusted index
     cmp rax, [rbx + 16]  # compare index against len
     jae abort_index  # past-the-end is an IndexError
     imul rax, [rbx + 32]  # rax = index * step (jo on absurd values)
@@ -2593,10 +2630,19 @@ range_slice:  # rdi = range, rsi = lo obj, rdx = hi obj (all borrowed) -> new ra
     lea rcx, [rip + type_int]  # int tag?
     mov rax, [r12 + 8]  # rax = lo tag at offset 8
     cmp rax, rcx  # compare lo tag against int
+    je range_slice_lo_ok_tag  # plain int bound, read its value below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare lo tag against bool
     jne abort_type  # non-int bounds are a TypeError, like CPython
+range_slice_lo_ok_tag:  # lo is int-like
     mov rax, [r13 + 8]  # rax = hi tag at offset 8
-    cmp rax, rcx  # compare hi tag against int (rcx still holds int tag)
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je range_slice_bounds_ok  # plain int bound, read values below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare hi tag against bool
     jne abort_type  # non-int bounds are a TypeError, like CPython
+range_slice_bounds_ok:  # both bounds are int-like
     mov r12, [r12 + 16]  # r12 = raw lo value
     mov r13, [r13 + 16]  # r13 = raw hi value
     mov rax, [rbx + 16]  # rax = range length for clamping
@@ -2854,10 +2900,19 @@ list_substr:  # rdi = list, rsi = lo, rdx = hi (all borrowed) -> new owned list
     mov rax, [r14 + 8]  # rax = lo tag at offset 8
     lea rcx, [rip + type_int]  # int tag?
     cmp rax, rcx  # compare lo tag against int
+    je list_substr_lo_ok_tag  # plain int bound, read its value below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare lo tag against bool
     jne abort_type  # non-int bounds are a TypeError, like CPython
+list_substr_lo_ok_tag:  # lo is int-like
     mov rax, [r15 + 8]  # rax = hi tag at offset 8
-    cmp rax, rcx  # compare hi tag against int (rcx still holds int tag)
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je list_substr_bounds_ok  # plain int bound, read values below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare hi tag against bool
     jne abort_type  # non-int bounds are a TypeError, like CPython
+list_substr_bounds_ok:  # both bounds are int-like
     mov r12, [r14 + 16]  # r12 = raw lo value
     mov r13, [r15 + 16]  # r13 = raw hi value
     mov rax, [rbx + 16]  # rax = list length for clamping
@@ -2963,6 +3018,9 @@ obj_slice:  # rdi = container, rsi = lo, rdx = hi (all borrowed) -> new owned
     lea rcx, [rip + type_range]  # range tag?
     cmp rax, rcx  # compare tag against range
     je obj_slice_range  # ranges slice into a new range
+    lea rcx, [rip + type_dict]  # dict tag?
+    cmp rax, rcx  # compare tag against dict
+    je abort_key  # a slice is a hashable key CPython never finds here: dicts only ever hold int/bool/None/str keys (no slice values are constructible), so CPython always raises KeyError on d[a:b]
     jmp abort_type  # anything else is a TypeError, like CPython
 obj_slice_list:  # list path: bounds-checked slice into a fresh list
     mov rdi, rbx  # arg1 = borrowed list
@@ -2991,6 +3049,712 @@ obj_slice_ret:  # rax holds the new owned slice either way
     ret  # return new owned slice in rax
 .globl obj_slice
 .type obj_slice, @function
+
+# ---- list_slice_step: a[lo:hi:step] with CPython stride semantics ----------------
+# Inputs: rdi = borrowed list, rsi = lo or None, rdx = hi or None,
+# rcx = borrowed step int (all borrowed). Returns new owned list.
+# None bounds pick direction-dependent defaults (0/len for step>0,
+# len-1/-1 for step<0). A zero step aborts ValueError. Empty-direction
+# slices yield a fresh empty list (cap 8, like list_new).
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl list_slice_step  # export for generated code and obj_slice_step
+.type list_slice_step, @function  # mark symbol as a function
+list_slice_step:  # rdi = list, rsi = lo/None, rdx = hi/None, rcx = step
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed list
+    mov r14, rsi  # r14 keeps borrowed lo (or None)
+    mov r15, rdx  # r15 keeps borrowed hi (or None)
+    mov r12, rcx  # r12 keeps borrowed step object
+    lea rcx, [rip + type_list]  # list tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # dispatch guarantees list, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = step tag at offset 8
+    cmp rax, rcx  # compare step tag against int
+    je list_step_have  # plain int step, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare step tag against bool
+    jne abort_type  # non-int steps are a TypeError, like CPython
+list_step_have:  # step is int-like
+    mov r12, [r12 + 16]  # r12 = raw step value
+    test r12, r12  # step 0 has no meaning, in CPython or here
+    jz abort_value  # slice step 0 is a ValueError
+    mov r13, [rbx + 16]  # r13 = list length for clamping
+    cmp r12, 0  # which way does this slice run?
+    jg list_step_pos  # positive stride: defaults 0/len
+    jmp list_step_neg  # negative stride: defaults len-1/-1
+list_step_pos:  # step > 0: clamp both bounds into [0, len]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je list_step_pos_lo_def  # None means 0 for a positive stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je list_step_pos_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+list_step_pos_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns list_step_pos_lo_nn  # non-negative needs no shift
+    add r14, r13  # lo += len
+    jns list_step_pos_lo_done  # shifted into range, keep it
+    xor r14d, r14d  # still negative clamps to 0
+    jmp list_step_pos_lo_done  # done with lo
+list_step_pos_lo_nn:  # lo >= 0, cap it at len
+    cmp r14, r13  # compare lo against length
+    cmova r14, r13  # lo above len clamps to len
+    jmp list_step_pos_lo_done  # done with lo
+list_step_pos_lo_def:  # omitted lo with positive stride
+    xor r14d, r14d  # start at 0
+list_step_pos_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je list_step_pos_hi_def  # None means len for a positive stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je list_step_pos_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+list_step_pos_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns list_step_pos_hi_nn  # non-negative needs no shift
+    add r15, r13  # hi += len
+    jns list_step_pos_hi_done  # shifted into range, keep it
+    xor r15d, r15d  # still negative clamps to 0
+    jmp list_step_pos_hi_done  # done with hi
+list_step_pos_hi_nn:  # hi >= 0, cap it at len
+    cmp r15, r13  # compare hi against length
+    cmova r15, r13  # hi above len clamps to len
+    jmp list_step_pos_hi_done  # done with hi
+list_step_pos_hi_def:  # omitted hi with positive stride
+    mov r15, r13  # stop at len
+list_step_pos_hi_done:  # r14 = start, r15 = stop, r12 = step > 0
+    mov rax, r15  # rax = stop for the length math
+    sub rax, r14  # rax = span = stop - start (may be <= 0)
+    jle list_step_empty  # empty when start >= stop, like CPython
+    dec rax  # rax = span - 1 (span >= 1, no underflow)
+    xor edx, edx  # clear high half for unsigned divide
+    div r12  # rax = (span - 1) / step (step > 0, exact)
+    inc rax  # rax = out length = (span - 1) // step + 1
+    mov r13, rax  # r13 = out length (len no longer needed below)
+    jmp list_step_alloc  # allocate and fill
+list_step_neg:  # step < 0: clamp both bounds into [-1, len-1]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je list_step_neg_lo_def  # None means len-1 for a negative stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je list_step_neg_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+list_step_neg_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns list_step_neg_lo_nn  # non-negative: cap at len-1
+    add r14, r13  # lo += len
+    jns list_step_neg_lo_done  # shifted into range, keep it
+    mov r14, -1  # still negative clamps to -1 (before the start)
+    jmp list_step_neg_lo_done  # done with lo
+list_step_neg_lo_nn:  # lo >= 0, cap it at len-1
+    cmp r14, r13  # compare lo against length
+    jl list_step_neg_lo_done  # lo < len, keep it
+    mov r14, r13  # lo >= len clamps to len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+    jmp list_step_neg_lo_done  # done with lo
+list_step_neg_lo_def:  # omitted lo with negative stride
+    mov r14, r13  # start at len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+list_step_neg_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je list_step_neg_hi_def  # None means -1 for a negative stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je list_step_neg_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+list_step_neg_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns list_step_neg_hi_nn  # non-negative: cap at len-1
+    add r15, r13  # hi += len
+    jns list_step_neg_hi_done  # shifted into range, keep it
+    mov r15, -1  # still negative clamps to -1
+    jmp list_step_neg_hi_done  # done with hi
+list_step_neg_hi_nn:  # hi >= 0, cap it at len-1
+    cmp r15, r13  # compare hi against length
+    jl list_step_neg_hi_done  # hi < len, keep it
+    mov r15, r13  # hi >= len clamps to len-1
+    dec r15  # (may be -1 when len is 0, which is correct)
+    jmp list_step_neg_hi_done  # done with hi
+list_step_neg_hi_def:  # omitted hi with negative stride
+    mov r15, -1  # stop before the start
+list_step_neg_hi_done:  # r14 = start, r15 = stop, r12 = step < 0
+    mov rax, r14  # rax = start for the length math
+    sub rax, r15  # rax = span = start - stop (may be <= 0)
+    jle list_step_empty  # empty when start <= stop, like CPython
+    movabs rcx, 0x8000000000000000  # INT64_MIN: -step would overflow
+    cmp r12, rcx  # is the stride the most negative int?
+    je list_step_one  # huge stride visits one element when non-empty
+    mov rcx, rax  # rcx = span (> 0)
+    dec rcx  # rcx = span - 1 (span >= 1, no underflow)
+    mov rax, rcx  # rax = dividend = span - 1
+    mov r10, r12  # r10 = step for the stride below
+    neg r10  # r10 = -step (> 0, exact: MIN ruled out above)
+    xor edx, edx  # clear high half for unsigned divide
+    div r10  # rax = (span - 1) / -step (unsigned: always exact here)
+    inc rax  # rax = out length = (span - 1) // -step + 1
+    mov r13, rax  # r13 = out length (len no longer needed below)
+    jmp list_step_alloc  # allocate and fill
+list_step_one:  # stride INT64_MIN: one element when non-empty
+    mov r13, 1  # r13 = out length 1
+    jmp list_step_alloc  # allocate and fill
+list_step_empty:  # empty or inverted range: canonical empty list
+    call list_new  # rax = new owned empty list (cap 8, append-safe)
+    jmp list_step_ret  # header in rax, skip the fill path
+list_step_alloc:  # r13 = out length (> 0), r14 = start, r12 = step
+    test r13, r13  # empty?
+    jz list_step_empty  # zero length: canonical empty list
+    mov rax, r13  # rax = out count for byte math
+    shl rax, 3  # rax = out bytes (count * 8)
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh item buffer (or aborts MemoryError)
+    mov r15, rax  # r15 = dest cursor, starts at the base
+    sub rsp, 16  # scratch: [rsp] = base, [rsp+8] = out length (keeps 16-aligned)
+    mov [rsp], r15  # park base (cursor advances, base stays for the header)
+    mov [rsp + 8], r13  # park out length for the header below
+    jmp list_step_test  # enter the fill loop
+list_step_loop:  # one owned incref per destination slot
+    mov rax, [rbx + 32]  # rax reloads source items base (stable, kept simple)
+    mov rdi, [rax + r14*8]  # rdi = borrowed source element at cur
+    mov [r15], rdi  # dest slot = element pointer first
+    call aython_incref  # new list owns one reference per slot
+    add r15, 8  # advance dest cursor by one slot
+    add r14, r12  # cur += step (wraps fine: next cur stays in range or loop ends)
+    dec r13  # one fewer remaining
+list_step_test:  # loop while remaining > 0
+    cmp r13, 0  # any slots left?
+    jg list_step_loop  # fill the next slot
+    mov r15, [rsp]  # r15 = true base for the header below
+    mov r13, [rsp + 8]  # r13 = out length for the header below
+    add rsp, 16  # drop the scratch slots
+    mov rax, [rip + free_list_head]  # rax = recycled 40-byte header, if any
+    test rax, rax  # check whether the free list has one
+    jz list_step_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx = next free header, link lives in len slot
+    mov [rip + free_list_head], rcx  # pop used header off the free list
+    mov rbx, rax  # rbx keeps recycled header (list no longer needed below)
+    jmp list_step_box  # skip bump path, fill the recycled header
+list_step_bump:  # no recycled header, allocate a fresh 40-byte header
+    mov rdi, 40  # arg = header bytes
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov rbx, rax  # rbx keeps new header
+list_step_box:  # fill reused or fresh header around the buffer
+    mov qword ptr [rbx], 1  # refcnt = 1: caller owns the new list
+    lea rcx, [rip + type_list]  # list tag
+    mov [rbx + 8], rcx  # store type pointer at offset 8
+    mov [rbx + 16], r13  # store out length at offset 16
+    mov [rbx + 24], r13  # cap = out count as well (exact; append doubles cleanly)
+    mov [rbx + 32], r15  # store items pointer at offset 32
+    mov rax, rbx  # rax = new owned sliced list
+    jmp list_step_ret  # header in rax, skip the empty path
+list_step_ret:  # rax holds the new owned list either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned list in rax
+
+# ---- str_slice_step: s[lo:hi:step] with CPython stride semantics -------------------
+# Inputs: rdi = borrowed str, rsi = lo or None, rdx = hi or None,
+# rcx = borrowed step int (all borrowed). Returns new owned str.
+# Defaults, clamping, and empty rules match list_slice_step bytewise.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl str_slice_step  # export for generated code and obj_slice_step
+.type str_slice_step, @function  # mark symbol as a function
+str_slice_step:  # rdi = str, rsi = lo/None, rdx = hi/None, rcx = step
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed str
+    mov r14, rsi  # r14 keeps borrowed lo (or None)
+    mov r15, rdx  # r15 keeps borrowed hi (or None)
+    mov r12, rcx  # r12 keeps borrowed step object
+    lea rcx, [rip + type_str]  # str tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # dispatch guarantees str, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = step tag at offset 8
+    cmp rax, rcx  # compare step tag against int
+    je str_step_have  # plain int step, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare step tag against bool
+    jne abort_type  # non-int steps are a TypeError, like CPython
+str_step_have:  # step is int-like
+    mov r12, [r12 + 16]  # r12 = raw step value
+    test r12, r12  # step 0 has no meaning, in CPython or here
+    jz abort_value  # slice step 0 is a ValueError
+    mov r13, [rbx + 16]  # r13 = string length for clamping
+    cmp r12, 0  # which way does this slice run?
+    jg str_step_pos  # positive stride: defaults 0/len
+    jmp str_step_neg  # negative stride: defaults len-1/-1
+str_step_pos:  # step > 0: clamp both bounds into [0, len]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je str_step_pos_lo_def  # None means 0 for a positive stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je str_step_pos_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+str_step_pos_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns str_step_pos_lo_nn  # non-negative needs no shift
+    add r14, r13  # lo += len
+    jns str_step_pos_lo_done  # shifted into range, keep it
+    xor r14d, r14d  # still negative clamps to 0
+    jmp str_step_pos_lo_done  # done with lo
+str_step_pos_lo_nn:  # lo >= 0, cap it at len
+    cmp r14, r13  # compare lo against length
+    cmova r14, r13  # lo above len clamps to len
+    jmp str_step_pos_lo_done  # done with lo
+str_step_pos_lo_def:  # omitted lo with positive stride
+    xor r14d, r14d  # start at 0
+str_step_pos_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je str_step_pos_hi_def  # None means len for a positive stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je str_step_pos_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+str_step_pos_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns str_step_pos_hi_nn  # non-negative needs no shift
+    add r15, r13  # hi += len
+    jns str_step_pos_hi_done  # shifted into range, keep it
+    xor r15d, r15d  # still negative clamps to 0
+    jmp str_step_pos_hi_done  # done with hi
+str_step_pos_hi_nn:  # hi >= 0, cap it at len
+    cmp r15, r13  # compare hi against length
+    cmova r15, r13  # hi above len clamps to len
+    jmp str_step_pos_hi_done  # done with hi
+str_step_pos_hi_def:  # omitted hi with positive stride
+    mov r15, r13  # stop at len
+str_step_pos_hi_done:  # r14 = start, r15 = stop, r12 = step > 0
+    mov rax, r15  # rax = stop for the length math
+    sub rax, r14  # rax = span = stop - start (may be <= 0)
+    jle str_step_empty  # empty when start >= stop, like CPython
+    dec rax  # rax = span - 1 (span >= 1, no underflow)
+    xor edx, edx  # clear high half for unsigned divide
+    div r12  # rax = (span - 1) / step (step > 0, exact)
+    inc rax  # rax = out length = (span - 1) // step + 1
+    mov r13, rax  # r13 = out length (len no longer needed below)
+    jmp str_step_alloc  # allocate and fill
+str_step_neg:  # step < 0: clamp both bounds into [-1, len-1]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je str_step_neg_lo_def  # None means len-1 for a negative stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je str_step_neg_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+str_step_neg_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns str_step_neg_lo_nn  # non-negative: cap at len-1
+    add r14, r13  # lo += len
+    jns str_step_neg_lo_done  # shifted into range, keep it
+    mov r14, -1  # still negative clamps to -1 (before the start)
+    jmp str_step_neg_lo_done  # done with lo
+str_step_neg_lo_nn:  # lo >= 0, cap it at len-1
+    cmp r14, r13  # compare lo against length
+    jl str_step_neg_lo_done  # lo < len, keep it
+    mov r14, r13  # lo >= len clamps to len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+    jmp str_step_neg_lo_done  # done with lo
+str_step_neg_lo_def:  # omitted lo with negative stride
+    mov r14, r13  # start at len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+str_step_neg_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je str_step_neg_hi_def  # None means -1 for a negative stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je str_step_neg_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+str_step_neg_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns str_step_neg_hi_nn  # non-negative: cap at len-1
+    add r15, r13  # hi += len
+    jns str_step_neg_hi_done  # shifted into range, keep it
+    mov r15, -1  # still negative clamps to -1
+    jmp str_step_neg_hi_done  # done with hi
+str_step_neg_hi_nn:  # hi >= 0, cap it at len-1
+    cmp r15, r13  # compare hi against length
+    jl str_step_neg_hi_done  # hi < len, keep it
+    mov r15, r13  # hi >= len clamps to len-1
+    dec r15  # (may be -1 when len is 0, which is correct)
+    jmp str_step_neg_hi_done  # done with hi
+str_step_neg_hi_def:  # omitted hi with negative stride
+    mov r15, -1  # stop before the start
+str_step_neg_hi_done:  # r14 = start, r15 = stop, r12 = step < 0
+    mov rax, r14  # rax = start for the length math
+    sub rax, r15  # rax = span = start - stop (may be <= 0)
+    jle str_step_empty  # empty when start <= stop, like CPython
+    movabs rcx, 0x8000000000000000  # INT64_MIN: -step would overflow
+    cmp r12, rcx  # is the stride the most negative int?
+    je str_step_one  # huge stride visits one byte when non-empty
+    mov rcx, rax  # rcx = span (> 0)
+    dec rcx  # rcx = span - 1 (span >= 1, no underflow)
+    mov rax, rcx  # rax = dividend = span - 1
+    mov r10, r12  # r10 = step for the stride below
+    neg r10  # r10 = -step (> 0, exact: MIN ruled out above)
+    xor edx, edx  # clear high half for unsigned divide
+    div r10  # rax = (span - 1) / -step (unsigned: always exact here)
+    inc rax  # rax = out length = (span - 1) // -step + 1
+    mov r13, rax  # r13 = out length (len no longer needed below)
+    jmp str_step_alloc  # allocate and fill
+str_step_one:  # stride INT64_MIN: one byte when non-empty
+    mov r13, 1  # r13 = out length 1
+    jmp str_step_alloc  # allocate and fill
+str_step_empty:  # empty or inverted range: canonical empty string
+    xor edi, edi  # arg1 = NULL data pointer (unused at length 0)
+    xor esi, esi  # arg2 = length 0
+    call str_new  # rax = new owned empty str
+    jmp str_step_ret  # header in rax, skip the fill path
+str_step_alloc:  # r13 = out length (> 0), r14 = start, r12 = step
+    test r13, r13  # empty?
+    jz str_step_empty  # zero length: canonical empty str
+    mov rdi, r13  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov r15, rax  # r15 = dest cursor, starts at the base
+    sub rsp, 16  # scratch: [rsp] = base, [rsp+8] = out length (keeps 16-aligned)
+    mov [rsp], r15  # park base (cursor advances, base stays for the wrap below)
+    mov [rsp + 8], r13  # park out length for the wrap below
+    jmp str_step_test  # enter the fill loop
+str_step_loop:  # one byte per destination slot (no calls inside)
+    mov rax, [rbx + 24]  # rax reloads source data pointer (stable, kept simple)
+    mov al, [rax + r14]  # al loads source byte at cur
+    mov [r15], al  # store byte into the next dest slot
+    inc r15  # advance dest cursor by one byte
+    add r14, r12  # cur += step (wraps fine: next cur stays in range or loop ends)
+    dec r13  # one fewer remaining
+str_step_test:  # loop while remaining > 0
+    cmp r13, 0  # any bytes left?
+    jg str_step_loop  # copy the next byte
+    mov rdi, [rsp]  # arg1 = filled buffer (adopted below)
+    mov rsi, [rsp + 8]  # arg2 = out length
+    add rsp, 16  # drop the scratch slots
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    jmp str_step_ret  # header in rax, skip the empty path
+str_step_ret:  # rax holds the new owned str either way
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- range_slice_step: r[lo:hi:step] with CPython stride composition ---------------
+# Inputs: rdi = borrowed range, rsi = lo or None, rdx = hi or None,
+# rcx = borrowed step int (all borrowed). Returns a new owned range.
+# Index clamping matches list/str (over the range length); the result
+# composes strides: new_step = orig_step * step, new_start/stop shift
+# by the clamped indices. A zero step aborts ValueError.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl range_slice_step  # export for generated code and obj_slice_step
+.type range_slice_step, @function  # mark symbol as a function
+range_slice_step:  # rdi = range, rsi = lo/None, rdx = hi/None, rcx = step
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed range
+    mov r14, rsi  # r14 keeps borrowed lo (or None)
+    mov r15, rdx  # r15 keeps borrowed hi (or None)
+    mov r12, rcx  # r12 keeps borrowed step object
+    lea rcx, [rip + type_range]  # range tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against range
+    jne abort_type  # dispatch guarantees range, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = step tag at offset 8
+    cmp rax, rcx  # compare step tag against int
+    je range_step_have  # plain int step, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare step tag against bool
+    jne abort_type  # non-int steps are a TypeError, like CPython
+range_step_have:  # step is int-like
+    mov r12, [r12 + 16]  # r12 = raw step value
+    test r12, r12  # step 0 has no meaning, in CPython or here
+    jz abort_value  # slice step 0 is a ValueError
+    mov r13, [rbx + 16]  # r13 = range length for clamping
+    cmp r12, 0  # which way does this slice run?
+    jg range_step_pos  # positive stride: defaults 0/len
+    jmp range_step_neg  # negative stride: defaults len-1/-1
+range_step_pos:  # step > 0: clamp both bounds into [0, len]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je range_step_pos_lo_def  # None means 0 for a positive stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je range_step_pos_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+range_step_pos_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns range_step_pos_lo_nn  # non-negative needs no shift
+    add r14, r13  # lo += len
+    jns range_step_pos_lo_done  # shifted into range, keep it
+    xor r14d, r14d  # still negative clamps to 0
+    jmp range_step_pos_lo_done  # done with lo
+range_step_pos_lo_nn:  # lo >= 0, cap it at len
+    cmp r14, r13  # compare lo against length
+    cmova r14, r13  # lo above len clamps to len
+    jmp range_step_pos_lo_done  # done with lo
+range_step_pos_lo_def:  # omitted lo with positive stride
+    xor r14d, r14d  # start at 0
+range_step_pos_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je range_step_pos_hi_def  # None means len for a positive stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je range_step_pos_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+range_step_pos_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns range_step_pos_hi_nn  # non-negative needs no shift
+    add r15, r13  # hi += len
+    jns range_step_pos_hi_done  # shifted into range, keep it
+    xor r15d, r15d  # still negative clamps to 0
+    jmp range_step_pos_hi_done  # done with hi
+range_step_pos_hi_nn:  # hi >= 0, cap it at len
+    cmp r15, r13  # compare hi against length
+    cmova r15, r13  # hi above len clamps to len
+    jmp range_step_pos_hi_done  # done with hi
+range_step_pos_hi_def:  # omitted hi with positive stride
+    mov r15, r13  # stop at len
+range_step_pos_hi_done:  # r14 = start, r15 = stop, r12 = step > 0
+    mov rax, r15  # rax = stop for the length math
+    sub rax, r14  # rax = span = stop - start (may be <= 0)
+    jle range_step_zero  # empty when start >= stop, like CPython
+    dec rax  # rax = span - 1 (span >= 1, no underflow)
+    xor edx, edx  # clear high half for unsigned divide
+    div r12  # rax = (span - 1) / step (step > 0, exact)
+    inc rax  # rax = out length = (span - 1) // step + 1
+    mov r13, rax  # r13 = out length (length no longer needed as bound)
+    jmp range_step_build  # compose the new range
+range_step_zero:  # empty with positive stride
+    xor r13d, r13d  # r13 = out length 0
+    jmp range_step_build  # compose the new range (start/stop still shift)
+range_step_neg:  # step < 0: clamp both bounds into [-1, len-1]
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r14, rax  # lo omitted?
+    je range_step_neg_lo_def  # None means len-1 for a negative stride
+    mov rax, [r14 + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je range_step_neg_lo_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+range_step_neg_lo_int:  # lo is int-like
+    mov r14, [r14 + 16]  # r14 = raw lo value
+    test r14, r14  # negative lo counts from the end, like CPython
+    jns range_step_neg_lo_nn  # non-negative: cap at len-1
+    add r14, r13  # lo += len
+    jns range_step_neg_lo_done  # shifted into range, keep it
+    mov r14, -1  # still negative clamps to -1 (before the start)
+    jmp range_step_neg_lo_done  # done with lo
+range_step_neg_lo_nn:  # lo >= 0, cap it at len-1
+    cmp r14, r13  # compare lo against length
+    jl range_step_neg_lo_done  # lo < len, keep it
+    mov r14, r13  # lo >= len clamps to len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+    jmp range_step_neg_lo_done  # done with lo
+range_step_neg_lo_def:  # omitted lo with negative stride
+    mov r14, r13  # start at len-1
+    dec r14  # (may be -1 when len is 0, which is correct)
+range_step_neg_lo_done:  # r14 = clamped start
+    lea rax, [rip + aython_none]  # None address for omitted checks
+    cmp r15, rax  # hi omitted?
+    je range_step_neg_hi_def  # None means -1 for a negative stride
+    mov rax, [r15 + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je range_step_neg_hi_int  # plain int bound, read its value
+    lea rcx, [rip + type_bool]  # True/False count as 1/0
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+range_step_neg_hi_int:  # hi is int-like
+    mov r15, [r15 + 16]  # r15 = raw hi value
+    test r15, r15  # negative hi counts from the end, like CPython
+    jns range_step_neg_hi_nn  # non-negative: cap at len-1
+    add r15, r13  # hi += len
+    jns range_step_neg_hi_done  # shifted into range, keep it
+    mov r15, -1  # still negative clamps to -1
+    jmp range_step_neg_hi_done  # done with hi
+range_step_neg_hi_nn:  # hi >= 0, cap it at len-1
+    cmp r15, r13  # compare hi against length
+    jl range_step_neg_hi_done  # hi < len, keep it
+    mov r15, r13  # hi >= len clamps to len-1
+    dec r15  # (may be -1 when len is 0, which is correct)
+    jmp range_step_neg_hi_done  # done with hi
+range_step_neg_hi_def:  # omitted hi with negative stride
+    mov r15, -1  # stop before the start
+range_step_neg_hi_done:  # r14 = start, r15 = stop, r12 = step < 0
+    mov rax, r14  # rax = start for the length math
+    sub rax, r15  # rax = span = start - stop (may be <= 0)
+    jle range_step_zero_neg  # empty when start <= stop, like CPython
+    movabs rcx, 0x8000000000000000  # INT64_MIN: -step would overflow
+    cmp r12, rcx  # is the stride the most negative int?
+    je range_step_one  # huge stride visits one element when non-empty
+    mov rcx, rax  # rcx = span (> 0)
+    dec rcx  # rcx = span - 1 (span >= 1, no underflow)
+    mov rax, rcx  # rax = dividend = span - 1
+    mov r10, r12  # r10 = step for the stride below
+    neg r10  # r10 = -step (> 0, exact: MIN ruled out above)
+    xor edx, edx  # clear high half for unsigned divide
+    div r10  # rax = (span - 1) / -step (unsigned: always exact here)
+    inc rax  # rax = out length = (span - 1) // -step + 1
+    mov r13, rax  # r13 = out length
+    jmp range_step_build  # compose the new range
+range_step_zero_neg:  # empty with negative stride
+    xor r13d, r13d  # r13 = out length 0
+    jmp range_step_build  # compose the new range (start/stop still shift)
+range_step_one:  # stride INT64_MIN: one element when non-empty
+    mov r13, 1  # r13 = out length 1
+    jmp range_step_build  # compose the new range
+range_step_build:  # r14 = start idx, r15 = stop idx, r12 = step, r13 = out len
+    mov rax, [rbx + 32]  # rax = orig step (rbx untouched since entry)
+    imul rax, r12  # rax = new step = orig_step * step
+    jo abort_overflow  # absurd products overflow instead of wrapping
+    mov r12, rax  # r12 = new step value (orig step no longer needed below)
+    mov rax, r14  # rax = start idx for the offset math
+    imul rax, [rbx + 32]  # rax = start * orig_step
+    jo abort_overflow  # absurd products overflow instead of wrapping
+    add rax, [rbx + 24]  # rax = new start = orig_start + start * orig_step
+    jo abort_overflow  # absurd sums overflow instead of wrapping
+    mov r14, rax  # r14 = new start value
+    mov rax, r15  # rax = stop idx for the offset math
+    imul rax, [rbx + 32]  # rax = stop * orig_step
+    jo abort_overflow  # absurd products overflow instead of wrapping
+    add rax, [rbx + 24]  # rax = new stop = orig_start + stop * orig_step
+    jo abort_overflow  # absurd sums overflow instead of wrapping
+    mov r15, rax  # r15 = new stop value
+    sub rsp, 32  # scratch: [rsp]=start [rsp+8]=len [rsp+16]=step [rsp+24]=stop
+    mov [rsp], r14  # park new start across the header allocation below
+    mov [rsp + 8], r13  # park out length across the header allocation below
+    mov [rsp + 16], r12  # park new step across the header allocation below
+    mov [rsp + 24], r15  # park new stop across the header allocation below
+    mov rax, [rip + free_range_hdr]  # rax = recycled 48-byte header, if any
+    test rax, rax  # check whether the free list has one
+    jz range_step_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx = next free header, link lives in len slot
+    mov [rip + free_range_hdr], rcx  # pop used header off the free list
+    mov rbx, rax  # rbx keeps recycled header (range no longer needed below)
+    jmp range_step_fill  # skip bump path, fill the recycled header
+range_step_bump:  # no recycled header, allocate a fresh 48-byte header
+    mov rdi, 48  # arg = header bytes: refcnt type len start stop step
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov rbx, rax  # rbx keeps new header
+range_step_fill:  # rbx = header; everything else parked on the stack
+    mov qword ptr [rbx], 1  # refcnt = 1: caller owns the new range
+    lea rcx, [rip + type_range]  # range tag
+    mov [rbx + 8], rcx  # store type pointer at offset 8
+    mov rax, [rsp + 8]  # rax = parked len
+    mov [rbx + 16], rax  # store len at offset 16
+    mov rax, [rsp]  # rax = parked start
+    mov [rbx + 24], rax  # store start at offset 24
+    mov rax, [rsp + 16]  # rax = parked step
+    mov [rbx + 32], rax  # store step at offset 32
+    mov rax, [rsp + 24]  # rax = parked stop
+    mov [rbx + 40], rax  # store stop at offset 40
+    mov rax, rbx  # rax = new owned sliced range
+    add rsp, 32  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned range in rax
+
+# ---- obj_slice_step: type-dispatched a[lo:hi:step] ----------------------------------
+# Inputs: rdi = container, rsi = lo or None, rdx = hi or None,
+# rcx = step object (all borrowed). Lists slice elementwise, strings
+# bytewise, ranges compose strides; anything else aborts TypeError.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl obj_slice_step  # export stepped slice for generated code
+.type obj_slice_step, @function  # mark symbol as a function
+obj_slice_step:  # rdi = container, rsi = lo/None, rdx = hi/None, rcx = step
+    mov rax, [rdi + 8]  # rax = container tag at offset 8
+    lea r10, [rip + type_list]  # list tag? (r10 keeps flags live: no call yet)
+    cmp rax, r10  # compare tag against list
+    je list_slice_step  # lists slice elementwise with a stride loop
+    lea r10, [rip + type_str]  # str tag?
+    cmp rax, r10  # compare tag against str
+    je str_slice_step  # strings slice bytewise with a stride loop
+    lea r10, [rip + type_range]  # range tag?
+    cmp rax, r10  # compare tag against range
+    je range_slice_step  # ranges compose strides into a new range
+    lea r10, [rip + type_dict]  # dict tag?
+    cmp rax, r10  # compare tag against dict
+    je abort_key  # same KeyError rule as obj_slice: a slice key is never present
+    jmp abort_type  # anything else is a TypeError, like CPython
+
 
 # ---- fixed-word prints ---------------------------------------------------------------
 .p2align 4  # align code to 16 bytes for fast fetch

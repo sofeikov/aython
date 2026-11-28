@@ -520,8 +520,11 @@ def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str
 
     Args:
         node: The index expression. Any supported integer expression is
-            admitted, including negative ones; negativity aborts at
-            runtime with ``IndexError`` instead of being refused here.
+            admitted, including negative ones; negativity adjusts by the
+            length at runtime (``idx += len``) and aborts ``IndexError``
+            only if still out of range. Slices admit optional bounds and
+            an optional step on loads (``a[lo:hi:step]`` with any part
+            omitted, including negative strides like ``a[::-1]``).
         variables: Module-level assigned names for top-level reads.
         funcs: Function table for validating the index expression.
         scope: Enclosing function slots, or None at module top level.
@@ -529,18 +532,18 @@ def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str
             stores and multi-indices never allow them).
 
     Raises:
-        FrontendError: On slices (unless allowed), steps, or
+        FrontendError: On slices (loads only), or
             multi-dimensional indices.
     """
     if isinstance(node, ast.Slice):
         if not allow_slice:
             raise _unsupported("slices")
-        if node.step is not None:
-            raise _unsupported("slice step (only a:b)")
         if node.lower is not None:
             check_expr(node.lower, variables, funcs, scope)
         if node.upper is not None:
             check_expr(node.upper, variables, funcs, scope)
+        if node.step is not None:
+            check_expr(node.step, variables, funcs, scope)
         return
     if isinstance(node, ast.Tuple):
         raise _unsupported("multiple indices")
