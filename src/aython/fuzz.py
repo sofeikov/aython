@@ -1916,8 +1916,11 @@ class Fuzzer:
         Handler kinds are sampled from the runtime's supported set plus
         catch-alls; bodies use straight-line statements at one nesting
         level lower, so ``try`` never nests in itself here (nested
-        ``try`` still gets corpus coverage). Names bound inside are
-        forgotten afterwards, exactly like ``if`` branches.
+        ``try`` still gets corpus coverage). Some handlers spell as
+        tuples (pairs, trailing commas, singletons, rarely the empty
+        tuple that never matches); every listed kind stays supported,
+        so both sides agree whether the handler fires. Names bound
+        inside are forgotten afterwards, exactly like ``if`` branches.
 
         Args:
             env: Tracked names shared by the body and handlers.
@@ -1942,12 +1945,39 @@ class Fuzzer:
         if not kinds or r.random() < 0.25:
             kinds.append(r.choice(["", "Exception"]))
         for kind in kinds[:2]:
-            lines.append(f"except {kind}:" if kind else "except:")
+            lines.append(self._handler_line(kind))
             for _ in range(r.randint(1, 2)):
                 for line in self.stmt(env, 0, False, scope):
                     lines.append(f"    {line}")
             self.restore(env, snap)
         return lines
+
+    def _handler_line(self, kind: str) -> str:
+        """Render one ``except`` header, sometimes as a kind tuple.
+
+        A concrete kind may pair with a second sampled kind (trailing
+        comma optional), shrink to a ``(kind,)`` singleton, or — rarely —
+        widen to an empty ``()`` that never matches (both sides then
+        agree on the miss). Catch-alls stay bare. Duplicates are kept:
+        CPython allows them and the first match wins identically.
+
+        Args:
+            kind: Sampled handler kind (empty means bare ``except:``).
+
+        Returns:
+            The ``except ...:`` header line.
+        """
+        r = self.rng
+        if not kind or r.random() >= 0.35:
+            return f"except {kind}:" if kind else "except:"
+        roll = r.random()
+        if roll < 0.1:
+            return "except ():"
+        if roll < 0.25:
+            return f"except ({kind},):"
+        other = r.choice(TRY_KINDS)
+        comma = "," if r.random() < 0.5 else ""
+        return f"except ({kind}, {other}{comma}):"
 
     def flex_sig(self, tag: int) -> FlexSig:
         """Draw one random flexible signature with int defaults.

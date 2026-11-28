@@ -1486,6 +1486,37 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
     return lines
 
 
+def _handler_kinds(handler: ast.ExceptHandler) -> list[str] | None:
+    """Resolve one validated handler to its dispatch kinds.
+
+    A bare handler (or one naming ``Exception``, alone or inside a
+    tuple) catches everything and resolves to None; an empty tuple
+    never matches and resolves to ``[]``; anything else resolves to
+    the deduplicated kind names in listed order. The frontend
+    guarantees every listed name is supported.
+
+    Args:
+        handler: Validated handler with a None, Name, or Tuple type.
+
+    Returns:
+        None for catch-all, otherwise the kind names to compare.
+    """
+    if handler.type is None:
+        return None
+    if isinstance(handler.type, ast.Name):
+        if handler.type.id == "Exception":
+            return None
+        return [handler.type.id]
+    kinds: list[str] = []
+    for elt in handler.type.elts:
+        assert isinstance(elt, ast.Name)
+        if elt.id == "Exception":
+            return None
+        if elt.id not in kinds:
+            kinds.append(elt.id)
+    return kinds
+
+
 def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
     """Emit ``try``/``except``/``finally`` with kind-tagged unwinding.
 
@@ -1496,12 +1527,16 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
     ``rbp``/``rsp`` and lands on the handler label with the kind id in
     ``exc_kind``. The handler entry first spills that kind to a reserved
     frame slot (so nested trys cannot overwrite it), then dispatches:
-    each named handler compares in order (``except RuntimeError`` also
-    matches ``RecursionError``, mirroring CPython's subclass rule — the
-    only such pair among supported kinds); a bare handler or
-    ``Exception`` matches everything. With ``finally`` a total miss runs
-    the finally body and re-raises the saved kind; without it a miss
-    jumps to ``exc_propagate`` to keep unwinding outward. Each handler
+    each handler compares in order — a bare handler, ``except
+    Exception``, or a tuple containing ``Exception`` matches everything;
+    a tuple otherwise matches when the in-flight kind id equals any
+    listed kind (``except (RuntimeError, ...)`` also matches
+    ``RecursionError``, mirroring CPython's subclass rule — the
+    only such pair among supported kinds); an empty tuple never
+    matches, falling through to the miss path like CPython. With
+    ``finally`` a total miss runs the finally body and re-raises the
+    saved kind; without it a miss jumps to ``exc_propagate`` to keep
+    unwinding outward. Each handler
     body runs the finally body afterwards when present. A ``raise`` (or
     abort) inside a finally body replaces the in-flight exception: the
     trailing re-raise is unreachable there. Locals abandoned
@@ -1550,29 +1585,33 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
     ]
     if has_handlers:
         for i, handler in enumerate(node.handlers):
-            kind = handler.type.id if isinstance(handler.type, ast.Name) else None
-            if kind is None or kind == "Exception":
+            kinds = _handler_kinds(handler)
+            if kinds is None:
                 lines.append(f"jmp .Ltry_h{n}_{i}  # catch-all handler {i}: no compare needed")
-            elif kind == "RuntimeError":
-                # CPython hierarchy within our kinds: RecursionError subclasses
-                # RuntimeError, so `except RuntimeError` catches both. No other
-                # supported kind has a supported parent (Overflow/ZeroDivision
-                # derive from ArithmeticError, Index/Key from LookupError, and
-                # neither parent is expressible here), so this is the only pair.
-                lines += [
-                    f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
-                    f"cmp rax, {EXC_KIND_IDS['RuntimeError']}  # is it RuntimeError?",
-                    f"je .Ltry_h{n}_{i}  # match: run handler {i}",
-                    f"cmp rax, {EXC_KIND_IDS['RecursionError']}  # ...or its subclass RecursionError?",
-                    f"je .Ltry_h{n}_{i}  # match: run handler {i}",
-                ]
-            else:
-                kind_id = EXC_KIND_IDS[kind]
-                lines += [
-                    f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
-                    f"cmp rax, {kind_id}  # is it {kind}?",
-                    f"je .Ltry_h{n}_{i}  # match: run handler {i}",
-                ]
+                continue
+            for kind in kinds:
+                if kind == "RuntimeError":
+                    # CPython hierarchy within our kinds: RecursionError subclasses
+                    # RuntimeError, so `except RuntimeError` catches both (also
+                    # inside tuples). No other supported kind has a supported
+                    # parent (Overflow/ZeroDivision derive from ArithmeticError,
+                    # Index/Key from LookupError, and neither parent is
+                    # expressible here), so this is the only pair.
+                    lines += [
+                        f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
+                        f"cmp rax, {EXC_KIND_IDS['RuntimeError']}  # is it RuntimeError?",
+                        f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                        f"cmp rax, {EXC_KIND_IDS['RecursionError']}  # ...or its subclass RecursionError?",
+                        f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                    ]
+                else:
+                    kind_id = EXC_KIND_IDS[kind]
+                    lines += [
+                        f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
+                        f"cmp rax, {kind_id}  # is it {kind}?",
+                        f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                    ]
+            # An empty tuple emits no compares and never matches, like CPython.
         if has_finally:
             lines.append(f"jmp .Ltry_fin_unwind_{n}  # no handler matched: finally, then re-raise")
         else:

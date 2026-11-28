@@ -5731,76 +5731,94 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jne .Ptry_kind  # no: a kind name starts here
     xor r14d, r14d  # r14 = 0: a bare handler catches everything
     jmp .Ptry_colon  # share the colon-and-suite path
-.Ptry_kind:  # a handler kind at rbx: must name a supported kind
+.Ptry_kind:  # a handler kind at rbx: a name or a "(...)" tuple
+    cmp qword ptr [rbx], 4  # OP kind (a parenthesized tuple)?
+    jne .Ptry_name  # no: a single kind name starts here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Ptry_name  # no: a single kind name starts here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x28  # "(" open paren?
+    jne .Ptry_name  # no: a single kind name starts here (or refused below)
+    jmp .Ptry_tuple  # yes: a tuple of kind names
+.Ptry_name:  # a single handler kind at rbx: must name a supported kind
     cmp qword ptr [rbx], 1  # NAME kind?
-    jne .Ptry_unsup  # no: only bare or named handlers exist
-    mov rdi, rbx  # rdi = candidate token
+    jne .Ptry_unsup  # no: only bare, named, or tuple handlers exist
+    call .Pkind_known  # rax = 1 for a supported kind (rbx survives)
+    test eax, eax  # supported?
+    jz .Ptry_unsup  # no: only supported kinds catch
+    jmp .Ptry_kind_ok  # yes: build its NAME leaf
+.Pkind_known:  # rax = 1 when the NAME at rbx names a supported kind
+    mov rdi, rbx  # rdi = candidate token (.Ptok_is keeps it)
     lea rsi, [rip + k_Exception]  # compare against "Exception"
     mov edx, 9  # nine bytes
-    call .Ptok_is  # rax = 1 for "Exception" (rdi survives)
+    call .Ptok_is  # rax = 1 for "Exception"
     test eax, eax  # "Exception"?
-    jnz .Ptry_kind_ok  # yes: a catch-all kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_TypeError]  # compare against "TypeError"
     mov edx, 9  # nine bytes
     call .Ptok_is  # rax = 1 for "TypeError"
     test eax, eax  # "TypeError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_IndexError]  # compare against "IndexError"
     mov edx, 10  # ten bytes
     call .Ptok_is  # rax = 1 for "IndexError"
     test eax, eax  # "IndexError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_KeyError]  # compare against "KeyError"
     mov edx, 8  # eight bytes
     call .Ptok_is  # rax = 1 for "KeyError"
     test eax, eax  # "KeyError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_ValueError]  # compare against "ValueError"
     mov edx, 10  # ten bytes
     call .Ptok_is  # rax = 1 for "ValueError"
     test eax, eax  # "ValueError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_RuntimeError]  # compare against "RuntimeError"
     mov edx, 12  # twelve bytes
     call .Ptok_is  # rax = 1 for "RuntimeError"
     test eax, eax  # "RuntimeError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_ZeroDivisionError]  # compare against "ZeroDivisionError"
     mov edx, 17  # seventeen bytes
     call .Ptok_is  # rax = 1 for "ZeroDivisionError"
     test eax, eax  # "ZeroDivisionError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_OverflowError]  # compare against "OverflowError"
     mov edx, 13  # thirteen bytes
     call .Ptok_is  # rax = 1 for "OverflowError"
     test eax, eax  # "OverflowError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_MemoryError]  # compare against "MemoryError"
     mov edx, 11  # eleven bytes
     call .Ptok_is  # rax = 1 for "MemoryError"
     test eax, eax  # "MemoryError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_RecursionError]  # compare against "RecursionError"
     mov edx, 14  # fourteen bytes
     call .Ptok_is  # rax = 1 for "RecursionError"
     test eax, eax  # "RecursionError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
+    jnz .Pkind_yes  # yes: a supported kind
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_FileNotFoundError]  # compare against "FileNotFoundError"
     mov edx, 17  # seventeen bytes
     call .Ptok_is  # rax = 1 for "FileNotFoundError"
     test eax, eax  # "FileNotFoundError"?
-    jnz .Ptry_kind_ok  # yes: a supported kind
-    jmp .Ptry_unsup  # no: only supported kinds catch
+    jnz .Pkind_yes  # yes: a supported kind
+    xor eax, eax  # rax = 0: no supported kind matched
+    ret  # back to the handler check (rbx survives: only read)
+.Pkind_yes:  # the NAME at rbx is a supported kind
+    mov eax, 1  # rax = 1 means known
+    ret  # back to the handler check
 .Ptry_kind_ok:  # a supported kind at rbx: build its NAME leaf
     mov eax, [rbx + 8]  # eax = kind line (low half of info)
     mov rsi, rax  # rsi = line for the NAME node
@@ -5815,9 +5833,121 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov r14, rax  # r14 keeps the kind leaf
     add rbx, 32  # rbx = cursor past the kind
     jmp .Ptry_colon  # share the colon-and-suite path
+.Ptry_tuple:  # "(" at rbx: a tuple of kind names (possibly empty)
+    push r12  # r12 keeps the element mark
+    add rbx, 32  # rbx = cursor past "("
+    cmp qword ptr [rbx], 4  # OP kind (a ")" for the empty tuple)?
+    jne .Ptry_tmark  # no: kind names start here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Ptry_tmark  # no: kind names start here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    jne .Ptry_tmark  # no: kind names start here
+    mov eax, [rbx + 8]  # eax = ")" line (low half of info)
+    mov rsi, rax  # rsi = line for the TUPLE node
+    mov rdi, 28  # rdi = tag TUPLE
+    xor edx, edx  # rdx = aux 0
+    xor ecx, ecx  # rcx = zero children (never matches, like CPython)
+    call .Palloc  # rax = TUPLE node (rbx/r12 survive: callee-saved)
+    mov r14, rax  # r14 keeps the kind tuple
+    add rbx, 32  # rbx = cursor past ")"
+    pop r12  # restore r12
+    jmp .Ptry_colon  # share the colon-and-suite path
+.Ptry_tmark:  # first kind name at rbx: mark the element stack
+    call .Ptmp_mark  # rax = temp depth for the kind leaves
+    mov r12, rax  # r12 = mark
+    xor r14d, r14d  # r14 = 0: no comma seen yet
+.Ptry_tloop:  # one kind name at rbx: must name a supported kind
+    cmp qword ptr [rbx], 1  # NAME kind?
+    jne .Ptry_tunsup  # no: only kind names live in tuples
+    call .Pkind_known  # rax = 1 for a supported kind (rbx/r12/r14 survive)
+    test eax, eax  # supported?
+    jz .Ptry_tunsup  # no: only supported kinds catch
+    mov eax, [rbx + 8]  # eax = kind line (low half of info)
+    mov rsi, rax  # rsi = line for the NAME node
+    mov rdi, 14  # rdi = tag NAME
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (pointer, length)
+    call .Palloc  # rax = NAME node (rbx/r12/r14 survive: callee-saved)
+    mov rcx, [rbx + 24]  # rcx = kind text pointer
+    mov [rax + 24], rcx  # child 0 = text pointer
+    mov rcx, [rbx + 16]  # rcx = kind text length
+    mov [rax + 32], rcx  # child 1 = text length
+    mov rdi, rax  # rdi = kind leaf
+    call .Ptmp_push  # stash it above the mark (rbx/r12/r14 survive)
+    add rbx, 32  # rbx = cursor past the kind
+    cmp qword ptr [rbx], 4  # OP kind (a "," or ")" )?
+    jne .Ptry_tunsup  # no: only a comma or paren may follow
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Ptry_tunsup  # no: only a comma or paren may follow
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2c  # "," comma?
+    je .Ptry_tcomma  # yes: another kind name may follow
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    je .Ptry_tend  # yes: the tuple ends here
+    jmp .Ptry_tunsup  # no: only a comma or paren may follow
+.Ptry_tcomma:  # "," at rbx: a trailing ")" ends, else another kind name
+    mov r14d, 1  # r14 = 1: a comma was seen
+    add rbx, 32  # rbx = cursor past the comma
+    cmp qword ptr [rbx], 4  # OP kind (a trailing ")" )?
+    jne .Ptry_tloop  # no: another kind name starts here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Ptry_tloop  # no: another kind name starts here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    jne .Ptry_tloop  # no: another kind name starts here
+    jmp .Ptry_tend  # yes: trailing comma, the tuple ends here
+.Ptry_tend:  # ")" at rbx: close the tuple (or a parenthesized single)
+    add rbx, 32  # rbx = cursor past ")"
+    mov rax, [rip + tmp_off]  # rax = depth now
+    sub rax, r12  # rax = kind count
+    cmp rax, 1  # one kind?
+    jne .Ptry_tbuild  # no: wrap every kind in a TUPLE node
+    cmp r14d, 0  # comma seen?
+    jne .Ptry_tbuild  # yes: "(A,)" is a one-tuple, like CPython
+    mov rdi, r12  # rdi = mark
+    xor esi, esi  # rsi = index 0
+    call .Ptmp_get  # rax = the kind leaf (leaf: regs survive)
+    mov r14, rax  # r14 keeps the kind leaf, like .Ptry_kind_ok
+    mov rdi, r12  # rdi = mark
+    call .Ptmp_reset  # forget the temp pointer
+    pop r12  # restore r12
+    jmp .Ptry_colon  # share the colon-and-suite path
+.Ptry_tbuild:  # kinds collected above r12: wrap them in TUPLE
+    mov rax, [rip + tmp_off]  # rax = depth now
+    sub rax, r12  # rax = kind count
+    mov r14, rax  # r14 = count for the fill loop
+    mov rdi, r12  # rdi = mark
+    xor esi, esi  # rsi = index 0
+    call .Ptmp_get  # rax = first kind leaf (leaf: regs survive)
+    mov esi, [rax + 8]  # esi = first-kind line (low half of info)
+    mov rdi, 28  # rdi = tag TUPLE
+    xor edx, edx  # rdx = aux 0
+    mov rcx, r14  # rcx = kind count
+    call .Palloc  # rax = TUPLE node (clobbers rdi/rsi/rdx/rcx only)
+    mov r15, rax  # r15 keeps the node across .Ptmp_get calls
+    xor r14d, r14d  # r14 = fill index (the node itself holds the count)
+.Ptry_tfill:  # copy one pointer per pass
+    cmp r14, [r15 + 16]  # index past the children?
+    jae .Ptry_tfilled  # no: every slot filled
+    mov rdi, r12  # rdi = mark
+    mov rsi, r14  # rsi = index
+    call .Ptmp_get  # rax = kind leaf (leaf: regs survive)
+    mov [r15 + 24 + r14*8], rax  # child[index] = kind leaf
+    inc r14  # next slot
+    jmp .Ptry_tfill  # fill it
+.Ptry_tfilled:  # tuple complete
+    mov r14, r15  # r14 keeps the kind tuple, like .Ptry_kind_ok
+    mov rdi, r12  # rdi = mark
+    call .Ptmp_reset  # forget the temp pointers
+    pop r12  # restore r12
+    jmp .Ptry_colon  # share the colon-and-suite path
+.Ptry_tunsup:  # a refused tuple shape at rbx
+    pop r12  # restore r12 (the mark dies with the parse)
+    jmp .Ptry_unsup  # refuse with "unsupported"
 .Ptry_colon:  # colon at rbx, kind in r14 (0 = bare): parse the suite
     cmp qword ptr [rbx], 4  # OP kind?
-    jne .Ptry_unsup  # no: a colon must follow (covers "as" and tuples)
+    jne .Ptry_unsup  # no: a colon must follow (covers "as")
     cmp qword ptr [rbx + 16], 1  # single-byte operator?
     jne .Ptry_unsup  # no: a colon must follow
     mov rax, [rbx + 24]  # rax = operator text pointer
@@ -6926,7 +7056,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
     jmp .Pprint_out  # done with this node
-.Ppr_handler:  # "(handler KIND BLOCK)": KIND is bare text or "*"
+.Ppr_handler:  # "(handler KIND BLOCK)": KIND is text, "*" or a tuple
     lea rsi, [rip + s_handler]  # "(handler" head
     call .Pemit_c  # write the head
     lea rsi, [rip + s_space]  # " " separator
@@ -6934,9 +7064,15 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov rax, [rbx + 24]  # rax = kind child (0 when bare)
     test rax, rax  # bare?
     jz .Ppr_bare  # yes: spell "*"
+    cmp qword ptr [rax], 28  # TUPLE tag (a tuple of kinds)?
+    je .Ppr_handler_tuple  # yes: print the whole tuple node
     mov rsi, [rax + 24]  # rsi = kind text pointer
     mov rdx, [rax + 32]  # rdx = kind text length
     call .Pemit  # write the kind bytes
+    jmp .Ppr_handler_body  # share the body path
+.Ppr_handler_tuple:  # a tuple of kinds: spell "(tuple (name A) ...)"
+    mov rdi, rax  # rdi = kind tuple node
+    call .Pprint  # print the tuple (preserves rbx)
     jmp .Ppr_handler_body  # share the body path
 .Ppr_bare:  # a bare handler: spell "*"
     lea rsi, [rip + s_star]  # "*" spelling
