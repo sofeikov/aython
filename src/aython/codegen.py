@@ -41,6 +41,14 @@ OWN_APPEND = 2
 OWN_ASSIGN = 1
 OWN_IF_TEST = 2
 
+# Argument-passing registers for user-function calls, in SysV order.
+# A call with this many arguments or fewer carries every argument in
+# these registers (the count still travels in ``r10d``); wider calls
+# keep the legacy stack layout. Both sides branch on the same length
+# test against the same tuple, and the callee checks arity before
+# adopting, so a mismatched call aborts before touching either layout.
+REG_ARG_ORDER = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+
 # Suffixes for generated branch labels. Handed out by _next_label, which
 # counts up from 1 per generate() call. Module-global rather than threaded
 # through every emitter: generation is single-threaded, one program at a
@@ -365,11 +373,11 @@ def _header_lines(sym: str) -> list[str]:
         f".globl {sym}  # {caller} link against this symbol",
         f".type {sym}, @function  # marks it as code (not data) for the linker",
         ".p2align 4  # align the entry to 16 bytes for efficient fetching",
-        f"{sym}:  # entry; user args (if any) wait on the stack above the return address",
+        f"{sym}:  # entry; user args (if any) arrive in the arg registers or on the stack",
     ]
 
 
-def _prologue_lines(frame: Frame, frame_bytes: int) -> list[str]:
+def _prologue_lines(frame: Frame, frame_bytes: int, adopted: int = 0) -> list[str]:
     """Emit the single frame setup and slot initialization.
 
     Every variable slot starts as a borrowed reference to the immortal
@@ -381,6 +389,11 @@ def _prologue_lines(frame: Frame, frame_bytes: int) -> list[str]:
     Args:
         frame: Frame layout with the variable slots to initialize.
         frame_bytes: Total bytes to subtract from ``rsp`` (16-aligned).
+        adopted: Leading slot count the caller already filled (function
+            params adopted from registers on entry). Those slots skip
+            the ``None`` init because adoption overwrites them before
+            any read; the arity check aborts first on a wrong count, so
+            no path can observe the skipped init.
 
     Returns:
         Assembly lines for ``push rbp`` through slot initialization.
@@ -391,9 +404,11 @@ def _prologue_lines(frame: Frame, frame_bytes: int) -> list[str]:
         "mov rbp, rsp  # our frame base = current stack top",
         f"sub rsp, {frame_bytes}  # carve all variable + temp slots at once (fixed size)",
     ]
-    if frame.nvars:
+    # Slots live params-first, so the adopted prefix is the param list.
+    names = list(frame.var_index)[adopted:]
+    if names:
         lines.append(f"lea rax, {SINGLETON_NONE}[rip]  # rax = immortal None (borrowed, never freed)")
-        for name in frame.var_index:
+        for name in names:
             lines.append(f"mov {_slot(frame, name)}, rax  # init {name} = None (borrowed ref, no incref needed)")
     return lines
 
@@ -690,14 +705,16 @@ def _emit_while(node: ast.While, frame: Frame, depth: int) -> list[str]:
 def _emit_function(tree: ast.Module, name: str) -> list[str]:
     """Emit one user function as ``fn_<name>`` with its own frame.
 
-    Params arrive on the caller-pushed stack: after the call's return
-    address, ``[rbp+16+8*i]`` holds param ``i``, and a count sits in
-    ``r10d``. The callee checks the count first (wrong arity aborts
-    ``TypeError``, like CPython), adopts each arg pointer into its slot
-    (ownership transfers; the caller must not decref), inits the rest to
-    ``None``, and runs the body. Falling off the end returns ``None``.
-    Native stack depth is the recursion limit; deep recursion faults
-    instead of aborting cleanly (documented, not guarded).
+    Params arrive in the ``REG_ARG_ORDER`` registers for signatures up
+    to six wide (wider ones keep the legacy stack layout above the
+    return address, ``[rbp+16+8*i]`` holding param ``i``); either way a
+    count sits in ``r10d``. The callee checks the count first (wrong
+    arity aborts ``TypeError``, like CPython), adopts each arg pointer
+    into its slot (ownership transfers; the caller must not decref),
+    inits the rest to ``None``, and runs the body. Falling off the end
+    returns ``None``. Native stack depth is the recursion limit; deep
+    recursion faults instead of aborting cleanly (documented, not
+    guarded).
 
     Args:
         tree: Module sizing the shared temp-area upper bound.
@@ -719,15 +736,24 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
     )
     sym = _fn_sym(name)
     lines = _header_lines(sym)
-    lines += _prologue_lines(frame, _frame_bytes(tree, frame))
-    lines += [
-        f"# adopt params: caller pushed arg0..arg{nparams - 1 if nparams else 0}, count in r10d",
-        f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
-        f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
-    ]
-    for i in range(nparams):
-        lines.append(f"mov rax, [rbp+{16 + 8 * i}]  # arg{i}: caller's owned ref, adopted not increfed")
-        lines.append(f"mov {_slot(frame, slots[i])}, rax  # param slot takes ownership; caller forgets it")
+    lines += _prologue_lines(frame, _frame_bytes(tree, frame), nparams)
+    if nparams <= len(REG_ARG_ORDER):
+        lines += [
+            f"# adopt params: caller passed arg0..arg{nparams - 1 if nparams else 0} in registers, count in r10d",
+            f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
+            f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
+        ]
+        for i in range(nparams):
+            lines.append(f"mov {_slot(frame, slots[i])}, {REG_ARG_ORDER[i]}  # arg{i}: caller's owned ref, adopted not increfed")
+    else:
+        lines += [
+            f"# adopt params: wide call, caller pushed arg0..arg{nparams - 1} on the stack, count in r10d",
+            f"cmp r10d, {nparams}  # arity check first: CPython raises TypeError here",
+            f"jne abort_type  # shared runtime stub: one stderr line, exit 1",
+        ]
+        for i in range(nparams):
+            lines.append(f"mov rax, [rbp+{16 + 8 * i}]  # arg{i}: caller's owned ref on the stack, adopted not increfed")
+            lines.append(f"mov {_slot(frame, slots[i])}, rax  # param slot takes ownership; caller forgets it")
     lines.append(f"# body of {name} (every return jumps forward to .Lret_{sym}):")
     # Body statements are emitted into a buffer so the shared epilogue
     # can be appended once, after them, under the return label.
@@ -1028,14 +1054,17 @@ def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:
 
 
 def _emit_user_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
-    """Emit a call to a user-defined function with stack-passed args.
+    """Emit a call to a user-defined function, registers first.
 
-    Each arg is evaluated to an owned temp, then all are pushed in
-    reverse so arg0 lands deepest (``[rbp+16]`` in the callee). An odd
-    count gets an 8-byte pad so the ``call`` sees 16-aligned ``rsp``;
-    the count travels in ``r10d`` for the callee's arity check. The
-    callee adopts every arg (no incref); the caller just pops the stack
-    afterwards and owns the returned ``rax``.
+    Each arg is evaluated to an owned temp, then moved into the
+    ``REG_ARG_ORDER`` registers; the count travels in ``r10d`` for the
+    callee's arity check. No stack traffic means no alignment pad and no
+    cleanup: ``rsp`` never moves, so the ``call`` always sees a
+    16-aligned ``rsp``. Calls wider than the register file keep the
+    legacy layout (args pushed reversed so arg0 lands deepest at
+    ``[rbp+16]`` in the callee, with an 8-byte pad for odd counts).
+    The callee adopts every arg (no incref); the caller owns the
+    returned ``rax``.
 
     Args:
         name: Validated function name in the global table.
@@ -1047,11 +1076,26 @@ def _emit_user_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -
         Assembly lines leaving the owned result in rax.
     """
     n = len(args)
-    lines = [f"# call {name}(...) ({n} args on the stack, count in r10d)"]
+    lines = [f"# call {name}(...) ({n} args in registers, count in r10d)"]
     sub = depth + n + 1
     for i, arg in enumerate(args):
         lines += _emit_expr(arg, frame, sub)
         lines.append(f"mov {_temp(frame, depth + i)}, rax  # park owned arg{i}")
+    if n <= len(REG_ARG_ORDER):
+        # Registers are caller-saved and no call sits between these
+        # moves and the call, so the args survive intact. rsp never
+        # moves, so no pad and no cleanup: alignment holds by itself.
+        for i in range(n):
+            lines.append(f"mov {REG_ARG_ORDER[i]}, {_temp(frame, depth + i)}  # arg{i} -> register (owned ref travels with it)")
+        lines += [
+            f"mov r10d, {n}  # argc for the callee's arity check",
+            f"call {_fn_sym(name)}  # rax = owned result; args adopted, not borrowed",
+        ]
+        return lines
+    lines[0] = f"# call {name}(...) ({n} args on the stack, count in r10d)"
+    lines += [
+        "# wide call: register file exhausted, falling back to the stack layout",
+    ]
     # Pad FIRST so the args always sit directly above the return address:
     # [rbp+16+8*i] is arg i regardless of parity. Padding after the pushes
     # would wedge a dead slot between the return address and arg0.
