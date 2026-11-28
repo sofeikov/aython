@@ -265,12 +265,18 @@ RUNTIME_INT_SHL = "int_shl"
 RUNTIME_INT_SHR = "int_shr"
 RUNTIME_INT_INVERT = "int_invert"
 RUNTIME_SET_UPDATE = "set_update"
+RUNTIME_SET_CLEAR = "set_clear"
+RUNTIME_SET_COPY = "set_copy"
 RUNTIME_SET_UNION_ITER = "set_union_iter"
 RUNTIME_SET_INTERSECTION_ITER = "set_intersection_iter"
 RUNTIME_SET_DIFFERENCE_ITER = "set_difference_iter"
 RUNTIME_SET_SYMDIFF_ITER = "set_symdiff_iter"
 RUNTIME_SET_ISSUBSET_ITER = "set_issubset_iter"
 RUNTIME_SET_ISSUPERSET_ITER = "set_issuperset_iter"
+RUNTIME_SET_ISDISJOINT_ITER = "set_isdisjoint_iter"
+RUNTIME_SET_DIFFERENCE_UPDATE = "set_difference_update"
+RUNTIME_SET_INTERSECTION_UPDATE = "set_intersection_update"
+RUNTIME_SET_SYMDIFF_UPDATE = "set_symmetric_difference_update"
 RUNTIME_OBJ_UPDATE = "obj_update"
 # Immortal singletons owned by the runtime; incref/decref are no-ops.
 SINGLETON_NONE = "aython_none"
@@ -3177,7 +3183,45 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         return _emit_method_value(RUNTIME_ENUMERATE, [node.args[0], node.args[1]], frame, depth)
     if isinstance(func, ast.Name) and func.id == "zip":
         return _emit_method_value(RUNTIME_ZIP, [node.args[0], node.args[1]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "set":
+        if not node.args:
+            return _emit_method_value(RUNTIME_SET_NEW, [], frame, depth)
+        return _emit_set_ctor(node.args[0], frame, depth)
     raise CodegenError("unexpected call in codegen")
+
+
+def _emit_set_ctor(arg: ast.expr, frame: Frame, depth: int) -> list[str]:
+    """Emit ``set(iterable)`` via ``set_new`` plus ``set_update``.
+
+    A fresh empty set is allocated first, then the iterable's elements
+    are added with the shared update path (set fast paths or the generic
+    positional loop), so table order and error kinds match the
+    ``update`` method exactly. The iterable temp is released afterwards;
+    the new set is the owned result.
+
+    Args:
+        arg: Already-validated iterable expression.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; two spill slots plus evaluation depth.
+
+    Returns:
+        Assembly lines leaving the owned new set in rax.
+    """
+    src, dst = _temp(frame, depth), _temp(frame, depth + 1)
+    sub = depth + 2
+    lines = _emit_expr(arg, frame, sub)
+    lines += [
+        f"mov {src}, rax  # park the owned iterable",
+        f"call {RUNTIME_SET_NEW}  # rax = new owned empty set",
+        f"mov {dst}, rax  # park the new set across the update",
+        f"mov rdi, {dst}  # arg1 = new set (helper borrows it)",
+        f"mov rsi, {src}  # arg2 = iterable (helper borrows it)",
+        f"call {RUNTIME_SET_UPDATE}  # add every element (aborts TypeError if bad)",
+        f"mov rdi, {src}  # release the iterable",
+        f"call {RUNTIME_DECREF}  # (the new set keeps its own element increfs)",
+        f"mov rax, {dst}  # rax = owned new set for our caller",
+    ]
+    return lines
 
 
 def _owned_none_lines() -> list[str]:
@@ -3310,14 +3354,18 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
     on arity: no argument pops the last list element (or an arbitrary
     set element, like CPython), one argument pops a list index or dict
     key (a TypeError on a set, like CPython), two arguments pop a dict
-    key with a fallback. Set ``add``/``discard``/``update`` mutate and
+    key with a fallback. Set ``add``/``discard``/``update``/
+    ``difference_update``/``intersection_update``/
+    ``symmetric_difference_update``/``clear`` mutate and
     return ``None``; ``remove`` shares the list helper, which branches on
     the receiver tag (missing set members abort ``KeyError``, like
     CPython); ``update`` shares the ``obj_update`` dispatcher, which
     branches to dict or set logic on the receiver tag. The set
-    builders/queries (``union`` etc.) take one iterable-or-set argument
-    and return fresh sets or bools; a non-set receiver aborts
-    ``TypeError``, like CPython.
+    builders/queries (``union`` etc. plus ``copy``/``isdisjoint``) take
+    one iterable-or-set argument (none for ``copy``) and return fresh
+    sets or bools; a non-set receiver aborts ``TypeError``, like CPython.
+    ``set(iterable)`` builds via ``set_new`` plus ``set_update``, so the
+    constructor shares the update table order and error kinds.
 
     Args:
         attr: Validated method name.
@@ -3342,6 +3390,18 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
         return _emit_method_void(RUNTIME_SET_DISCARD, [receiver, args[0]], frame, depth)
     if attr == "update":
         return _emit_method_void(RUNTIME_OBJ_UPDATE, [receiver, args[0]], frame, depth)
+    if attr == "clear":
+        return _emit_method_void(RUNTIME_SET_CLEAR, [receiver], frame, depth)
+    if attr == "copy":
+        return _emit_method_value(RUNTIME_SET_COPY, [receiver], frame, depth)
+    if attr == "isdisjoint":
+        return _emit_method_value(RUNTIME_SET_ISDISJOINT_ITER, [receiver, args[0]], frame, depth)
+    if attr == "difference_update":
+        return _emit_method_void(RUNTIME_SET_DIFFERENCE_UPDATE, [receiver, args[0]], frame, depth)
+    if attr == "intersection_update":
+        return _emit_method_void(RUNTIME_SET_INTERSECTION_UPDATE, [receiver, args[0]], frame, depth)
+    if attr == "symmetric_difference_update":
+        return _emit_method_void(RUNTIME_SET_SYMDIFF_UPDATE, [receiver, args[0]], frame, depth)
     if attr == "intersection":
         return _emit_method_value(RUNTIME_SET_INTERSECTION_ITER, [receiver, args[0]], frame, depth)
     if attr == "union":

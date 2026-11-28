@@ -32,14 +32,17 @@ single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``; set ordering is the subset test), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
 ``write_file``/``append_file``/``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
-``zip``/``reversed``, methods
+``zip``/``reversed``, ``set`` (no argument for an empty set, one iterable
+like CPython ``set([1, 2])``), methods
 (``str``: ``split``/``join``/``find``/``replace``/``strip``/``lstrip``/
 ``rstrip``/``upper``/``lower``/``startswith``/``endswith``/``splitlines``/
 ``count``;
 ``list``: ``append``/``extend``/``pop``/``remove``;
 ``set``: ``add``/``remove``/``discard``/``pop``/``update``/
 ``intersection``/``union``/``difference``/``symmetric_difference``/
-``issubset``/``issuperset``; ``dict``:
+``issubset``/``issuperset``/``clear``/``copy``/``isdisjoint``/
+``difference_update``/``intersection_update``/
+``symmetric_difference_update``; ``dict``:
 ``get``/``pop``/``keys``/``values``/``items``/``update``/
 ``setdefault``) or to a user-defined function.
 """
@@ -755,8 +758,10 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
 # (minimum, maximum) pairs. sorted/min/max/abs/reversed take exactly one
 # iterable; sum/enumerate take an optional second (start); zip takes
 # exactly two iterables (multi-arg min/max, sorted key/reverse, zip 0/1/3+
-# and enumerate/reversed extra args are refused, documented).
+# and enumerate/reversed extra args are refused, documented). ``set``
+# takes no argument (empty set) or one iterable, like CPython.
 BUILTIN_ARITIES: dict[str, tuple[int, int]] = {
+    "set": (0, 1),
     "sorted": (1, 1),
     "min": (1, 1),
     "max": (1, 1),
@@ -777,6 +782,10 @@ BUILTIN_ARITIES: dict[str, tuple[int, int]] = {
 # like CPython. ``update`` covers both dicts (one dict arg) and sets (one
 # iterable arg); the runtime dispatches on the receiver tag. The set
 # query/builders below all take exactly one iterable-or-set argument.
+# ``clear``/``copy`` take none; ``isdisjoint`` and the in-place updates
+# (``difference_update``/``intersection_update``/
+# ``symmetric_difference_update``) each take one iterable, like CPython
+# (CPython's multi-arg update forms stay refused: exactly one argument).
 METHOD_ARITIES: dict[str, tuple[int, int]] = {
     "append": (1, 1),
     "extend": (1, 1),
@@ -790,6 +799,12 @@ METHOD_ARITIES: dict[str, tuple[int, int]] = {
     "symmetric_difference": (1, 1),
     "issubset": (1, 1),
     "issuperset": (1, 1),
+    "clear": (0, 0),
+    "copy": (0, 0),
+    "isdisjoint": (1, 1),
+    "difference_update": (1, 1),
+    "intersection_update": (1, 1),
+    "symmetric_difference_update": (1, 1),
     "split": (0, 1),
     "join": (1, 1),
     "find": (1, 3),

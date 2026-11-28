@@ -1187,8 +1187,10 @@ class Fuzzer:
         present members, while ``discard`` takes anything. Derived sets
         (difference, union, intersection, symmetric difference via
         operators or methods, all with set operands only so tracking
-        stays exact) assign fresh tracked sets; ``update`` mutates in
-        place. Order-observable output (``print``
+        stays exact) assign fresh tracked sets; ``update`` and the other
+        in-place updates mutate in place; ``clear`` empties; ``copy``
+        and ``set(...)`` build fresh tracked sets. Order-observable
+        output (``print``
         of the set itself) only ever covers deterministic-hash members.
 
         Args:
@@ -1211,7 +1213,7 @@ class Fuzzer:
             return [f"{name} = {{{elts}}}" if elts else f"{name} = {{0}} - {{0}}"]
         name = r.choice(sorted(env.sets))
         cur = env.sets[name]
-        choices = ["add", "discard", "remove", "pop", "len", "contains", "eq", "subset", "diff", "unionop", "isectop", "symdiffop", "union", "isect", "sdiff", "ssymdiff", "update", "issub", "issuper", "print"]
+        choices = ["add", "discard", "remove", "pop", "len", "contains", "eq", "subset", "diff", "unionop", "isectop", "symdiffop", "union", "isect", "sdiff", "ssymdiff", "update", "issub", "issuper", "clear", "copy", "isdisjoint", "diffupdate", "isectupdate", "symdiffupdate", "setctor", "print"]
         if cur and self._set_ints_only(cur):
             choices += ["sorted", "minmax", "sum"]
         op = r.choice(choices)
@@ -1312,6 +1314,40 @@ class Fuzzer:
         if op == "issuper" and len(env.sets) >= 2:
             other = r.choice(sorted(n for n in env.sets if n != name))
             return [f"print(({name}.issuperset({other})))"]
+        if op == "clear":
+            cur.clear()
+            return [f"{name}.clear()"]
+        if op == "copy":
+            fresh = self.fresh("e")
+            env.sets[fresh] = set(cur)
+            if scope is not None:
+                scope.append(fresh)
+            return [f"{fresh} = {name}.copy()"]
+        if op == "isdisjoint" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            return [f"print(({name}.isdisjoint({other})))"]
+        if op == "diffupdate" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            cur.difference_update(env.sets[other])
+            return [f"{name}.difference_update({other})"]
+        if op == "isectupdate" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            cur.intersection_update(env.sets[other])
+            return [f"{name}.intersection_update({other})"]
+        if op == "symdiffupdate" and len(env.sets) >= 2:
+            other = r.choice(sorted(n for n in env.sets if n != name))
+            cur.symmetric_difference_update(env.sets[other])
+            return [f"{name}.symmetric_difference_update({other})"]
+        if op == "setctor":
+            fresh = self.fresh("e")
+            if scope is not None:
+                scope.append(fresh)
+            if not env.sets or r.random() < 0.4:
+                env.sets[fresh] = set()
+                return [f"{fresh} = set()"]
+            other = r.choice(sorted(env.sets))
+            env.sets[fresh] = set(env.sets[other])
+            return [f"{fresh} = set({other})"]
         if op == "print":
             return [f"print({name})"]
         if op == "sorted":
