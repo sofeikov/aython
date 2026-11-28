@@ -15,11 +15,12 @@ import logging
 import platform
 import re
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .judge import build_program, find_runtime
+from .judge import CPYTHON_CMD, build_program, find_runtime
 
 log = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ def bench_one(source: Path, runtime_src: Path, repeat: int) -> BenchResult:
             if side == "elf":
                 times["elf"] = time_argv([str(elf_path)], RUN_TIMEOUT_S)
             else:
-                times["py"] = time_argv(["python3", str(source)], RUN_TIMEOUT_S)
+                times["py"] = time_argv([CPYTHON_CMD, str(source)], RUN_TIMEOUT_S)
         result.elf_times.append(times["elf"])
         result.py_times.append(times["py"])
         log.info("%s round %d/%d: elf %.3fs py %.3fs", source.name, i + 1, repeat, times["elf"], times["py"])
@@ -138,6 +139,35 @@ def bench_many(sources: list[Path], runtime_src: Path, repeat: int) -> list[Benc
     return [bench_one(path, runtime_src, repeat) for path in sources]
 
 
+def cpython_info() -> tuple[str, str]:
+    """Describe the timed CPython interpreter for the bench report.
+
+    Queries the same ``CPYTHON_CMD`` binary the rounds execute, so the
+    recorded version is the one actually timed. Falls back to this
+    process's interpreter if the query fails.
+
+    Returns:
+        The ``(version, build)`` pair: dotted version plus the
+        whitespace-flattened one-line ``sys.version`` build string.
+    """
+    try:
+        proc = subprocess.run(
+            [CPYTHON_CMD, "-c", "import platform, sys; print(platform.python_version()); print(sys.version)"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        parts = proc.stdout.strip().splitlines()
+        if len(parts) >= 2:
+            return parts[0].strip(), " ".join(parts[1].split())
+        if parts:
+            return parts[0].strip(), parts[0].strip()
+    return platform.python_version(), " ".join(sys.version.split())
+
+
 def render_markdown(results: list[BenchResult], repeat: int) -> str:
     """Render results as a Markdown table with a reading guide.
 
@@ -148,8 +178,13 @@ def render_markdown(results: list[BenchResult], repeat: int) -> str:
     Returns:
         Full Markdown document text.
     """
+    version, build = cpython_info()
     lines = [
         f"# Bench results ({machine_tag()})",
+        "",
+        f"CPython {version} ({build}).",
+        f"Commands timed per program: ELF `<program>.elf` with no arguments; "
+        f"CPython `{CPYTHON_CMD} <program>` with no arguments.",
         "",
         f"Best of {repeat} alternating rounds per program. Ratio is ELF best divided by CPython best: below 1 favors the ELF, above 1 favors CPython. Times are wall-clock seconds on native hardware; see docs/bench-design.md for the method and what the numbers do and do not say.",
         "",

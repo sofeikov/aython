@@ -71,8 +71,9 @@ class Env:
 
 # ASCII-only pool for generated literals (non-ASCII is refused outright).
 STR_LITERALS = ["hi", "hey", "abc", "x", "yo!", "a b", "", "q"]
-# Exception kinds the fuzzer may raise or catch (runtime-supported subset).
-TRY_KINDS = ["TypeError", "IndexError", "KeyError", "ValueError", "RuntimeError", "ZeroDivisionError", "OverflowError"]
+# Exception kinds the fuzzer may raise or catch (runtime-supported set,
+# mirroring frontend.EXC_KINDS minus the catch-all ``Exception``).
+TRY_KINDS = ["TypeError", "IndexError", "KeyError", "ValueError", "RuntimeError", "ZeroDivisionError", "OverflowError", "MemoryError", "RecursionError"]
 
 
 class Fuzzer:
