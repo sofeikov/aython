@@ -45,6 +45,10 @@ EXPECT_REJECT = "reject"
 CPYTHON_CMD = "python3"
 ASSEMBLER_CMD = "as"
 LINKER_CMD = "cc"
+# Math library for libm helpers the runtime calls (``int_pow`` uses libc
+# ``pow``); linked everywhere the runtime object is linked, including the
+# leak-probe harness below.
+LINK_MATH_LIB = "-lm"
 ELF_TIMEOUT_S = 5
 CPYTHON_TIMEOUT_S = 5
 # Generated artifact suffixes next to the source file.
@@ -158,7 +162,7 @@ def build_program(source: Path, runtime_src: Path) -> Path:
     subprocess.run([ASSEMBLER_CMD, "-o", str(obj_path), str(asm_path)], check=True)
     subprocess.run([ASSEMBLER_CMD, "-o", str(runtime_obj), str(runtime_src)], check=True)
     subprocess.run(
-        [LINKER_CMD, "-o", str(elf_path), str(obj_path), str(runtime_obj)],
+        [LINKER_CMD, "-o", str(elf_path), str(obj_path), str(runtime_obj), LINK_MATH_LIB],
         check=True,
     )
     return elf_path
@@ -514,6 +518,7 @@ def leak_check(source: Path, runtime_src: Path) -> CheckResult:
                 str(prog_obj),
                 str(runtime_obj),
                 str(harness_obj),
+                LINK_MATH_LIB,
                 f"-Wl,-e,{LEAK_ENTRY}",
             ],
             check=True,

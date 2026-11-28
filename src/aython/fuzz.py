@@ -16,8 +16,9 @@ bounded anonymous iterables (never a tracked name being mutated) and
 comprehensions use single- or multi-``for`` shapes with ``if`` filters
 plus optional one-level nesting, and calls
 form a DAG (later functions may call earlier ones only; recursion stays
-in the curated corpus). Integer literals stay small so i64 overflow
-cannot occur; any ``OverflowError``-vs-success split would be the
+in the curated corpus). Integer literals stay small and ``**`` takes
+small non-negative literal exponents 0-4, so i64 overflow needs a tall
+power tower; any ``OverflowError``-vs-success split would be the
 documented bigint divergence and is classified separately rather than
 failing. Floats stay finite and small (no inf/nan literals; verified
 separately that inf/nan print and compute identically on both sides, so
@@ -172,9 +173,11 @@ class Fuzzer:
         """Render a small integer expression (never divides by zero).
 
         Division and modulo take nonzero literal divisors; shifts take
-        small literal counts (0-5, never negative); everything else
-        recurses with a depth cap. Values stay far inside i64, so no
-        shift overflows and no ``OverflowError`` divergence can arise.
+        small literal counts (0-5, never negative) and power takes a small
+        non-negative literal exponent (0-4), so only a tall power tower can
+        still overflow (classified as the known divergence); everything else
+        recurses with a depth cap. Values stay far inside i64, so no shift
+        overflows and no ``OverflowError`` divergence can arise outside towers.
 
         Args:
             env: Names available for operands.
@@ -190,7 +193,11 @@ class Fuzzer:
             return str(r.randint(INT_LO, INT_HI))
         if r.random() < 0.12:
             return f"(~{self.int_expr(env, depth - 1)})"
-        op = r.choice(["+", "-", "*", "//", "%", "|", "&", "^", "<<", ">>"])
+        op = r.choice(["+", "-", "*", "//", "%", "|", "&", "^", "<<", ">>", "**"])
+        if op == "**":
+            left = self.int_expr(env, depth - 1)
+            right = str(r.randint(0, 4))
+            return f"({left} ** {right})"
         left = self.int_expr(env, depth - 1)
         if op in ("//", "%"):
             right = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))

@@ -1,0 +1,2 @@
+# mvp: abort:ValueError
+print((-2.0) ** 0.5)
