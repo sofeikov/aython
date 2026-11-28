@@ -1,6 +1,6 @@
 # Get started
 
-Write a straight-line program, run it as a native executable, and check it against CPython.
+Write a program, run it as a native executable, and check it against CPython.
 
 ## Requirements
 
@@ -18,17 +18,22 @@ uv sync
 ## Write a program
 
 ```python
-a = 6 * 7
-b = a + 1
-c = [a, b]
-c.append(a // 2)
-print(c)      # [42, 43, 21]
-print(len(c)) # 3
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+for i in range(6):
+    print(fib(i))  # 0 1 1 2 3 5
+try:
+    print(1 // 0)
+except ZeroDivisionError:
+    print("caught")
 ```
 
-Allowed: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `print`, `len`, `a.append(v)`; ints, `True`/`False`/`None`, lists; `+ - * // %` with Python floor semantics, unary `-`, `not`, single comparisons, `a[i]`. Refused with `aython: unsupported: ...`: `if`, `while`, `for`, `def`, `and`/`or`, strings, dicts, imports.
+Allowed: assignment (including `a[i] = v` and `+=`/`-=`/`*=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, strings, dicts (keys), and `range(...)`, `try`/`except` (no `else`, `finally`, or `as`), `raise <Kind>`, `and`/`or` chains, top-level `def` with positional args and `return`, `print`, `len`, `a.append(v)`; ints, `True`/`False`/`None`, ASCII strings, lists, dicts, ranges; `+ - * // %` with Python floor semantics, unary `-`, `not`, single comparisons, `a[i]`, `a[lo:hi]` slices. Refused with `aython: unsupported: ...`: imports, and anything outside that list.
 
-Integers are boxed signed 64-bit. Overflow aborts (`aython: OverflowError`) instead of growing a bigint.
+Integers are boxed signed 64-bit (small ints from -5 to 256 are shared singletons, like CPython's cache). Overflow aborts (`aython: OverflowError`) instead of growing a bigint. A runtime failure with no matching `except` prints one line to stderr and exits 1 — no tracebacks.
 
 ## Run it
 
@@ -38,7 +43,7 @@ From the repo root:
 uv run aython run demo.py
 ```
 
-This writes `demo.s.gen`, `demo.o`, `demo.elf` next to the source, then executes the ELF. A runtime failure prints one line to stderr and exits 1 — no tracebacks in the MVP.
+This writes `demo.s.gen`, `demo.o`, `demo.elf` next to the source, then executes the ELF.
 
 ## Check it against CPython
 
