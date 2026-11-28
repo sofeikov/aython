@@ -59,6 +59,10 @@ log = logging.getLogger(__name__)
 # i64 (no overflow possible); small loop bounds keep output short.
 INT_LO = -20
 INT_HI = 20
+# Shift counts stay in this closed range: never negative (which would
+# abort ValueError) and small enough that no left shift overflows i64.
+SHIFT_LO = 0
+SHIFT_HI = 5
 MAX_LIST_LEN = 4
 MAX_TUPLE_LEN = 4
 MAX_LOOP = 5
@@ -167,8 +171,10 @@ class Fuzzer:
     def int_expr(self, env: Env, depth: int) -> str:
         """Render a small integer expression (never divides by zero).
 
-        Division and modulo take nonzero literal divisors; everything
-        else recurses with a depth cap. Values stay far inside i64.
+        Division and modulo take nonzero literal divisors; shifts take
+        small literal counts (0-5, never negative); everything else
+        recurses with a depth cap. Values stay far inside i64, so no
+        shift overflows and no ``OverflowError`` divergence can arise.
 
         Args:
             env: Names available for operands.
@@ -182,10 +188,14 @@ class Fuzzer:
             if env.ints and r.random() < 0.5:
                 return r.choice(env.ints)
             return str(r.randint(INT_LO, INT_HI))
-        op = r.choice(["+", "-", "*", "//", "%", "|", "&", "^"])
+        if r.random() < 0.12:
+            return f"(~{self.int_expr(env, depth - 1)})"
+        op = r.choice(["+", "-", "*", "//", "%", "|", "&", "^", "<<", ">>"])
         left = self.int_expr(env, depth - 1)
         if op in ("//", "%"):
             right = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))
+        elif op in ("<<", ">>"):
+            right = str(r.randint(SHIFT_LO, SHIFT_HI))
         else:
             right = self.int_expr(env, depth - 1)
         return f"({left} {op} {right})"

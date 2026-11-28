@@ -73,8 +73,10 @@ BINOP_SPELLING = {
     ast.BitOr: "|",
     ast.BitAnd: "&",
     ast.BitXor: "^",
+    ast.LShift: "<<",
+    ast.RShift: ">>",
 }
-UNARY_SPELLING = {ast.USub: "-", ast.Not: "not"}
+UNARY_SPELLING = {ast.USub: "-", ast.Invert: "~", ast.Not: "not"}
 CMP_SPELLING = {
     ast.Lt: "<",
     ast.LtE: "<=",
@@ -709,7 +711,7 @@ class _Dumper:
             The ``(binop ...)`` sexp.
 
         Raises:
-            SexpError: On power, shifts, or other operators.
+            SexpError: On power or other operators.
         """
         line = node.lineno
         if type(node.op) not in BINOP_SPELLING:
@@ -729,11 +731,13 @@ class _Dumper:
             The ``(unary ...)`` sexp.
 
         Raises:
-            SexpError: On ``+x``/``~x``.
+            SexpError: On ``+x``.
         """
         line = node.lineno
         if isinstance(node.op, ast.Not):
             return f"(unary not {self.expr(node.operand)})"
+        if isinstance(node.op, ast.Invert):
+            return f"(unary ~ {self.expr(node.operand)})"
         if not isinstance(node.op, ast.USub):
             raise _unsupported(line)
         operand = node.operand

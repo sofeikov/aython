@@ -852,6 +852,12 @@ s_caret:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "^"  # caret spelling
 s_amp:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "&"  # ampersand spelling
+s_shl:  # slice-shifts spelling for the << operator
+    .asciz "<<"  # shift-left spelling
+s_shr:  # slice-shifts spelling for the >> operator
+    .asciz ">>"  # shift-right spelling
+s_tilde:  # slice-shifts spelling for the ~ operator
+    .asciz "~"  # invert spelling
 s_not:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "not"  # not spelling
 s_and:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -940,7 +946,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # r12 (threaded through every call, never reloaded), return the node
 # in rax (0 = refused, rdx = offending token) and the new cursor in
 # rdx. Refusals set err_ptr/err_len, then return 0 up the chain.
-# Aux op ids: binop 1+ 2- 3* 4/ 5// 6%; unary 1- 2not; boolop 1and
+# Aux op ids: binop 1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 11<< 12>> (10 stays
+# free for the power slice); unary 1- 2not 3~; boolop 1and
 # 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; aug 1+= 2-= 3*=.
 .Pparse:  # tokens complete: parse the array, print the sexp, exit
     mov rax, [rip + tok_base]  # rax = first token
@@ -2050,7 +2057,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     push r13  # r13d keeps the operator id
     push r14  # r14 keeps the left node
     push r15  # r15 keeps the right node
-    call .Padd  # rax = left, rdx = cursor past it
+    call .Pshift  # slice-shifts: rax = left, rdx = cursor past it
     test rax, rax  # left refused?
     jz .Pband_fail  # yes: unwind with 0
     mov r14, rax  # r14 = left node
@@ -2067,7 +2074,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov r13d, 9  # r13d = aux id 9 for &
 .Pband_term:  # r13d holds the aux id: parse the next term
     lea rdi, [rbx + 32]  # rdi = cursor past the operator
-    call .Padd  # rax = right, rdx = cursor past it
+    call .Pshift  # slice-shifts: rax = right, rdx = cursor past it
     test rax, rax  # right refused?
     jz .Pband_fail  # yes: unwind with 0
     mov r15, rax  # r15 = right node
@@ -2091,6 +2098,83 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbp  # restore rbp
     ret  # back to the caller with the node
 .Pband_fail:  # a sub-parse refused: rax = 0, rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back up the chain with 0 (rdx untouched)
+# ---- slice shifts: << >> level (CPython: tighter than &, looser than +) ----
+# Pband calls Pshift, Pshift calls Padd. Like power's `**`, shifts arrive
+# as two adjacent single-byte tokens (the tokenizer only pairs `//` etc.),
+# so a pair counts only when both bytes match AND touch (second text
+# pointer is exactly first + 1): `a < < b` stays a refused comparison.
+.Pshift:  # parse << >> chains at rdi (left-associative, tighter than &)
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # r13d keeps the operator id
+    push r14  # r14 keeps the left node
+    push r15  # r15 keeps the right node
+    call .Padd  # rax = left, rdx = cursor past it
+    test rax, rax  # left refused?
+    jz .Pshift_fail  # yes: unwind with 0
+    mov r14, rax  # r14 = left node
+    mov rbx, rdx  # rbx = cursor after the left side
+.Pshift_loop:  # check for one more <<- or >>-term at rbx
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pshift_done  # no: the chain ends here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pshift_done  # no: the chain ends here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x3c  # "<"?
+    je .Pshift_lt  # yes: maybe "<<"
+    cmp al, 0x3e  # ">"?
+    jne .Pshift_done  # no: the chain ends here
+    mov r13d, 12  # r13d = aux id 12 for >>
+    jmp .Pshift_pair  # share the adjacency check
+.Pshift_lt:  # "<" at rbx: maybe "<<"
+    mov r13d, 11  # r13d = aux id 11 for <<
+.Pshift_pair:  # r13d holds the aux id: the mate must touch this byte
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pshift_done  # no: a lone < or >, not a shift
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte?
+    jne .Pshift_done  # no: `<=`/`>=` end the chain here
+    mov rax, [rbx + 24]  # rax = first operator text pointer
+    mov rcx, [rbx + 32 + 24]  # rcx = second operator text pointer
+    lea rdx, [rax + 1]  # rdx = where the mate must start to be one token
+    cmp rcx, rdx  # mate adjacent (no space between the bytes)?
+    jne .Pshift_done  # no: spaced `< <` stays a comparison
+    mov dl, [rax]  # dl = first operator byte again (rax was reloaded)
+    cmp byte ptr [rcx], dl  # mate the same byte (`<` vs `>`)?
+    jne .Pshift_done  # no: `< >` ends the chain here
+.Pshift_term:  # r13d holds the aux id: parse the next term
+    lea rdi, [rbx + 64]  # rdi = cursor past both operator bytes
+    call .Padd  # rax = right, rdx = cursor past it
+    test rax, rax  # right refused?
+    jz .Pshift_fail  # yes: unwind with 0
+    mov r15, rax  # r15 = right node
+    mov rbx, rdx  # rbx = cursor after the right side
+    mov esi, [r14 + 8]  # esi = left line (low half of info)
+    mov rdi, 20  # rdi = tag BINOP
+    mov edx, r13d  # rdx = aux operator id
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = BINOP node (clobbers rdi/rsi/rdx/rcx only)
+    mov [rax + 24], r14  # child 0 = left
+    mov [rax + 32], r15  # child 1 = right
+    mov r14, rax  # r14 = combined left side
+    jmp .Pshift_loop  # check for one more term
+.Pshift_done:  # chain complete: r14 holds the node, rbx the cursor
+    mov rax, r14  # rax = the combined node
+    mov rdx, rbx  # rdx = cursor after the last term
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the node
+.Pshift_fail:  # a sub-parse refused: rax = 0, rdx = offending token
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -6342,7 +6426,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_binop]  # "(binop" head
     call .Pemit_c  # write the head
     mov rax, [rbx + 8]  # rax = info word
-    shr rax, 32  # rax = aux id (1+ 2- 3* 4/ 5// 6% 7| 8^ 9&)
+    shr rax, 32  # rax = aux id (1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 11<< 12>>)
     cmp rax, 1  # "+"?
     je .Ppr_bplus  # yes: spell " +"
     cmp rax, 2  # "-"?
@@ -6359,7 +6443,13 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_bpipe  # yes: spell " |"
     cmp rax, 8  # "^"?
     je .Ppr_bcaret  # yes: spell " ^"
-    jmp .Ppr_bamp  # otherwise: spell " &"
+    cmp rax, 9  # "&"?
+    je .Ppr_bamp  # yes: spell " &"
+    cmp rax, 11  # "<<"?
+    je .Ppr_bshl  # yes: spell " <<"
+    cmp rax, 12  # ">>"?
+    je .Ppr_bshr  # yes: spell " >>"
+    jmp .Ppr_bamp  # otherwise: spell " &" (unreachable: no other aux)
 .Ppr_bplus:  # spell " +"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
@@ -6414,6 +6504,18 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_amp]  # "&" spelling
     call .Pemit_c  # write it
     jmp .Ppr_binop_kids  # share the children path
+.Ppr_bshl:  # spell " <<" (slice shifts)
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_shl]  # "<<" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_binop_kids  # share the children path
+.Ppr_bshr:  # spell " >>" (slice shifts)
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_shr]  # ">>" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_binop_kids  # share the children path
 .Ppr_binop_kids:  # left and right follow the operator
     xor r13d, r13d  # r13 = first child index
     mov r14, [rbx + 16]  # r14 = child count
@@ -6425,14 +6527,22 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_unary]  # "(unary" head
     call .Pemit_c  # write the head
     mov rax, [rbx + 8]  # rax = info word
-    shr rax, 32  # rax = aux id (1 -, 2 not)
+    shr rax, 32  # rax = aux id (1 -, 2 not, 3 ~)
     cmp rax, 1  # "-"?
     je .Ppr_uminus  # yes: spell " -"
+    cmp rax, 3  # "~"?
+    je .Ppr_utilde  # yes: spell " ~"
     jmp .Ppr_unot  # otherwise: spell " not"
 .Ppr_uminus:  # spell " -"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_minus]  # "-" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_unary_kids  # share the children path
+.Ppr_utilde:  # spell " ~" (slice shifts)
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_tilde]  # "~" spelling
     call .Pemit_c  # write it
     jmp .Ppr_unary_kids  # share the children path
 .Ppr_unot:  # spell " not"
@@ -7029,7 +7139,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp al, 0x2b  # "+" plus?
     je .Punary_unsup  # yes: unary plus is refused
     cmp al, 0x7e  # "~" invert?
-    je .Punary_unsup  # yes: invert is refused
+    je .Punary_invert  # yes: slice-shifts inverts the operand
     jmp .Patom  # anything else: an atom starts here
 .Punary_notop:  # not an operator: check "not", else an atom
     cmp qword ptr [rdi], 1  # NAME kind?
@@ -7100,6 +7210,35 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov edx, 1  # rdx = aux 1 for "-"
     mov rcx, 1  # rcx = one child
     call .Palloc  # rax = UNARY node (clobbers rdi/rsi/rdx/rcx only)
+    mov [rax + 24], r15  # child 0 = operand
+    mov rdx, r14  # rdx = cursor past the operand
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the UNARY node (rdx = cursor)
+# ---- slice shifts: unary ~ (aux 3), mirroring minus without INT64_MIN ----
+.Punary_invert:  # "~" at rdi: invert the operand below
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the tilde token
+    push r13  # r13 keeps the operand line for the node
+    push r14  # placeholder callee-saved
+    push r15  # r15 keeps the operand node
+    mov rbx, rdi  # rbx = tilde token for the line number
+    lea rdi, [rbx + 32]  # rdi = cursor past "~"
+    call .Punary  # rax = operand, rdx = cursor past it
+    test rax, rax  # operand refused?
+    jz .Punary_fail  # yes: unwind with 0 (shared frame shape)
+    mov r15, rax  # r15 keeps the operand node
+    mov r14, rdx  # r14 keeps the cursor (.Palloc clobbers rdx)
+    mov eax, [rbx + 8]  # eax = tilde line (low half of info)
+    mov rsi, rax  # rsi = line for the UNARY node
+    mov rdi, 21  # rdi = tag UNARY
+    mov edx, 3  # rdx = aux 3 for "~"
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = UNARY node (rbx/r15 survive: callee-saved)
     mov [rax + 24], r15  # child 0 = operand
     mov rdx, r14  # rdx = cursor past the operand
     pop r15  # restore r15

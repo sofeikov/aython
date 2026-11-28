@@ -65,8 +65,9 @@ both sides accept, exit-1 parity when both refuse).
 Node layout (bump-allocated, 8-byte aligned): `+0` tag id,
 `+8` info word (high 32 = aux op id or leaf text length, low 32 =
 source line), `+16` child count, `+24` child pointers. Expression
-levels mirror CPython precedence (`or`/`and`/`not`/comparison/add/mul/
-unary/postfix); floats reassemble from adjacent `INT`/`OP(.)`/`NAME`
+levels mirror CPython precedence (`or`/`and`/`not`/comparison/`|`/
+`^`/`&`/shift/add/mul/unary/postfix); floats reassemble from adjacent
+`INT`/`OP(.)`/`NAME`
 tokens by pointer arithmetic (`1e-300` is four tokens); f-string
 fields re-tokenize inline from the same file image. Errors keep the
 track policy: one `parser: <what> (line N)` stderr line, exit 1, no

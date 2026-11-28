@@ -25,9 +25,9 @@ scope), ``f"..."`` strings with plain ``{expr}``
 interpolation over int/str/bool/None (no conversions or format specs),
 ``BinOp`` (``+ - * / // %``; ``-`` on two sets is the difference,
 ``|``/``&``/``^`` on two sets are union/intersection/symmetric difference
-and bitwise on two ints/bools),
+and bitwise on two ints/bools; ``<<``/``>>`` shift two ints/bools),
 ``UnaryOp``
-(``-``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
+(``-``, ``~``, ``not``), ``BoolOp`` (``and``/``or`` chains, short-circuiting),
 single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``; set ordering is the subset test), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
@@ -494,13 +494,17 @@ def _check_name_load(node: ast.Name, variables: list[str], scope: list[str] | No
 
 
 def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a binary operation (``+ - * / // %`` plus set ``| & ^``).
+    """Validate a binary operation (``+ - * / // %`` plus set ``| & ^`` and shifts).
 
     True division (``/``) always yields a float, like CPython (``7 / 2``
     is ``3.5``); the runtime promotes mixed int/float operands and aborts
     ``ZeroDivisionError`` on a zero divisor. Set ``-``/``|``/``&``/``^``
     dispatch in the runtime (bitwise on two ints/bools, ``TypeError``
-    on other mixes, like CPython).
+    on other mixes, like CPython). Shifts (``<<``/``>>``) take two
+    ints/bools with CPython precedence (tighter than ``&``, looser than
+    ``+``); a negative count aborts ``ValueError`` and an overflowing
+    left shift aborts ``OverflowError`` at runtime, like the other
+    int-only operators.
 
     Args:
         node: The ``BinOp`` node whose operands are checked recursively.
@@ -508,28 +512,32 @@ def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[st
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On power, shifts, or other operators.
+        FrontendError: On power or other operators.
     """
-    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BitOr, ast.BitAnd, ast.BitXor)):
+    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BitOr, ast.BitAnd, ast.BitXor, ast.LShift, ast.RShift)):
         raise _unsupported(f"binary operator {type(node.op).__name__}")
     check_expr(node.left, variables, funcs, scope)
     check_expr(node.right, variables, funcs, scope)
 
 
 def _check_unaryop(node: ast.UnaryOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a unary operation (``-x`` and ``not x`` only).
+    """Validate a unary operation (``-x``, ``~x``, and ``not x`` only).
 
     Args:
         node: The ``UnaryOp`` node. A literal ``-(2**63)`` spelling
             ``INT64_MIN`` is admitted even though the bare magnitude
-            overflows ``INT64_MAX``.
+            overflows ``INT64_MAX``. ``~x`` is exactly ``-x-1`` at
+            runtime, total over int-like operands.
         funcs: Function table for validating the operand.
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On ``+x``/``~x`` or bad operands.
+        FrontendError: On ``+x`` or bad operands.
     """
     if isinstance(node.op, ast.Not):
+        check_expr(node.operand, variables, funcs, scope)
+        return
+    if isinstance(node.op, ast.Invert):
         check_expr(node.operand, variables, funcs, scope)
         return
     if not isinstance(node.op, ast.USub):
