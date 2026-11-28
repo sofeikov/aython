@@ -11,6 +11,7 @@ from . import judge
 from . import bench as bench_mod
 from . import fuzz as fuzz_mod
 from . import tokdump as tokdump_mod
+from . import sexpdump as sexpdump_mod
 
 log = logging.getLogger("aython")
 
@@ -182,6 +183,36 @@ def tokdump(
     try:
         lines = tokdump_mod.dump_path(source)
     except tokdump_mod.TokError as exc:
+        sys.stderr.write(str(exc) + "\n")
+        raise typer.Exit(EXIT_FAIL) from exc
+    for line in lines:
+        sys.stdout.write(line + "\n")
+    raise typer.Exit(EXIT_OK)
+
+
+@app.command()
+def sexpdump(
+    source: Path = typer.Argument(..., help="Program .py file to parse."),
+    verbose: bool = typer.Option(False, help="Debug logging."),
+) -> None:
+    """Print the canonical sexp for ``source``, one line per statement.
+
+    This is the oracle for ``parser/parse.s``: the CI diff compares this
+    output byte-for-byte against the assembly tree printer. Printer
+    refusals exit 1 after one ``parser: ...`` stderr line, matching the
+    runtime's error policy.
+
+    Args:
+        source: Program file to parse.
+        verbose: Enable debug logging.
+
+    Returns:
+        Nothing; exits 1 on printer errors.
+    """
+    configure_logging(verbose)
+    try:
+        lines = sexpdump_mod.dump_path(source)
+    except sexpdump_mod.SexpError as exc:
         sys.stderr.write(str(exc) + "\n")
         raise typer.Exit(EXIT_FAIL) from exc
     for line in lines:
