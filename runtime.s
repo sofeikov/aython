@@ -80,6 +80,9 @@ type_range:  # label for range type tag
 .globl type_float  # make type_float visible to linker
 type_float:  # label for float type tag
     .quad 0x74616f6c66  # type tag bytes spelling float (5 chars, like str)
+.globl type_set  # make type_set visible to linker
+type_set:  # label for set type tag
+    .quad 0x00746573  # type tag bytes spelling set
 
 # Immortal singletons. refcnt = 2^62: real counts never get near it, so
 # incref/decref test `refcnt >= SENTINEL` to detect immortals.
@@ -115,6 +118,17 @@ empty_tuple:  # address of the shared empty tuple
     .quad 0  # len 0
     .quad 0  # cap 0: no buffer, never appended to
     .quad 0  # items NULL
+
+# Deleted-set-entry tombstone. Set tables are combined (hash, key) runs
+# like CPython's setobject.c: key NULL (hash 0) means virgin, key
+# set_dummy (hash -1) means deleted-but-probed-through. The pointer is
+# never increfed or decrefed: probes compare it by identity and the
+# release paths skip it, exactly like CPython skipping its dummy.
+.p2align 3  # align next object to 8 bytes
+.globl set_dummy  # make set_dummy visible to linker and generated guards
+set_dummy:  # address of the shared deleted-entry marker
+    .quad SENTINEL  # refcnt sentinel: never freed, never truly counted
+    .quad type_none  # any valid type tag; only identity is ever tested
 
 # ---- small-int cache: immortal singletons for -5..256, like CPython --------
 # int_new returns these directly instead of allocating, so counters,
@@ -154,6 +168,8 @@ free_dict_hdr:  # head of free 48-byte dict headers
     .skip 8  # reserve 8 bytes for dict header free list
 free_range_hdr:  # head of free 48-byte range headers
     .skip 8  # reserve 8 bytes for range header free list
+free_set_hdr:  # head of free 56-byte set headers (own pool: refcnt/type/used/fill/mask/table/finger)
+    .skip 8  # reserve 8 bytes for set header free list
 free_float_head:  # head of free 24-byte float objects (same size as ints, separate pool)
     .skip 8  # reserve 8 bytes for float free list
 print_depth:  # nesting depth guard for printing
@@ -229,6 +245,8 @@ ch_obrace:  # single open brace char
     .ascii "{"  # dict opening brace
 ch_cbrace:  # single close brace char
     .ascii "}"  # dict closing brace
+word_set_empty:  # spelling of the empty set
+    .ascii "set()"  # CPython spells an empty set set(), never {}
 ch_oparen:  # single open parenthesis char
     .ascii "("  # range opening parenthesis
 ch_cparen:  # single close parenthesis char
@@ -601,6 +619,9 @@ aython_decref:  # entry, rdi is object released
     lea rcx, [rip + type_dict]  # rcx gets address of dict tag
     cmp rax, rcx  # compare object type with dict
     je decref_free_dict  # go free dict if it matches
+    lea rcx, [rip + type_set]  # rcx gets address of set tag
+    cmp rax, rcx  # compare object type with set
+    je decref_free_set  # go free set if it matches
     lea rcx, [rip + type_range]  # rcx gets address of range tag
     cmp rax, rcx  # compare object type with range
     je decref_free_range  # go free range if it matches
@@ -647,6 +668,31 @@ decref_dict_done:  # all keys and values released
     mov rax, [rip + free_dict_hdr]  # rax gets dict free list head
     mov [rbx + 16], rax  # store old head in length slot
     mov [rip + free_dict_hdr], rbx  # push header onto dict free list
+    jmp decref_unwind  # done, go restore registers
+decref_free_set:  # set free path: release every active key first
+    mov r12, [rbx + 40]  # r12 gets table buffer base
+    mov r13, [rbx + 32]  # r13 gets mask for the slot bound
+    xor r14d, r14d  # clear r14 cursor to zero
+decref_set_loop:  # top of active-key release loop
+    cmp r14, r13  # compare cursor against mask
+    ja decref_set_done  # done when every slot visited
+    mov rax, r14  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    add rax, r12  # rax = entry address (r12 survived: callee-saved)
+    mov rdi, [rax + 8]  # rdi gets stored key pointer
+    test rdi, rdi  # virgin?
+    jz decref_set_next  # NULL key: nothing to release
+    lea rcx, [rip + set_dummy]  # dummy marker address
+    cmp rdi, rcx  # tombstone?
+    je decref_set_next  # dummy: never owned, never released
+    call aython_decref  # release one owned key
+decref_set_next:  # advance the cursor
+    inc r14  # move to next slot
+    jmp decref_set_loop  # repeat for every slot
+decref_set_done:  # all active keys released
+    mov rax, [rip + free_set_hdr]  # rax gets set free list head
+    mov [rbx + 16], rax  # store old head in used slot
+    mov [rip + free_set_hdr], rbx  # push header onto set free list
     jmp decref_unwind  # done, go restore registers
 decref_free_list:  # list free path starts here
     mov r12, [rbx + 16]  # r12 gets list length at offset 16
@@ -853,6 +899,24 @@ int_sub:  # entry, rdi rsi are borrowed ints
     mov rax, [r12 + 8]  # rax = right tag at offset 8
     cmp rax, rcx  # compare right tag against float (rcx still holds float tag)
     je .Lsub_float  # float on the right: promote below
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    jne .Lsub_noset  # not a set difference: numeric path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against set (rcx still holds set tag)
+    jne .Lsub_noset  # mixed set/non-set: TypeError below, like CPython
+    mov rdi, rbx  # arg1 = borrowed left set
+    mov rsi, r12  # arg2 = borrowed right set
+    call set_difference  # rax = new owned difference, left table order
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned set in rax
+.Lsub_noset:  # numeric path: both operands must be int-like below
     call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
     mov rax, [rbx + 16]  # rax gets left boxed value
     sub rax, [r12 + 16]  # subtract right value, sets flags
@@ -1571,6 +1635,9 @@ truthiness:  # entry: rdi holds borrowed object, returns 0/1 in al
     lea rdx, [rip + type_dict]  # rdx points at dict type marker
     cmp rcx, rdx  # check whether object is a dict
     je truth_list  # dicts test their length too (len lives at +16)
+    lea rdx, [rip + type_set]  # rdx points at set type marker
+    cmp rcx, rdx  # check whether object is a set
+    je truth_list  # sets test their used count too (used lives at +16)
     lea rdx, [rip + type_range]  # rdx points at range type marker
     cmp rcx, rdx  # check whether object is a range
     je truth_list  # ranges test their length too (len lives at +16)
@@ -1705,6 +1772,9 @@ obj_lt:  # entry: rdi/rsi hold borrowed left/right operands
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare left tag against str
     je obj_lt_str  # strings order lexicographically by bytes below
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    je obj_lt_set  # sets order by subset relation below
     jmp obj_lt_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_lt_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
@@ -1788,6 +1858,9 @@ obj_le:  # entry: rdi/rsi hold borrowed left/right operands
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare tag against str
     je obj_le_str  # strings order lexicographically by bytes below
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    je obj_le_set  # sets order by subset relation below
     jmp obj_le_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_le_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
@@ -1871,6 +1944,9 @@ obj_gt:  # entry: rdi/rsi hold borrowed left/right operands
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare tag against str
     je obj_gt_str  # strings order lexicographically by bytes below
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    je obj_gt_set  # sets order by subset relation below
     jmp obj_gt_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_gt_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
@@ -1954,6 +2030,9 @@ obj_ge:  # entry: rdi/rsi hold borrowed left/right operands
     lea rcx, [rip + type_str]  # str tag?
     cmp rax, rcx  # compare tag against str
     je obj_ge_str  # strings order lexicographically by bytes below
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare left tag against set
+    je obj_ge_set  # sets order by subset relation below
     jmp obj_ge_numeric  # neither: numeric path below (dicts abort TypeError there)
 obj_ge_seq:  # left is a list or tuple: both sides must share the tag
     mov rax, [rbx + 8]  # rax reloads left tag (no calls ran yet)
@@ -2023,6 +2102,84 @@ obj_ge_numeric:  # int/bool operands: compare by numeric value
     cmp rax, 0  # test the sign of the exact comparison
     jge cmp_return_true  # non-negative means left is greater or equal
     jmp cmp_return_false  # negative means not greater-or-equal
+# ---- set ordering: subset tests, like CPython --------------------------------
+# `<` is a proper subset, `<=` a subset, `>` a proper superset, `>=` a
+# superset. The right side must be a set too, else TypeError like
+# CPython; set-vs-nonset equality stays lenient (False) in obj_eq.
+obj_lt_set:  # left is a set: proper-subset test, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare right tag against set
+    jne abort_type  # set < non-set is a TypeError in CPython too
+    mov rax, [rbx + 16]  # rax = left used count
+    cmp rax, [r12 + 16]  # compare against right used count
+    jae cmp_return_false  # not strictly smaller: cannot be a proper subset
+    mov rdi, rbx  # arg1 = borrowed left (candidate sub)
+    mov rsi, r12  # arg2 = borrowed right (candidate super)
+    call set_issubset  # rax = owned True/False
+    lea rcx, [rip + aython_true]  # rcx = immortal True
+    cmp rax, rcx  # check whether the subset test passed
+    mov rdi, rax  # release the subset bool either way
+    jne obj_lt_set_false  # not a subset: answer False
+    call aython_decref  # release owned True from the passing test
+    jmp cmp_return_true  # proper subset: answer True
+obj_lt_set_false:  # subset test failed: answer False
+    call aython_decref  # release owned False from the failing test
+    jmp cmp_return_false  # not a subset: answer False
+obj_le_set:  # left is a set: subset test, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare right tag against set
+    jne abort_type  # set <= non-set is a TypeError in CPython too
+    mov rdi, rbx  # arg1 = borrowed left (candidate sub)
+    mov rsi, r12  # arg2 = borrowed right (candidate super)
+    call set_issubset  # rax = owned True/False
+    lea rcx, [rip + aython_true]  # rcx = immortal True
+    cmp rax, rcx  # check whether the subset test passed
+    mov rdi, rax  # release the subset bool either way
+    jne obj_le_set_false  # not a subset: answer False
+    call aython_decref  # release owned True from the passing test
+    jmp cmp_return_true  # subset: answer True
+obj_le_set_false:  # subset test failed: answer False
+    call aython_decref  # release owned False from the failing test
+    jmp cmp_return_false  # not a subset: answer False
+obj_gt_set:  # left is a set: proper-superset test, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare right tag against set
+    jne abort_type  # set > non-set is a TypeError in CPython too
+    mov rax, [rbx + 16]  # rax = left used count
+    cmp rax, [r12 + 16]  # compare against right used count
+    jbe cmp_return_false  # not strictly larger: cannot be a proper superset
+    mov rdi, r12  # arg1 = borrowed right (candidate sub)
+    mov rsi, rbx  # arg2 = borrowed left (candidate super)
+    call set_issubset  # rax = owned True/False
+    lea rcx, [rip + aython_true]  # rcx = immortal True
+    cmp rax, rcx  # check whether the subset test passed
+    mov rdi, rax  # release the subset bool either way
+    jne obj_gt_set_false  # not a superset: answer False
+    call aython_decref  # release owned True from the passing test
+    jmp cmp_return_true  # proper superset: answer True
+obj_gt_set_false:  # subset test failed: answer False
+    call aython_decref  # release owned False from the failing test
+    jmp cmp_return_false  # not a superset: answer False
+obj_ge_set:  # left is a set: superset test, like CPython
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare right tag against set
+    jne abort_type  # set >= non-set is a TypeError in CPython too
+    mov rdi, r12  # arg1 = borrowed right (candidate sub)
+    mov rsi, rbx  # arg2 = borrowed left (candidate super)
+    call set_issubset  # rax = owned True/False
+    lea rcx, [rip + aython_true]  # rcx = immortal True
+    cmp rax, rcx  # check whether the subset test passed
+    mov rdi, rax  # release the subset bool either way
+    jne obj_ge_set_false  # not a superset: answer False
+    call aython_decref  # release owned True from the passing test
+    jmp cmp_return_true  # superset: answer True
+obj_ge_set_false:  # subset test failed: answer False
+    call aython_decref  # release owned False from the failing test
+    jmp cmp_return_false  # not a superset: answer False
 cmp_return_true:  # comparison succeeded, return True
     lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
     call aython_incref  # take new owned ref to True
@@ -2420,8 +2577,11 @@ eq_try_str:  # left is neither list nor tuple: maybe a str with byte equality
     repe cmpsb  # ZF set iff every byte matched
     je eq_true  # identical bytes means equal
     jmp eq_false  # any differing byte means unequal
-eq_try_dict:  # left is no list, tuple, or str: maybe a dict or range
+eq_try_dict:  # left is no list, tuple, or str: maybe a set, dict, or range
     mov rax, [rbx + 8]  # rax reloads left type pointer
+    lea rcx, [rip + type_set]  # rcx points at set type marker
+    cmp rax, rcx  # check whether left is a set
+    je eq_set_path  # sets compare by content, below
     lea rcx, [rip + type_dict]  # rcx points at dict type marker
     cmp rax, rcx  # check whether left is a dict
     je eq_dict_path  # dicts compare by content, below
@@ -2445,6 +2605,38 @@ eq_try_dict:  # left is no list, tuple, or str: maybe a dict or range
     cmp rax, [r12 + 32]  # compare against right step
     jne eq_false  # different steps over 2+ elements means unequal
     jmp eq_true  # same length, start and step: identical sequence
+eq_set_path:  # left is a set: same type, same size, every element present
+    mov rax, [r12 + 8]  # rax loads right type pointer at offset 8
+    cmp rax, rcx  # check whether right is also a set (rcx still holds set tag)
+    jne eq_false  # set versus non-set is unequal, leniently, like CPython
+    mov rax, [rbx + 16]  # rax loads left used count at offset 16
+    cmp rax, [r12 + 16]  # compare against right used count
+    jne eq_false  # different sizes means unequal
+    mov r13, [rbx + 40]  # r13 holds left table buffer base
+    xor r15d, r15d  # r15d zeroes table cursor
+    jmp eq_set_test  # enter the membership walk
+eq_set_loop:  # every active left entry must exist in right
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = entry address (r13 survived: callee-saved)
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz eq_set_next  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # rdx = dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je eq_set_next  # dummy: skip
+    mov rsi, [rax]  # rsi = stored hash for the lookup
+    mov rdi, r12  # arg1 = right set to search (helper borrows it)
+    mov rdx, rcx  # arg3 = borrowed key for the lookup
+    call set_lookup  # rax = active entry address or NULL on a miss
+    test rax, rax  # hit?
+    jz eq_false  # key missing on the right: unequal (nothing owned: no decref)
+eq_set_next:  # advance the cursor
+    inc r15  # advance cursor
+eq_set_test:  # loop while cursor <= left mask
+    cmp r15, [rbx + 32]  # compare cursor against left mask (reloaded: stable)
+    jbe eq_set_loop  # test the next slot
+    jmp eq_true  # all entries matched means the sets are equal
 eq_dict_path:  # left is a dict: compare by content, not identity
     mov rax, [r12 + 8]  # rax loads right type pointer at offset 8
     cmp rax, rcx  # check whether right is also a dict
@@ -2653,6 +2845,9 @@ obj_contains:  # entry: rdi = borrowed needle, rsi = borrowed container
     lea rcx, [rip + type_dict]  # dict tag?
     cmp rax, rcx  # compare tag against dict
     je contains_dict  # dicts probe by hash
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare tag against set
+    je contains_set  # sets probe the table by hash, like dicts
     lea rcx, [rip + type_range]  # range tag?
     cmp rax, rcx  # compare tag against range
     je contains_range  # ranges test arithmetically
@@ -2717,6 +2912,16 @@ contains_dict:  # dict path: hash the needle, then probe
     test rax, rax  # hit?
     jz contains_false  # empty bucket: absent
     jmp contains_true  # key present
+contains_set:  # set path: hash the needle, then probe the table
+    mov rdi, rbx  # arg = borrowed needle for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the lookup
+    mov rdi, r12  # arg1 = borrowed set for the lookup
+    mov rdx, rbx  # arg2 = borrowed needle for the lookup
+    call set_lookup  # rax = active entry address or NULL on a miss
+    test rax, rax  # hit?
+    jz contains_false  # NULL: absent
+    jmp contains_true  # active entry: present
 contains_range:  # range path: arithmetic, no allocation
     cmp qword ptr [r12 + 16], 0  # empty range?
     je contains_false  # nothing is in an empty range
@@ -2924,6 +3129,9 @@ obj_len:  # entry: len of borrowed sized object, returns new owned int
     lea rcx, [rip + type_dict]  # rcx holds address of dict type marker
     cmp rax, rcx  # compare object type against dict
     je obj_len_have  # dicts have their length at offset 16 too
+    lea rcx, [rip + type_set]  # rcx holds address of set type marker
+    cmp rax, rcx  # compare object type against set
+    je obj_len_have  # sets have their used count at offset 16 too
     lea rcx, [rip + type_range]  # rcx holds address of range type marker
     cmp rax, rcx  # compare object type against range
     jne abort_type  # ints/bools/None have no length, like CPython
@@ -3208,16 +3416,20 @@ obj_hash:  # rdi = borrowed hashable -> rax = u64 hash (aborts TypeError)
     lea rcx, [rip + type_float]  # float tag?
     cmp rax, rcx  # compare tag against float
     je obj_hash_float  # floats hash like CPython (ints stay consistent)
-    jmp abort_type  # lists and dicts are unhashable, like CPython
+    jmp abort_type  # lists, dicts, and sets are unhashable, like CPython
 obj_hash_int:  # int payload is already a good hash
     mov rax, [rdi + 16]  # rax = boxed value at offset 16
+    cmp rax, -1  # CPython reserves -1 as the error sentinel (never a hash)
+    jne obj_hash_int_done  # any other value hashes to itself
+    mov rax, -2  # hash(-1) is -2 in CPython; doubles as the set dummy guard
+obj_hash_int_done:  # rax = hash
     ret  # return hash in rax
 obj_hash_bool:  # bool payload is 0/1, matching CPython hash(True) == 1
     mov rax, [rdi + 16]  # rax = boxed value at offset 16
     ret  # return hash in rax
-obj_hash_none:  # None needs a hash that is not a small-int collision magnet
-    movabs rax, 0x9e3779b97f4a7a55  # fixed 64-bit constant for None
-    ret  # return hash in rax
+obj_hash_none:  # None hashes by CPython's pointer hash of the singleton
+    mov eax, 0xfca86420  # _Py_HashPointer(&None) as pinned by CPython 3.14 here
+    ret  # (non-PIE static address, stable per build; re-derive with print(hash(None)))
 obj_hash_str:  # FNV-1a over the string bytes (order-sensitive, stable)
     push rbx  # save callee-saved rbx (leaf body, keeps frame aligned)
     push r12  # save callee-saved r12
@@ -3234,6 +3446,10 @@ obj_hash_str_loop:  # one xor-multiply per byte
     dec r12  # count down remaining bytes
     jnz obj_hash_str_loop  # hash the next byte
 obj_hash_str_done:  # rax = FNV-1a of the bytes
+    cmp rax, -1  # CPython reserves -1 as the error sentinel (never a hash)
+    jne obj_hash_str_ret  # any other value is the hash
+    mov rax, -2  # -1 maps to -2, exactly like CPython's unicode hash
+obj_hash_str_ret:  # rax = hash
     pop r12  # restore callee-saved r12
     pop rbx  # restore callee-saved rbx
     ret  # return hash in rax
@@ -3246,31 +3462,39 @@ obj_hash_tuple:  # rdi = borrowed tuple -> rax = u64 hash (aborts TypeError)
     push r13  # save callee-saved r13
     push r14  # save callee-saved r14
     push r15  # save callee-saved r15
-    sub rsp, 8  # scratch: [rsp] = running hash (keeps 16-byte alignment)
+    sub rsp, 8  # pad: 6 pushes leave rsp % 16 == 8, calls need 0
     mov rbx, rdi  # rbx keeps borrowed tuple (survives the recursion below)
     mov r12, [rbx + 16]  # r12 keeps element count
     mov r13, [rbx + 32]  # r13 keeps item buffer base
     xor r14d, r14d  # r14d zeroes element index i
-    movabs rax, 0xcbf29ce484222325  # FNV offset basis, like strings
-    xor rax, r12  # fold the element count in first (empty tuples differ)
-    mov rcx, 0x100000001b3  # FNV prime for 64-bit (wraps mod 2^64, by design)
-    imul rax, rcx  # multiply by the prime
-    mov [rsp], rax  # running hash starts from basis ^ count
+    movabs r15, 2870177450012600261  # acc = XXPRIME_5, like CPython tuple_hash
     jmp obj_hash_tuple_test  # enter the element loop
-obj_hash_tuple_loop:  # one FNV combine per element hash
+obj_hash_tuple_loop:  # one xxHash lane per element hash
     mov rdi, [r13 + r14*8]  # rdi = borrowed element i
-    call obj_hash  # rax = element hash (aborts TypeError when unhashable)
-    mov rcx, [rsp]  # rcx = running hash
-    xor rcx, rax  # fold the element hash into the low bits
-    mov rax, 0x100000001b3  # FNV prime for 64-bit (wraps mod 2^64, by design)
-    imul rcx, rax  # multiply by the prime
-    mov [rsp], rcx  # running hash updated
+    call obj_hash  # rax = lane (never -1: our hashers map it away or abort)
+    movabs rcx, 14029467366897019727  # rcx = XXPRIME_2
+    imul rax, rcx  # lane *= PRIME_2 (wraps mod 2^64, like C unsigned)
+    add r15, rax  # acc += lane * PRIME_2
+    mov rax, r15  # rax = acc for the rotate
+    rol rax, 31  # acc = rotl31(acc): one instruction on x86
+    movabs rcx, 11400714785074694791  # rcx = XXPRIME_1
+    imul rax, rcx  # acc *= PRIME_1
+    mov r15, rax  # acc updated
     inc r14  # advance to the next element
 obj_hash_tuple_test:  # loop while i < count
     cmp r14, r12  # compare index against count
     jl obj_hash_tuple_loop  # hash the next element
-    mov rax, [rsp]  # rax = combined hash
-    add rsp, 8  # drop the scratch slot
+    mov rax, r12  # rax = element count
+    movabs rcx, 2870177450012600261  # rcx = XXPRIME_5
+    xor rcx, 3527539  # PRIME_5 ^ 3527539 keeps the historical hash(())
+    xor rax, rcx  # rax = len ^ (PRIME_5 ^ 3527539)
+    add r15, rax  # acc += the mangled length
+    mov rax, r15  # rax = combined hash
+    cmp rax, -1  # -1 is the error sentinel, never a hash
+    jne obj_hash_tuple_done  # any other value is the hash
+    mov rax, 1546275796  # fixed substitute, exactly like CPython
+obj_hash_tuple_done:  # rax = hash
+    add rsp, 8  # drop the alignment pad
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -3598,8 +3822,8 @@ obj_getitem_ret:  # rax = owned element either way
 
 # ---- unpack_getitem: positional element access for unpacking ------------------
 # Like obj_getitem, except dicts yield their keys by position (insertion
-# order) instead of looking the index up as a key. Unpacking ``a, b = d``
-# binds dict keys in CPython too (iteration yields keys), so both the
+# order) and sets their elements by table position instead of looking
+# the index up as a key. Unpacking ``a, b = d`` binds dict keys in CPython too (iteration yields keys), so both the
 # assignment and the for-target unpack paths call this instead of
 # obj_getitem. Anything else dispatches exactly like obj_getitem.
 .globl unpack_getitem  # export for generated unpacking code
@@ -3618,6 +3842,9 @@ unpack_getitem:  # rdi = borrowed container, rsi = borrowed int index
     lea rcx, [rip + type_dict]  # dict tag?
     cmp rax, rcx  # compare tag against dict
     je unpack_getitem_dict  # dicts yield keys by position when unpacked
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare tag against set
+    je unpack_getitem_set  # sets yield table-order elements when unpacked
     mov rdi, rbx  # arg1 = container (helper borrows it)
     mov rsi, r12  # arg2 = index (helper borrows it)
     call obj_getitem  # rax = owned element (lists/tuples/strs/ranges)
@@ -3626,6 +3853,11 @@ unpack_getitem_dict:  # dict path: positional key access
     mov rdi, rbx  # arg1 = dict (helper borrows it)
     mov rsi, r12  # arg2 = index (helper borrows it)
     call dict_key_at  # rax = owned key at position i
+    jmp unpack_getitem_ret  # join the exit
+unpack_getitem_set:  # set path: positional table-order access
+    mov rdi, rbx  # arg1 = set (helper borrows it)
+    mov rsi, r12  # arg2 = index (helper borrows it)
+    call set_at  # rax = owned element at table position i
 unpack_getitem_ret:  # rax = owned element either way
     pop r15  # restore r15
     pop r14  # restore r14
@@ -5685,6 +5917,9 @@ aython_print_obj:  # entry: rdi holds borrowed object pointer
     lea rcx, [rip + type_dict]  # dict type marker address
     cmp rax, rcx  # is it a dict box
     je po_dict  # jump to dict path
+    lea rcx, [rip + type_set]  # set type marker address
+    cmp rax, rcx  # is it a set box
+    je po_set  # jump to set path
     lea rcx, [rip + type_range]  # range type marker address
     cmp rax, rcx  # is it a range box
     je po_range  # jump to range path
@@ -5840,6 +6075,64 @@ po_tuple_close:  # closing parenthesis either way
 po_range:  # range display path: range(...) in constructor spelling
     mov rdi, rbx  # arg = borrowed range
     call print_range_contents  # spell range(start, stop[, step])
+    jmp po_ret  # skip the set path below
+po_set:  # set display path: {e, ...} in table order, set() when empty
+    mov rax, [rip + print_depth]  # load current nesting depth
+    cmp rax, 100  # compare against depth cap 100
+    jae abort_recursion  # abort instead of overflowing native stack
+    inc qword ptr [rip + print_depth]  # count entering one deeper level
+    mov r12, [rbx + 16]  # load used count (active entries)
+    test r12, r12  # empty set?
+    jz po_set_empty  # CPython spells it set(), never {}
+    mov r13, [rbx + 40]  # load table buffer base
+    mov r14, [rbx + 32]  # load mask for the slot bound
+    xor r15d, r15d  # r15d zeroes the table cursor
+    xor r12d, r12d  # r12d = printed-anything-yet flag (comma after the first)
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_obrace]  # point at open brace
+    mov rdx, 1  # one byte
+    call write_all  # write opening brace
+po_set_loop:  # loop over table slots in order, skipping virgin/dummy ones
+    cmp r15, r14  # check if cursor passed the mask
+    ja po_set_end  # done when every slot visited
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    add rax, r13  # rax = entry address
+    mov rdi, [rax + 8]  # rdi = stored key (borrowed)
+    test rdi, rdi  # virgin?
+    jz po_set_next  # NULL key: skip
+    lea rcx, [rip + set_dummy]  # dummy marker address
+    cmp rdi, rcx  # tombstone?
+    je po_set_next  # dummy: skip
+    test r12, r12  # check if this is the first printed element
+    jz po_set_no_comma  # no separator before element 0
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space spelling
+    mov rdx, 2  # comma-space is 2 bytes
+    call write_all  # write separator
+po_set_no_comma:  # print one element in repr mode
+    mov rax, r15  # rax recomputes the offset (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the entry again
+    add rax, r13  # rax = entry address again (r13 survived: callee-saved)
+    mov rdi, [rax + 8]  # rdi = stored key (borrowed)
+    call print_repr  # repr, not str: strings print quoted inside containers
+    mov r12d, 1  # an element printed: later ones need the separator
+po_set_next:  # advance to the next slot
+    inc r15  # advance cursor
+    jmp po_set_loop  # check next slot
+po_set_end:  # set tail
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_cbrace]  # point at close brace
+    mov rdx, 1  # one byte
+    call write_all  # write closing brace
+    dec qword ptr [rip + print_depth]  # count leaving one level
+    jmp po_ret  # skip the empty-set spelling below
+po_set_empty:  # empty set spells set(), like CPython
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + word_set_empty]  # point at set() spelling
+    mov rdx, 5  # set() is 5 bytes
+    call write_all  # write the word
+    dec qword ptr [rip + print_depth]  # count leaving one level
 po_ret:  # common exit
     pop r15  # restore r15
     pop r14  # restore r14
@@ -5892,6 +6185,9 @@ print_repr:  # entry: rdi holds borrowed object pointer
     lea rcx, [rip + type_dict]  # dict type marker address
     cmp rax, rcx  # is it a dict box
     je pr_dict  # dicts recurse in repr mode
+    lea rcx, [rip + type_set]  # set type marker address
+    cmp rax, rcx  # is it a set box
+    je pr_set  # sets recurse in repr mode
     lea rcx, [rip + type_range]  # range type marker address
     cmp rax, rcx  # is it a range box
     je pr_range  # ranges spell like their constructor
@@ -6045,6 +6341,64 @@ pr_dict_end:  # dict tail
 pr_range:  # range display path: constructor spelling, same in both modes
     mov rdi, rbx  # arg = borrowed range
     call print_range_contents  # spell range(start, stop[, step])
+    jmp pr_ret  # skip the set path below
+pr_set:  # set display path in repr mode: same table-order walk as printing
+    mov rax, [rip + print_depth]  # load current nesting depth
+    cmp rax, 100  # compare against depth cap 100
+    jae abort_recursion  # abort instead of overflowing native stack
+    inc qword ptr [rip + print_depth]  # count entering one deeper level
+    mov r12, [rbx + 16]  # load used count (active entries)
+    test r12, r12  # empty set?
+    jz pr_set_empty  # CPython spells it set(), never {}
+    mov r13, [rbx + 40]  # load table buffer base
+    mov r14, [rbx + 32]  # load mask for the slot bound
+    xor r15d, r15d  # r15d zeroes the table cursor
+    xor r12d, r12d  # r12d = printed-anything-yet flag (comma after the first)
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_obrace]  # point at open brace
+    mov rdx, 1  # one byte
+    call write_all  # write opening brace
+pr_set_loop:  # loop over table slots in order, skipping virgin/dummy ones
+    cmp r15, r14  # check if cursor passed the mask
+    ja pr_set_end  # done when every slot visited
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    add rax, r13  # rax = entry address
+    mov rdi, [rax + 8]  # rdi = stored key (borrowed)
+    test rdi, rdi  # virgin?
+    jz pr_set_next  # NULL key: skip
+    lea rcx, [rip + set_dummy]  # dummy marker address
+    cmp rdi, rcx  # tombstone?
+    je pr_set_next  # dummy: skip
+    test r12, r12  # check if this is the first printed element
+    jz pr_set_no_comma  # no separator before element 0
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_comma]  # point at comma-space spelling
+    mov rdx, 2  # comma-space is 2 bytes
+    call write_all  # write separator
+pr_set_no_comma:  # print one element in repr mode
+    mov rax, r15  # rax recomputes the offset (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the entry again
+    add rax, r13  # rax = entry address again (r13 survived: callee-saved)
+    mov rdi, [rax + 8]  # rdi = stored key (borrowed)
+    call print_repr  # recurse in repr mode (strings stay quoted)
+    mov r12d, 1  # an element printed: later ones need the separator
+pr_set_next:  # advance to the next slot
+    inc r15  # advance cursor
+    jmp pr_set_loop  # check next slot
+pr_set_end:  # set tail
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + ch_cbrace]  # point at close brace
+    mov rdx, 1  # one byte
+    call write_all  # write closing brace
+    dec qword ptr [rip + print_depth]  # count leaving one level
+    jmp pr_ret  # skip the empty-set spelling below
+pr_set_empty:  # empty set spells set(), like CPython
+    mov rdi, 1  # stdout fd
+    lea rsi, [rip + word_set_empty]  # point at set() spelling
+    mov rdx, 5  # set() is 5 bytes
+    call write_all  # write the word
+    dec qword ptr [rip + print_depth]  # count leaving one level
 pr_ret:  # common exit
     pop r15  # restore r15
     pop r14  # restore r14
@@ -6940,9 +7294,9 @@ str_strip_emit:  # [lo:hi] = [r13:r14]: copy it out
 
 # ---- list_extend ---------------------------------------------------------------
 # Inputs: rdi = borrowed list, rsi = borrowed iterable (list, str,
-# dict, or range, like the `for` statement). Appends every element in
-# order (dicts contribute keys, strs one-char strings). Returns
-# nothing; the generated code boxes the None.
+# dict, set, or range, like the `for` statement). Appends every element in
+# order (dicts contribute keys, sets their table-order elements, strs
+# one-char strings). Returns nothing; the generated code boxes the None.
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl list_extend  # export for generated code
 .type list_extend, @function  # mark symbol as a function
@@ -6979,6 +7333,9 @@ list_extend:  # entry: list and iterable, both borrowed -> void
     lea rcx, [rip + type_range]  # range tag
     cmp rax, rcx  # range iterable?
     je list_extend_range  # computed ints via range_at
+    lea rcx, [rip + type_set]  # set tag
+    cmp rax, rcx  # set iterable?
+    je list_extend_set  # table-order elements via set_at
     jmp abort_type  # ints/bools/None are not iterable, like CPython
 list_extend_list:  # list iterable: append borrowed pointers directly
     xor r15d, r15d  # r15d zeroes element index i
@@ -6993,7 +7350,7 @@ list_extend_list_test:  # loop while i < snapshot count
     cmp r15, r13  # compare index against count
     jl list_extend_list_loop  # append the next element
     jmp list_extend_ret  # done, join the exit
-list_extend_boxed:  # shared loop for str/dict/range via a per-kind getter
+list_extend_boxed:  # shared loop for str/dict/set/range via a per-kind getter
     xor r15d, r15d  # r15d zeroes element index i
     jmp list_extend_boxed_test  # enter the loop
 list_extend_boxed_loop:  # box element i, append it, release both temps
@@ -7011,6 +7368,8 @@ list_extend_dict:  # dict iterable: same shared loop
     jmp list_extend_boxed  # getter decodes the kind below
 list_extend_range:  # range iterable: same shared loop
     jmp list_extend_boxed  # getter decodes the kind below
+list_extend_set:  # set iterable: same shared loop
+    jmp list_extend_boxed  # getter decodes the kind below
 list_extend_get:  # box index in r14, kind in the iterable tag: fetch element
     mov rax, [r12 + 8]  # rax = iterable tag at offset 8
     lea rcx, [rip + type_str]  # str tag
@@ -7019,6 +7378,9 @@ list_extend_get:  # box index in r14, kind in the iterable tag: fetch element
     lea rcx, [rip + type_dict]  # dict tag
     cmp rax, rcx  # dict iterable?
     je list_extend_get_dict  # key via dict_key_at
+    lea rcx, [rip + type_set]  # set tag
+    cmp rax, rcx  # set iterable?
+    je list_extend_get_set  # element via set_at
     mov rdi, r12  # arg1 = borrowed range
     mov rsi, r14  # arg2 = borrowed index
     call range_at  # rax = new owned boxed int
@@ -7032,6 +7394,12 @@ list_extend_get_dict:  # dict key at index r14
     mov rdi, r12  # arg1 = borrowed dict
     mov rsi, r14  # arg2 = borrowed index
     call dict_key_at  # rax = new owned key
+    jmp list_extend_append  # join the shared append
+list_extend_get_set:  # set element at index r14 (table order)
+    mov rdi, r12  # arg1 = borrowed set
+    mov rsi, r14  # arg2 = borrowed index
+    call set_at  # rax = new owned element
+    jmp list_extend_append  # join the shared append
 list_extend_append:  # rax = owned element, r14 = owned index
     mov [rsp], rax  # park owned element (calls below clobber rax)
     mov rsi, rax  # arg2 = element (helper borrows it)
@@ -7072,7 +7440,20 @@ list_pop_last:  # entry: borrowed list -> owned last element
     lea rcx, [rip + type_list]  # list tag
     mov rax, [rbx + 8]  # rax = tag at offset 8
     cmp rax, rcx  # compare tag against list
-    jne abort_type  # popping a non-list is a TypeError, like CPython
+    je list_pop_last_list  # list path below
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare tag against set
+    jne abort_type  # popping anything else is a TypeError, like CPython
+    mov rdi, rbx  # arg = borrowed set
+    call set_pop0  # rax = owned popped element (KeyError when empty)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned element in rax (count moved, not changed)
+list_pop_last_list:  # list path: pop the last element
     mov rax, [rbx + 16]  # rax = length
     test rax, rax  # empty?
     jz abort_index  # popping [] is an IndexError, like CPython
@@ -7343,7 +7724,7 @@ list_remove:  # entry: list and value, both borrowed -> void
     lea rcx, [rip + type_list]  # list tag
     mov rax, [rbx + 8]  # rax = tag at offset 8
     cmp rax, rcx  # compare tag against list
-    jne abort_type  # removing from a non-list is a TypeError, like CPython
+    jne list_remove_notlist  # maybe a set below, else a TypeError
     xor r15d, r15d  # r15d zeroes element index i
 list_remove_loop:  # compare element i against the value
     cmp r15, [rbx + 16]  # compare index against len
@@ -7377,6 +7758,7 @@ list_remove_shift:  # shift items[cursor..len-1] one slot down
     jmp list_remove_shift  # shift the next slot
 list_remove_done:  # tail shifted: shrink and return
     dec qword ptr [rbx + 16]  # len shrinks by one
+list_remove_ret:  # removal complete, nothing returned
     add rsp, 16  # drop the scratch slot
     pop r15  # restore r15
     pop r14  # restore r14
@@ -7385,6 +7767,14 @@ list_remove_done:  # tail shifted: shrink and return
     pop rbx  # restore rbx
     pop rbp  # restore caller frame pointer
     ret  # return to caller (void)
+list_remove_notlist:  # not a list: maybe a set, else a TypeError
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare tag against set (rax still holds the tag)
+    jne abort_type  # removing from anything else is a TypeError, like CPython
+    mov rdi, rbx  # arg1 = borrowed set
+    mov rsi, r12  # arg2 = borrowed value
+    call set_remove  # mark dummy, KeyError on a miss, like CPython
+    jmp list_remove_ret  # join the exit (no length to shrink here)
 
 # ---- dict_get ------------------------------------------------------------------------
 # Inputs: rdi = borrowed dict, rsi = borrowed key, rdx = borrowed
@@ -7750,6 +8140,764 @@ obj_delitem_ret:  # removal complete, nothing returned
     pop rbp  # restore caller frame pointer
     ret  # return to caller (void)
 
+# ---- Goal 3: sets (CPython's setobject.c, transliterated) --------------------
+# A set is a 56-byte header (refcnt/type/used/fill/mask/table/finger) plus
+# one combined table of (hash, key) entries, 16 bytes each, at mask+1
+# slots. The algorithm mirrors CPython 3.14's setobject.c op for op, so
+# iteration and printing (both walk table slots 0..mask, skipping virgin
+# and dummy entries) land byte-identical with CPython on every element
+# whose hash CPython keeps stable (int/float/bool/None/tuples thereof):
+# start bucket hash & mask, runs of LINEAR_PROBES (9) consecutive entries
+# then the perturbed jump i = (i*5+1+perturb) & mask with perturb >>= 5,
+# virgin slots (key NULL, hash 0) ending a probe, dummy tombstones (key
+# set_dummy, hash -1) probed through and reused by later inserts, growth
+# when fill*5 >= mask*3 to the smallest power of two above used*4
+# (used*2 past 50000 elements), and pop scanning from the finger with
+# wraparound. Dicts stay insertion-ordered on both sides, so none of this
+# shows for them; sets are the first hash-order-observable type, which is
+# why the dict's simpler linear probe is not reused here.
+# ---- set_new -----------------------------------------------------------------
+# Output: rax = new owned empty set (mask 7, finger 0, zeroed table).
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_new  # export for generated display code
+.type set_new, @function  # mark symbol as a function
+set_new:  # no args -> new owned empty set (mask 7, finger 0)
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save rbx, holds the new set header
+    push r12  # save r12, holds the new table buffer
+    mov rax, [rip + free_set_hdr]  # rax = recycled 56-byte header, if any
+    test rax, rax  # check whether the free list has one
+    jz set_new_bump  # bump-allocate when the free list is empty
+    mov rcx, [rax + 16]  # rcx = next free header, link lives in used slot
+    mov [rip + free_set_hdr], rcx  # pop used header off the free list
+    mov rbx, rax  # rbx = recycled set header
+    jmp set_new_buf  # skip bump path, make the table buffer
+set_new_bump:  # no recycled header, allocate a fresh 56-byte header
+    mov rdi, 56  # arg = header bytes: refcnt type used fill mask table finger
+    call alloc_raw  # rax = fresh header (or aborts MemoryError)
+    mov rbx, rax  # rbx = new set header
+set_new_buf:  # allocate the 8-slot starting table (8 entries times 16 bytes)
+    mov rdi, 128  # arg = table bytes for the minimum 8 slots
+    call alloc_raw  # rax = fresh table buffer (or aborts MemoryError)
+    mov r12, rax  # r12 = new table buffer
+    mov qword ptr [rbx], 1  # refcnt = 1: caller owns the new set
+    lea rcx, [rip + type_set]  # set tag
+    mov [rbx + 8], rcx  # store type pointer at offset 8
+    mov qword ptr [rbx + 16], 0  # used = 0, set starts empty
+    mov qword ptr [rbx + 24], 0  # fill = 0, no virgin slot consumed yet
+    mov qword ptr [rbx + 32], 7  # mask = 7, minimum 8 slots like CPython
+    mov [rbx + 40], r12  # store table pointer at offset 40
+    mov qword ptr [rbx + 48], 0  # finger = 0, first pop scans from the start
+    mov rdi, r12  # rdi = table buffer to zero
+    xor eax, eax  # zero register for stosq
+    mov ecx, 16  # 16 qwords cover the 128-byte table
+    cld  # store moves forward
+    rep stosq  # virgin: every key NULL, every hash 0
+    mov rax, rbx  # rax = new owned set
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+
+# ---- set_lookup: CPython set_lookkey, NULL on a miss -------------------------
+# Inputs: rdi = borrowed set, rsi = u64 hash, rdx = borrowed key.
+# Output: rax = active entry address, or NULL when the probe reaches a
+# virgin slot. Dummy entries are probed through; a hash match on a live
+# slot falls back to pointer identity then obj_eq, like CPython (whose
+# unicode fast path is just an optimization of the same compare).
+set_lookup:  # rdi = borrowed set, rsi = hash, rdx = key
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 40  # scratch: [rsp] = cursor, [rsp+8] = run end, [rsp+16] = perturb, [rsp+24] = run start
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov r14, rsi  # r14 keeps hash (survives the eq calls below)
+    mov r15, rdx  # r15 keeps borrowed search key (survives the eq calls below)
+    mov r12, [rbx + 40]  # r12 keeps table buffer base
+    mov r13, [rbx + 32]  # r13 keeps mask (capacity is stable: no grow mid-probe)
+    mov rax, r14  # rax = hash for the start bucket
+    and rax, r13  # rax = start bucket = hash & mask
+    mov [rsp], rax  # park the bucket cursor
+    mov [rsp + 16], r14  # park perturb = hash
+    jmp set_lookup_outer  # enter the probe
+set_lookup_outer:  # one probe step: a linear run, then the perturbed jump
+    mov rax, [rsp]  # rax = current bucket (the run start)
+    mov [rsp + 24], rax  # park the run start: the jump counts from here
+    lea rcx, [rax + 9]  # rcx = bucket + LINEAR_PROBES
+    cmp rcx, r13  # does the 10-entry run stay inside the table?
+    ja set_lookup_one  # near the end: check this entry only, then jump
+    add rax, 10  # end = bucket + 10 (entries bucket..bucket+9)
+    mov [rsp + 8], rax  # park the run end
+    jmp set_lookup_run  # walk the run
+set_lookup_one:  # run would overrun the table: single entry, then jump
+    inc rax  # end = bucket + 1
+    mov [rsp + 8], rax  # park the run end
+set_lookup_run:  # walk entries bucket..end-1, then take the perturbed jump
+    mov rax, [rsp]  # rax = current bucket
+    cmp rax, [rsp + 8]  # compare bucket against the run end
+    jae set_lookup_jump  # run exhausted: jump elsewhere
+    imul rax, rax, 16  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r12 + rax]  # rax = entry address
+    cmp qword ptr [rax], 0  # entry hash zero?
+    jne set_lookup_hash  # nonzero: active or dummy, compare below
+    cmp qword ptr [rax + 8], 0  # key NULL too?
+    je set_lookup_miss  # virgin slot: absent (hash-0 actives keep a key)
+set_lookup_hash:  # live slot: compare the stored hash first
+    cmp qword ptr [rax], r14  # compare stored hash against search hash
+    jne set_lookup_next  # different hash cannot be our key (dummies are -1)
+    mov rdx, [rax + 8]  # rdx = stored key object (borrowed)
+    cmp rdx, r15  # identical pointers are always equal (nan hits itself)
+    je set_lookup_ret  # same object: hit, rax already holds the entry
+    mov rdi, rdx  # rdi = stored key object (borrowed for eq)
+    mov rsi, r15  # rsi = search key object (borrowed for eq)
+    call obj_eq  # rax = owned immortal bool (True/False singletons only)
+    lea rcx, [rip + aython_true]  # rcx = immortal True
+    cmp rax, rcx  # check whether the keys compared equal
+    jne set_lookup_next  # unequal keys: keep probing (bucket reloaded below)
+    mov rax, [rsp]  # rax reloads the winning bucket (calls clobbered it)
+    imul rax, rax, 16  # rax = byte offset of the entry
+    lea rax, [r12 + rax]  # rax = entry address again
+    jmp set_lookup_ret  # hit: entry pointer in rax
+set_lookup_next:  # advance one bucket inside the run
+    inc qword ptr [rsp]  # next bucket index
+    jmp set_lookup_run  # test the next entry
+set_lookup_jump:  # run exhausted: perturbed jump, CPython's (i*5+1+perturb)
+    mov rax, [rsp + 16]  # rax = perturb
+    shr rax, 5  # perturb >>= PERTURB_SHIFT (5), like CPython
+    mov [rsp + 16], rax  # park the shifted perturb
+    mov rcx, [rsp + 24]  # rcx = run START bucket (the inner walk moved the cursor)
+    imul rcx, rcx, 5  # rcx = bucket * 5 (wraps mod 2^64, like C size_t)
+    lea rcx, [rcx + 1]  # rcx = bucket * 5 + 1
+    add rcx, rax  # rcx = bucket * 5 + 1 + perturb
+    and rcx, r13  # wrap around the table with the mask
+    mov [rsp], rcx  # park the next bucket
+    jmp set_lookup_outer  # test the next run
+set_lookup_miss:  # virgin bucket: key absent
+    xor eax, eax  # rax = NULL signals "not found"
+set_lookup_ret:  # rax = active entry address or NULL
+    add rsp, 40  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller
+
+# ---- set_insert_clean: known-absent insert for fresh tables ------------------
+# Inputs: rdi = table base, rsi = mask, rdx = hash, rcx = key (all
+# borrowed). Stores without any equality check, like CPython's
+# set_insert_clean: only the resize path calls it, into a virgin table.
+# Makes no calls, so caller-saved registers are free to use.
+set_insert_clean:  # table/mask/hash/key -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save rbx, holds the table base
+    push r12  # save r12, holds the mask
+    mov rbx, rdi  # rbx = table base
+    mov r12, rsi  # r12 = mask
+    mov r10, rdx  # r10 = hash (persistent: stored below)
+    mov r11, rcx  # r11 = key to store (no calls below: r10/r11 safe)
+    mov r9, rdx  # r9 = perturb, starting as the hash
+    mov rax, rdx  # rax = hash for the start bucket
+    and rax, r12  # rax = start bucket i = hash & mask
+    jmp set_clean_probe  # enter the probe
+set_clean_probe:  # find the first virgin slot from bucket i on
+    mov r8, rax  # r8 = run start: the jump counts from here (no calls below)
+    mov rdx, rax  # rdx = bucket for the offset math
+    imul rdx, rdx, 16  # rdx = byte offset of the entry
+    lea rdx, [rbx + rdx]  # rdx = entry address
+    cmp qword ptr [rdx + 8], 0  # key NULL?
+    je set_clean_found  # virgin: store here
+    lea rcx, [rax + 9]  # rcx = bucket + LINEAR_PROBES
+    cmp rcx, r12  # does the 10-entry run stay inside the table?
+    ja set_clean_jump  # near the end: jump without the linear run
+    mov ecx, 9  # ecx = remaining entries to scan after this one
+set_clean_run:  # check the next entry in the run
+    test ecx, ecx  # run exhausted?
+    jz set_clean_jump  # every entry busy: jump elsewhere
+    inc rax  # next bucket
+    dec ecx  # one fewer to scan
+    mov rdx, rax  # rdx = bucket for the offset math
+    imul rdx, rdx, 16  # rdx = byte offset of the entry
+    lea rdx, [rbx + rdx]  # rdx = entry address
+    cmp qword ptr [rdx + 8], 0  # key NULL?
+    jne set_clean_run  # busy: keep scanning
+set_clean_found:  # rdx = virgin entry: store the pair
+    mov [rdx], r10  # hash travels with its entry
+    mov [rdx + 8], r11  # key pointer moves (ownership moves with it)
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller
+set_clean_jump:  # linear run busy: perturbed jump from the run start
+    shr r9, 5  # perturb >>= PERTURB_SHIFT (5)
+    imul r8, r8, 5  # start * 5 (wraps mod 2^64, like C size_t)
+    lea rax, [r8 + 1]  # rax = start * 5 + 1
+    add rax, r9  # rax = start * 5 + 1 + perturb
+    and rax, r12  # wrap around the table with the mask
+    jmp set_clean_probe  # test the next run
+
+# ---- set_table_resize: regrow and rehash, purging dummies -------------------
+# Inputs: rdi = borrowed set, rsi = minimum used count the new table must
+# hold. Picks the smallest power of two above minused (minimum 8, like
+# CPython), allocates a virgin table, reinserts every active entry with
+# the no-check probe, and publishes the new mask and table. The old
+# buffer leaks by design, like the dict's old buffers. Fill drops back
+# to used: no tombstones survive a resize.
+set_table_resize:  # rdi = borrowed set, rsi = minused -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 24  # scratch: [rsp] = newsize, [rsp+8] = oldmask, [rsp+16] unused
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov rax, 8  # rax = candidate newsize, the CPython minimum
+    jmp set_resize_size_test  # enter the doubling loop
+set_resize_size_loop:  # double until the table holds minused
+    shl rax, 1  # candidate times two (stays a power of two)
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+set_resize_size_test:  # loop while candidate <= minused
+    cmp rax, rsi  # compare candidate against minused
+    jbe set_resize_size_loop  # too small: double again
+    mov [rsp], rax  # park newsize across the allocation below
+    mov r14, [rbx + 40]  # r14 = old table base
+    mov rax, [rbx + 32]  # rax = old mask
+    mov [rsp + 8], rax  # park oldmask for the rehash walk
+    mov rdi, [rsp]  # arg = newsize for the byte math
+    shl rdi, 4  # rdi = new table bytes (newsize entries times 16)
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    call alloc_raw  # rax = fresh table buffer (or aborts MemoryError)
+    mov r12, rax  # r12 = new table base
+    mov rdi, rax  # rdi = table buffer to zero
+    xor eax, eax  # zero register for stosq
+    mov rcx, [rsp]  # rcx = newsize
+    shl rcx, 1  # rcx = qword count (newsize entries times 2)
+    cld  # store moves forward
+    rep stosq  # virgin: every key NULL, every hash 0
+    mov rax, [rsp]  # rax = newsize
+    dec rax  # new mask = newsize - 1
+    mov [rbx + 32], rax  # publish new mask before any abort can strand us
+    mov r13, rax  # r13 = newmask for the rehash walk
+    mov [rbx + 40], r12  # install new table at offset 40
+    xor r15d, r15d  # r15d zeroes the rehash cursor
+    jmp set_resize_test  # enter the rehash walk
+set_resize_loop:  # move old entry r15 into the fresh table
+    mov rax, r15  # rax = entry number
+    shl rax, 4  # rax = byte offset in the OLD table (times 16)
+    add rax, r14  # rax = old entry address
+    mov rsi, [rax]  # rsi = stored hash for the clean insert
+    mov rdx, [rax + 8]  # rdx = stored key (borrowed for the walk below)
+    lea rcx, [rip + set_dummy]  # dummy marker address
+    cmp rdx, rcx  # tombstone?
+    je set_resize_next  # dummies stay behind: fill drops to used
+    test rdx, rdx  # virgin (cannot happen mid-table: probes stop there)?
+    jz set_resize_next  # be lenient: skip NULLs rather than copying them
+    mov rdi, r12  # arg1 = new table base
+    mov rcx, rdx  # arg4 = key (insert takes no reference: ownership moves)
+    mov rdx, rsi  # arg3 = hash
+    mov rsi, r13  # arg2 = newmask
+    call set_insert_clean  # store; known absent in the virgin table
+set_resize_next:  # advance the rehash cursor
+    inc r15  # advance cursor
+set_resize_test:  # loop while cursor <= oldmask
+    cmp r15, [rsp + 8]  # compare cursor against oldmask
+    jbe set_resize_loop  # rehash the next old entry
+    mov rax, [rbx + 16]  # rax = used (every active entry moved over)
+    mov [rbx + 24], rax  # fill = used: no dummies survived
+    add rsp, 24  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (set roomier, contents identical)
+
+# ---- set_add_entry: CPython set_add_entry, minus the unicode shortcut -------
+# Inputs: rdi = borrowed set, rsi = u64 hash, rdx = borrowed key. Inserts
+# with the set's own incref, or returns quietly when the key is already
+# present (the caller's temporary is released by the caller). A virgin
+# slot grows fill and used and may trigger the fill*5 >= mask*3 resize;
+# a remembered dummy slot grows used only, like CPython.
+set_add_entry:  # rdi = set, rsi = hash, rdx = key -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 56  # scratch: [rsp] = cursor, [rsp+8] = end, [rsp+16] = perturb, [rsp+24] = freeslot, [rsp+32] = run start
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov r14, rsi  # r14 keeps hash (survives the eq calls below)
+    mov r15, rdx  # r15 keeps borrowed key (survives the eq calls below)
+    mov r12, [rbx + 40]  # r12 keeps table buffer base
+    mov r13, [rbx + 32]  # r13 keeps mask (capacity is stable: no grow mid-probe)
+    mov rax, r14  # rax = hash for the start bucket
+    and rax, r13  # rax = start bucket = hash & mask
+    mov [rsp], rax  # park the bucket index
+    mov [rsp + 16], r14  # park perturb = hash
+    mov qword ptr [rsp + 24], 0  # freeslot = NULL: no dummy seen yet
+    jmp set_add_outer  # enter the probe
+set_add_outer:  # one probe step: a linear run, then the perturbed jump
+    mov rax, [rsp]  # rax = current bucket (the run start)
+    mov [rsp + 32], rax  # park the run start: the jump counts from here
+    lea rcx, [rax + 9]  # rcx = bucket + LINEAR_PROBES
+    cmp rcx, r13  # does the 10-entry run stay inside the table?
+    ja set_add_one  # near the end: check this entry only, then jump
+    add rax, 10  # end = bucket + 10 (entries bucket..bucket+9)
+    mov [rsp + 8], rax  # park the run end
+    jmp set_add_run  # walk the run
+set_add_one:  # run would overrun the table: single entry, then jump
+    inc rax  # end = bucket + 1
+    mov [rsp + 8], rax  # park the run end
+set_add_run:  # walk entries bucket..end-1, then take the perturbed jump
+    mov rax, [rsp]  # rax = current bucket
+    cmp rax, [rsp + 8]  # compare bucket against the run end
+    jae set_add_jump  # run exhausted: jump elsewhere
+    imul rax, rax, 16  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r12 + rax]  # rax = entry address
+    cmp qword ptr [rax], 0  # entry hash zero?
+    jne set_add_hash  # nonzero: active or dummy, classify below
+    cmp qword ptr [rax + 8], 0  # key NULL too?
+    je set_add_found_slot  # virgin slot: insert here (or into a dummy)
+set_add_hash:  # live slot: dummy, hit, or keep probing
+    cmp qword ptr [rax], -1  # dummy tombstone?
+    jne set_add_hit_test  # no: maybe the key we want
+    mov [rsp + 24], rax  # remember this dummy (later ones overwrite: last wins)
+    jmp set_add_next  # keep probing for the key itself
+set_add_hit_test:  # active entry: compare the stored hash first
+    cmp qword ptr [rax], r14  # compare stored hash against search hash
+    jne set_add_next  # different hash cannot be our key
+    mov rdx, [rax + 8]  # rdx = stored key object (borrowed)
+    cmp rdx, r15  # identical pointers are always equal
+    je set_add_ret  # same object: present, nothing to do
+    mov rdi, rdx  # rdi = stored key object (borrowed for eq)
+    mov rsi, r15  # rsi = search key object (borrowed for eq)
+    call obj_eq  # rax = owned immortal bool (True/False singletons only)
+    lea rcx, [rip + aython_true]  # rcx = immortal True
+    cmp rax, rcx  # check whether the keys compared equal
+    je set_add_ret  # equal keys: present, nothing to do (no decref: immortal)
+    jmp set_add_next  # unequal keys: keep probing
+set_add_next:  # advance one bucket inside the run
+    inc qword ptr [rsp]  # next bucket index
+    jmp set_add_run  # test the next entry
+set_add_jump:  # run exhausted: perturbed jump, CPython's (i*5+1+perturb)
+    mov rax, [rsp + 16]  # rax = perturb
+    shr rax, 5  # perturb >>= PERTURB_SHIFT (5), like CPython
+    mov [rsp + 16], rax  # park the shifted perturb
+    mov rcx, [rsp + 32]  # rcx = run START bucket (the inner walk moved the cursor)
+    imul rcx, rcx, 5  # rcx = bucket * 5 (wraps mod 2^64, like C size_t)
+    lea rcx, [rcx + 1]  # rcx = bucket * 5 + 1
+    add rcx, rax  # rcx = bucket * 5 + 1 + perturb
+    and rcx, r13  # wrap around the table with the mask
+    mov [rsp], rcx  # park the next bucket
+    jmp set_add_outer  # test the next run
+set_add_found_slot:  # virgin slot reached: insert here or into the dummy
+    mov rax, [rsp + 24]  # rax = remembered dummy, if any
+    test rax, rax  # was there a dummy?
+    jnz set_add_reuse  # yes: fill stays, used grows, no resize check
+    mov rax, [rsp]  # rax = virgin bucket (calls clobbered nothing yet)
+    imul rax, rax, 16  # rax = byte offset of the virgin entry
+    lea rax, [r12 + rax]  # rax = virgin entry address
+    mov [rax], r14  # hash travels with its entry
+    mov [rax + 8], r15  # key pointer stored (ownership taken below)
+    mov rdi, r15  # arg = key for ownership
+    call aython_incref  # set owns one reference to the key
+    inc qword ptr [rbx + 16]  # used grows by one
+    inc qword ptr [rbx + 24]  # fill grows by one
+    mov rax, [rbx + 24]  # rax = fill for the resize test
+    imul rax, rax, 5  # rax = fill * 5 (wraps, like C size_t)
+    mov rcx, [rbx + 32]  # rcx = mask (stable: no calls since the probe)
+    imul rcx, rcx, 3  # rcx = mask * 3 (wraps, like C size_t)
+    cmp rax, rcx  # fill * 5 against mask * 3?
+    jb set_add_ret  # room left: done, like CPython
+    mov rax, [rbx + 16]  # rax = used for the growth size
+    cmp rax, 50000  # huge tables double instead of quadrupling, like CPython
+    ja set_add_double  # past 50000: minused = used * 2
+    shl rax, 2  # minused = used * 4
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    jmp set_add_grow  # resize with minused
+set_add_double:  # past 50000 elements: minused = used * 2
+    shl rax, 1  # minused = used * 2
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+set_add_grow:  # rax = minused: regrow and rehash
+    mov rsi, rax  # arg2 = minused for the resize
+    mov rdi, rbx  # arg1 = borrowed set to regrow
+    call set_table_resize  # double capacity, rehash in place
+    jmp set_add_ret  # resized: join the exit
+set_add_reuse:  # remembered dummy: insert without growing fill
+    mov [rax], r14  # hash travels with its entry
+    mov [rax + 8], r15  # key pointer stored (ownership taken below)
+    mov rdi, r15  # arg = key for ownership
+    call aython_incref  # set owns one reference to the key
+    inc qword ptr [rbx + 16]  # used grows by one (fill unchanged: no check)
+set_add_ret:  # insert complete (or key already present), nothing returned
+    add rsp, 56  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+# ---- set_add / set_discard / set_remove: the mutating methods ------------------
+# Inputs: rdi = borrowed set, rsi = borrowed key. set_add inserts (dupes
+# are quiet, like CPython); set_discard removes when present and stays
+# quiet otherwise; set_remove aborts KeyError on a miss, like CPython.
+# Unhashable keys abort TypeError inside obj_hash, and methods on a
+# non-set receiver abort TypeError, like every other wrong-receiver call.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_add  # export for generated display/method code
+.type set_add, @function  # mark symbol as a function
+set_add:  # entry: set and key, both borrowed -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save rbx, holds the set
+    push r12  # save r12, holds the key
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov r12, rsi  # r12 keeps borrowed key
+    lea rcx, [rip + type_set]  # set tag?
+    mov rax, [rbx + 8]  # rax = receiver tag at offset 8
+    cmp rax, rcx  # compare tag against set
+    jne abort_type  # adding to a non-set is a TypeError, like CPython
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov rsi, rax  # arg2 = hash for the insert
+    mov rdi, rbx  # arg1 = borrowed set for the insert
+    mov rdx, r12  # arg3 = borrowed key (insert takes its own incref)
+    call set_add_entry  # insert; present keys return quietly
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_discard  # export for generated method code
+.type set_discard, @function  # mark symbol as a function
+set_discard:  # entry: set and key, both borrowed -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov r12, rsi  # r12 keeps borrowed key
+    lea rcx, [rip + type_set]  # set tag?
+    mov rax, [rbx + 8]  # rax = receiver tag at offset 8
+    cmp rax, rcx  # compare tag against set
+    jne abort_type  # discarding from a non-set is a TypeError, like CPython
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov r14, rax  # r14 keeps hash (survives the lookup below)
+    mov rdi, rbx  # arg1 = borrowed set for the lookup
+    mov rsi, r14  # arg2 = hash for the lookup
+    mov rdx, r12  # arg3 = borrowed key for the lookup
+    call set_lookup  # rax = active entry address or NULL on a miss
+    test rax, rax  # hit?
+    jz set_discard_ret  # missing: quiet, like CPython
+    mov r13, rax  # r13 parks the entry address (calls clobber rax)
+    mov rdi, [rax + 8]  # rdi = stored key to release
+    call aython_decref  # set drops its reference (caller keeps its own)
+    lea rcx, [rip + set_dummy]  # rcx = tombstone marker address
+    mov [r13 + 8], rcx  # key becomes the dummy: probes pass through
+    mov qword ptr [r13], -1  # hash becomes -1: dummy test in the probe
+    dec qword ptr [rbx + 16]  # used shrinks by one (fill keeps the slot)
+set_discard_ret:  # removal done (or key absent), nothing returned
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_remove  # export for the list_remove set branch
+.type set_remove, @function  # mark symbol as a function
+set_remove:  # entry: set and key, both borrowed -> void
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov r12, rsi  # r12 keeps borrowed key
+    lea rcx, [rip + type_set]  # set tag?
+    mov rax, [rbx + 8]  # rax = receiver tag at offset 8
+    cmp rax, rcx  # compare tag against set
+    jne abort_type  # removing from a non-set is a TypeError, like CPython
+    mov rdi, r12  # arg = borrowed key for hashing
+    call obj_hash  # rax = u64 hash (aborts TypeError if unhashable)
+    mov r14, rax  # r14 keeps hash (survives the lookup below)
+    mov rdi, rbx  # arg1 = borrowed set for the lookup
+    mov rsi, r14  # arg2 = hash for the lookup
+    mov rdx, r12  # arg3 = borrowed key for the lookup
+    call set_lookup  # rax = active entry address or NULL on a miss
+    test rax, rax  # hit?
+    jz abort_key  # missing key is a KeyError, like CPython
+    mov r13, rax  # r13 parks the entry address (calls clobber rax)
+    mov rdi, [rax + 8]  # rdi = stored key to release
+    call aython_decref  # set drops its reference (caller keeps its own)
+    lea rcx, [rip + set_dummy]  # rcx = tombstone marker address
+    mov [r13 + 8], rcx  # key becomes the dummy: probes pass through
+    mov qword ptr [r13], -1  # hash becomes -1: dummy test in the probe
+    dec qword ptr [rbx + 16]  # used shrinks by one (fill keeps the slot)
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
+# ---- set_pop0: pop an arbitrary element, CPython's finger scan ----------------
+# Input: rdi = borrowed set. Removes and returns the first active entry
+# at or after the finger (wrapping around), like CPython's set_pop, and
+# advances the finger past it. An empty set aborts KeyError, like
+# CPython. Ownership of the key moves to the caller with no refcount
+# change: the set owned it, now the caller does.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_pop0  # export for the pop-method set branch
+.type set_pop0, @function  # mark symbol as a function
+set_pop0:  # entry: borrowed set -> owned element
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save rbx, holds the set
+    push r12  # save r12, holds the table base
+    push r13  # save r13, holds the mask
+    push r14  # save r14, holds the scan cursor
+    mov rbx, rdi  # rbx keeps borrowed set
+    lea rcx, [rip + type_set]  # set tag?
+    mov rax, [rbx + 8]  # rax = receiver tag at offset 8
+    cmp rax, rcx  # compare tag against set
+    jne abort_type  # popping a non-set is a TypeError, like CPython
+    cmp qword ptr [rbx + 16], 0  # used == 0?
+    je abort_key  # popping an empty set is a KeyError, like CPython
+    mov r12, [rbx + 40]  # r12 keeps table buffer base
+    mov r13, [rbx + 32]  # r13 keeps mask
+    mov r14, [rbx + 48]  # r14 = finger for the scan start
+    and r14, r13  # start = finger & mask (finger only grows: mask it)
+    jmp set_pop_scan  # enter the scan
+set_pop_advance:  # this slot is virgin or dummy: move on, wrapping once
+    inc r14  # next slot
+    cmp r14, r13  # compare cursor against mask
+    jbe set_pop_scan  # still inside: test it
+    xor r14d, r14d  # wrap to the start (used > 0, so this terminates)
+set_pop_scan:  # test the slot under the cursor
+    mov rax, r14  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r12 + rax]  # rax = entry address
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_pop_advance  # NULL key: keep scanning
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_pop_advance  # dummy: keep scanning
+    mov [rax + 8], rdx  # key becomes the dummy: probes pass through
+    mov qword ptr [rax], -1  # hash becomes -1: dummy test in the probe
+    dec qword ptr [rbx + 16]  # used shrinks by one (fill keeps the slot)
+    lea rdx, [r14 + 1]  # finger resumes just past the taken slot
+    mov [rbx + 48], rdx  # publish the finger, like CPython
+    mov rax, rcx  # rax = owned key for the caller (count moved, not changed)
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned element in rax
+
+# ---- set_at: positional table-order access for iteration --------------------
+# Inputs: rdi = borrowed set, rsi = borrowed int index. Counts active
+# entries in table order 0..mask and returns the index-th key with its
+# own reference, like dict_key_at counts dense entries in insertion
+# order. Powers for-loops, unpacking, sorted/min/max/sum, and extend.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl set_at  # export for generated iteration code
+.type set_at, @function  # mark symbol as a function
+set_at:  # rdi = borrowed set, rsi = borrowed int index -> new owned key
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov r12, rsi  # r12 keeps borrowed index object
+    lea rcx, [rip + type_set]  # set tag?
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    cmp rax, rcx  # compare tag against set
+    jne abort_type  # dispatch guarantees set, re-check defensively
+    lea rcx, [rip + type_int]  # int tag?
+    mov rax, [r12 + 8]  # rax = index tag at offset 8
+    cmp rax, rcx  # compare index tag against int
+    jne abort_type  # non-int positions are a TypeError, like CPython
+    mov rax, [r12 + 16]  # rax = raw position value
+    test rax, rax  # positions count from zero, like sequence indices
+    js abort_index  # negative position is an IndexError
+    cmp rax, [rbx + 16]  # compare position against used count
+    jae abort_index  # past-the-end is an IndexError
+    mov r12, rax  # r12 = wanted active-entry number
+    mov r13, [rbx + 40]  # r13 = table base
+    mov r14, [rbx + 32]  # r14 = mask
+    xor r15d, r15d  # r15d zeroes the table cursor
+    xor r10d, r10d  # r10d counts active entries seen (no calls yet: safe)
+    jmp set_at_test  # enter the scan
+set_at_loop:  # count the active entry under the cursor
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry
+    lea rax, [r13 + rax]  # rax = entry address
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_at_next  # NULL key: not counted
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_at_next  # dummy: not counted
+    cmp r10, r12  # seen count reached the wanted number?
+    je set_at_found  # this key is the answer
+    inc r10  # count this active entry
+set_at_next:  # advance the cursor
+    inc r15  # next slot
+set_at_test:  # loop while cursor <= mask
+    cmp r15, r14  # compare cursor against mask
+    jbe set_at_loop  # test the next slot
+    jmp abort_index  # position >= used cannot happen: defensive, like CPython
+set_at_found:  # rcx = borrowed key: incref for the caller
+    mov rdi, rcx  # arg = key for ownership
+    call aython_incref  # owned copy returns in rax
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return with new owned key in rax
+
+# ---- set_issubset / set_difference: order-free and order-making set ops -----
+# set_issubset takes borrowed candidate-sub and candidate-super (both
+# assumed sets: callers check the right tag first) and answers with a new
+# owned bool, probing every active sub entry in the super table. Powers
+# the `<`/`<=`/`>`/`>=` subset tests in obj_lt/le/gt/ge. set_difference
+# takes two borrowed sets and builds a fresh owned set of the left-only
+# elements in left table order, powering `{1,2} - {2}` in int_sub.
+.p2align 4  # align code to 16 bytes for fast fetch
+set_issubset:  # rdi = sub, rsi = super (both borrowed sets) -> owned bool
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed sub set
+    mov r12, rsi  # r12 keeps borrowed super set
+    mov r13, [rbx + 40]  # r13 keeps sub table base
+    mov r14, [rbx + 32]  # r14 keeps sub mask
+    xor r15d, r15d  # r15d zeroes the table cursor
+    jmp set_sub_test  # enter the scan
+set_sub_loop:  # test the active entry under the cursor
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = entry address
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_sub_next  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_sub_next  # dummy: skip
+    mov rsi, [rax]  # rsi = stored hash for the lookup
+    mov rdi, r12  # arg1 = borrowed super set for the lookup
+    mov rdx, rcx  # arg3 = borrowed key for the lookup
+    call set_lookup  # rax = active entry address or NULL on a miss
+    test rax, rax  # hit?
+    jz set_sub_false  # missing in super: not a subset
+set_sub_next:  # advance the cursor
+    inc r15  # next slot
+set_sub_test:  # loop while cursor <= mask
+    cmp r15, r14  # compare cursor against sub mask
+    jbe set_sub_loop  # test the next slot
+    lea rdi, [rip + aython_true]  # every entry hit: the answer is True
+    call aython_incref  # own the immortal True for the caller
+    jmp set_sub_ret  # join the exit
+set_sub_false:  # one entry missed: the answer is False
+    lea rdi, [rip + aython_false]  # rdi = immortal False singleton
+    call aython_incref  # own the immortal False for the caller
+set_sub_ret:  # rax holds the owned immortal bool result
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return owned bool in rax
+
+.p2align 4  # align code to 16 bytes for fast fetch
+set_difference:  # rdi/rsi = borrowed left/right sets -> new owned set
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 8  # scratch: [rsp] = right set (survives the grow below)
+    mov r12, rdi  # keep borrowed left FIRST: the call below clobbers rdi
+    mov [rsp], rsi  # park borrowed right across the set_new call
+    call set_new  # rax = new owned empty result set
+    mov rbx, rax  # rbx keeps owned result for the whole walk
+    mov r13, [r12 + 40]  # r13 keeps left table base
+    mov r14, [r12 + 32]  # r14 keeps left mask
+    xor r15d, r15d  # r15d zeroes the table cursor
+    jmp set_diff_test  # enter the scan
+set_diff_loop:  # keep the active entry under the cursor when right lacks it
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    lea rax, [r13 + rax]  # rax = entry address
+    mov rcx, [rax + 8]  # rcx = stored key (borrowed)
+    test rcx, rcx  # virgin?
+    jz set_diff_next  # NULL key: skip
+    lea rdx, [rip + set_dummy]  # dummy marker address
+    cmp rcx, rdx  # tombstone?
+    je set_diff_next  # dummy: skip
+    mov rsi, [rax]  # rsi = stored hash for the lookup
+    mov rdi, [rsp]  # arg1 = borrowed right set for the lookup
+    mov rdx, rcx  # arg3 = borrowed key for the lookup
+    call set_lookup  # rax = active entry address or NULL on a miss
+    test rax, rax  # hit in right?
+    jnz set_diff_next  # present in right: drop it
+    mov rax, r15  # rax = cursor (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the entry again
+    lea rax, [r13 + rax]  # rax = entry address again (r13 survived: callee-saved)
+    mov rsi, [rax]  # rsi = stored hash for the insert
+    mov rdx, [rax + 8]  # rdx = stored key (borrowed for the insert)
+    mov rdi, rbx  # arg1 = result set for the insert
+    call set_add_entry  # insert; left-only keys are all new here
+set_diff_next:  # advance the cursor
+    inc r15  # next slot
+set_diff_test:  # loop while cursor <= left mask
+    cmp r15, r14  # compare cursor against left mask
+    jbe set_diff_loop  # test the next slot
+    mov rax, rbx  # rax = owned result set for the caller
+    add rsp, 8  # drop the scratch slot
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned set in rax
+
 # ---- Goal 2: program I/O (merged side: kept in place) ----
 # ---- file_read_all -------------------------------------------------------
 # Input: rdi = borrowed str path. Output: rax = new owned str holding the
@@ -7867,6 +9015,100 @@ file_ascii_ok:  # buffer holds count ASCII bytes
     pop rbx  # restore rbx
     pop rbp  # restore caller frame pointer
     ret  # return with new owned str in rax
+
+# ---- file_write_all ------------------------------------------------------
+# Inputs: rdi = borrowed str path, rsi = borrowed str data. Output: rax =
+# new owned int holding the byte count written. Opens O_WRONLY|O_CREAT|
+# O_TRUNC with mode 0666 (like CPython's open(path, "w")) and streams
+# the data through the write helper. The path is copied to a
+# NUL-terminated scratch first because aython strs carry no terminator.
+# Error folding matches file_read_all: the path must be a str
+# (TypeError), an empty path or failed open aborts FileNotFoundError
+# (every errno folds here), and only then is the data checked (TypeError
+# for non-str, ValueError for non-ASCII bytes — the file is already
+# created/truncated by then, like CPython failing the write after the
+# open). A failed write after a successful open aborts RuntimeError.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl file_write_all  # export file writer for generated code
+.type file_write_all, @function  # mark symbol as a function
+file_write_all:  # entry: rdi holds borrowed path str, rsi borrowed data str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # set up our stack frame
+    push rbx  # save rbx, holds the fd
+    push r12  # save r12, holds the borrowed path
+    push r13  # save r13, holds the borrowed data
+    push r14  # save r14, holds remaining bytes
+    push r15  # save r15, holds the data pointer
+    sub rsp, 8  # align for the libc calls below (6 pushes leave rsp % 16 == 8)
+    mov rax, [rdi + 8]  # rax holds path tag at offset 8
+    lea rcx, [rip + type_str]  # rcx holds address of str type marker
+    cmp rax, rcx  # compare path tag against str
+    jne abort_type  # non-str paths are a TypeError, like CPython open()
+    mov r12, rdi  # r12 keeps borrowed path across the scratch alloc
+    mov r13, rsi  # r13 keeps borrowed data across the scratch alloc
+    mov rax, [r12 + 16]  # rax holds path length at offset 16
+    test rax, rax  # check for an empty path
+    jz abort_file  # open("") always fails: same kind, no syscall needed
+    lea rdi, [rax + 1]  # arg holds path length plus one for the NUL
+    call alloc_raw  # rax holds fresh scratch for the C string
+    mov r15, rax  # r15 keeps the scratch pointer
+    mov rsi, [r12 + 24]  # rsi holds path data source
+    mov rdi, r15  # rdi holds scratch destination
+    mov rcx, [r12 + 16]  # rcx holds path length to copy
+    cld  # copy moves forward
+    rep movsb  # copy path bytes into the scratch
+    mov rax, [r12 + 16]  # rax reloads path length (rep consumed rcx, not the slot)
+    mov byte ptr [r15 + rax], 0  # NUL-terminate for the open call
+    mov rdi, r15  # arg1 holds NUL-terminated path
+    mov esi, 577  # arg2 holds O_WRONLY|O_CREAT|O_TRUNC = 1|64|512
+    mov edx, 438  # arg3 holds mode 0666 (umask applies), like open(path, "w")
+    call open  # rax holds fd, or -1 on failure (libc sets errno)
+    cmp rax, -1  # libc errors return exactly -1, unlike raw -errno
+    je abort_file  # every open failure folds to FileNotFoundError
+    mov rbx, rax  # rbx keeps the fd (libc clobbers only caller-saved regs)
+    mov rax, [r13 + 8]  # rax holds data tag at offset 8
+    lea rcx, [rip + type_str]  # rcx holds address of str type marker
+    cmp rax, rcx  # compare data tag against str
+    jne abort_type  # non-str data is a TypeError (file already created, like CPython)
+    mov r14, [r13 + 16]  # r14 holds remaining byte count
+    mov r15, [r13 + 24]  # r15 holds current data position
+    xor ecx, ecx  # rcx zeroes the ASCII scan index
+    jmp file_write_ascii_test  # enter the ASCII check
+file_write_ascii_loop:  # every data byte must read as ASCII, like read_file
+    mov al, [r15 + rcx]  # al loads byte at index (r15 stable: no calls yet)
+    test al, al  # check the sign bit (bytes at or above 128 set it)
+    js abort_value  # non-ASCII byte: ValueError (file already created, like CPython)
+    inc rcx  # move to the next byte index
+file_write_ascii_test:  # loop while index < length
+    cmp rcx, r14  # compare index against count
+    jb file_write_ascii_loop  # check the next byte
+    jmp file_write_loop_test  # every byte checked: stream the data out
+file_write_loop:  # write one chunk, advance, repeat to zero
+    mov rdi, rbx  # fd to write to
+    mov rsi, r15  # current data position
+    mov rdx, r14  # remaining byte count
+    call write  # rax holds bytes written, or -1 on failure
+    cmp rax, -1  # libc write errors return exactly -1
+    je abort_runtime  # a write failure is a RuntimeError (no OSError kind)
+    test rax, rax  # zero progress with bytes left?
+    jz abort_runtime  # cannot happen on files: treat it like a failure
+    add r15, rax  # position advances by bytes written
+    sub r14, rax  # remaining count shrinks by bytes written
+file_write_loop_test:  # loop while bytes remain
+    test r14, r14  # check for remaining bytes
+    jnz file_write_loop  # write the next chunk
+    mov rdi, rbx  # fd to close (a handler below would leak it, like other throw paths)
+    call close  # errors ignored: the bytes already landed
+    mov rdi, [r13 + 16]  # arg holds total byte count for the return value
+    call int_new  # rax holds new owned int (small values hit the cache)
+    add rsp, 8  # drop the alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return with new owned byte count in rax
 
 # ---- argv_list -------------------------------------------------------------
 # Output: rax = new owned list of strs, one per process argument, argv[0]
@@ -10280,15 +11522,9 @@ obj_hash_float:  # entry: rdi holds borrowed float pointer
 .Lhash_inf_pos:  # +inf hash
     mov eax, 314159  # +inf: 314159, like CPython
     ret  # return 314159 in rax
-.Lhash_sign:  # xmm0 = m, eax = e: C splits `if (m < 0) { sign = -1; m = -m; }`
-    xor r11d, r11d  # r11d = sign flag 0 (positive)
-    xorpd xmm1, xmm1  # xmm1 = +0.0
-    ucomisd xmm0, xmm1  # ordered compare m against zero (never nan here)
-    jae .Lhash_fold  # m >= 0: positive path (m is never -0.0 here)
-    mov r11d, 1  # m < 0: remember the sign
-    xorpd xmm1, xmm1  # xmm1 = +0.0 again
-    subsd xmm1, xmm0  # xmm1 = 0.0 - m = -m, exact
-    movapd xmm0, xmm1  # xmm0 = -m in (0.5, 1]
+.Lhash_sign:  # xmm0 = m (magnitude in [0.5, 1]), eax = e: sign from the payload
+    mov r11, [rdi + 16]  # r11 = f64 payload bits (rdi survived: only rax/rcx/rdx used above)
+    shr r11, 63  # r11d = sign flag: 1 when the input was negative (m folds as magnitude either way)
 .Lhash_fold:  # fold loop: `while (m)` in C, 28 bits per pass over the mantissa
     xor r10d, r10d  # r10 = x = 0 running hash (C starts at zero)
     xorpd xmm1, xmm1  # xmm1 = +0.0 for the zero test

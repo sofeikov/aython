@@ -39,6 +39,7 @@ OWN_UNARY = 1
 OWN_LEN = 1
 OWN_LIST = 2
 OWN_TUPLE = 2
+OWN_SET = 2
 OWN_UNPACK = 4
 OWN_APPEND = 2
 OWN_METHOD_1 = 2
@@ -219,8 +220,13 @@ RUNTIME_PRINT_OBJ = "aython_print_obj"
 RUNTIME_PRINT_SPACE = "aython_print_space"
 RUNTIME_PRINT_NEWLINE = "aython_print_newline"
 RUNTIME_FILE_READ = "file_read_all"
+RUNTIME_FILE_WRITE = "file_write_all"
 RUNTIME_ARGV_LIST = "argv_list"
 RUNTIME_EXIT = "aython_exit"
+RUNTIME_SET_NEW = "set_new"
+RUNTIME_SET_ADD = "set_add"
+RUNTIME_SET_DISCARD = "set_discard"
+RUNTIME_SET_AT = "set_at"
 # Immortal singletons owned by the runtime; incref/decref are no-ops.
 SINGLETON_NONE = "aython_none"
 SINGLETON_TRUE = "aython_true"
@@ -228,6 +234,7 @@ SINGLETON_FALSE = "aython_false"
 SINGLETON_EMPTY_TUPLE = "empty_tuple"
 # Type markers referenced by generated dispatch code.
 TYPE_DICT = "type_dict"
+TYPE_SET = "type_set"
 # Exception machinery: handler stack push/pop, explicit raise, and
 # propagate-to-outer for unmatched handlers. Keep kind ids in sync with
 # frontend.EXC_KINDS and the exc_check table in runtime.s.
@@ -1034,7 +1041,7 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
 
     The iterable is evaluated once and parked; a raw (unboxed) counter
     slot walks ``0 .. len-1`` with the length re-read every pass, so a
-    growing list is iterated live, exactly like CPython. Dicts record
+    growing list is iterated live, exactly like CPython. Dicts and sets record
     their length up front and abort ``RuntimeError`` if it changes
     mid-loop, because CPython raises there instead of iterating garbage.
     Elements come from ``obj_getitem`` (dicts use ``dict_key_at`` for
@@ -1080,7 +1087,7 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
         f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
         f"mov qword ptr {t_ctr}, 0  # raw counter = 0 (plain integer, never an object)",
         f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
-        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict-change checks",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict/set-change checks",
         f"mov {t_len}, rax  # park the snapshot (an owned int object)",
     ]
     lines.append(f".Lfor_top_{n}:  # every pass re-reads the live length")
@@ -1091,15 +1098,19 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
         f"mov rax, [r8 + 16]  # rax = live length value",
         f"mov r9, {t_len}  # r9 = snapshot length object (borrowed read)",
         f"cmp rax, [r9 + 16]  # same size as loop entry?",
-        f"je .Lfor_bound_{n}  # unchanged: skip the dict-change check",
+        f"je .Lfor_bound_{n}  # unchanged: skip the change check",
         f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
         f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
         f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
         f"cmp rcx, rdx  # is the iterable a dict?",
-        f"jne .Lfor_bound_{n}  # not a dict: live iteration stays correct",
+        f"je .Lfor_abort_{n}  # dicts abort on resize, like CPython",
+        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
+        f"cmp rcx, rdx  # is the iterable a set?",
+        f"jne .Lfor_bound_{n}  # neither: live iteration stays correct",
+        f".Lfor_abort_{n}:  # dict/set resized mid-loop",
         f"mov rdi, r8  # arg = live length (release before aborting)",
         f"call {RUNTIME_DECREF}  # drop it; abort paths still clean up",
-        f"jmp abort_runtime  # CPython raises RuntimeError on dict resize mid-loop",
+        f"jmp abort_runtime  # CPython raises RuntimeError on resize mid-loop",
         f".Lfor_bound_{n}:  # size ok: test the counter against the length",
         f"mov rax, [r8 + 16]  # rax reloads live length value (uniform on all paths here)",
         f"mov rcx, {t_ctr}  # rcx = raw counter value",
@@ -1132,6 +1143,9 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
         f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
         f"cmp rcx, rdx  # dicts need positional key access",
         f"je .Lfor_dict_{n}  # dict path uses dict_key_at",
+        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
+        f"cmp rcx, rdx  # sets need positional table access",
+        f"je .Lfor_set_{n}  # set path uses set_at",
         f"mov rdi, {t_iter}  # arg1 = container (helper borrows it)",
         f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
         f"call {RUNTIME_OBJ_GETITEM}  # rax = owned element (lists/strs/ranges)",
@@ -1140,6 +1154,11 @@ def _emit_for(node: ast.For, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, {t_iter}  # arg1 = dict (helper borrows it)",
         f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
         f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
+        f"jmp .Lfor_store_{n}  # join the shared store",
+        f".Lfor_set_{n}:  # set path: positional table lookup",
+        f"mov rdi, {t_iter}  # arg1 = set (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_SET_AT}  # rax = owned element at table position i",
         f".Lfor_store_{n}:  # rax = owned element; the slot already waits as None",
     ]
     if unpack is None:
@@ -1516,6 +1535,8 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
         return _emit_tuple(node, frame, depth)
     if isinstance(node, ast.Dict):
         return _emit_dict(node, frame, depth)
+    if isinstance(node, ast.Set):
+        return _emit_set(node, frame, depth)
     if isinstance(node, ast.Subscript):
         return _emit_subscript_load(node, frame, depth)
     if isinstance(node, ast.Call):
@@ -1891,6 +1912,41 @@ def _emit_dict(node: ast.Dict, frame: Frame, depth: int) -> list[str]:
     return lines
 
 
+def _emit_set(node: ast.Set, frame: Frame, depth: int) -> list[str]:
+    """Emit a set display via ``set_new`` plus per-element adds.
+
+    Duplicates collapse silently (the table keeps the first insert),
+    like CPython; unhashable elements (lists, dicts, sets) abort
+    ``TypeError`` inside the add, like CPython.
+
+    Args:
+        node: Validated ``Set`` node with checked elements.
+        frame: Frame layout for slots and temps.
+        depth: Two spill slots (set pointer, current element).
+
+    Returns:
+        Assembly lines leaving the owned new set in rax.
+    """
+    t_set, t_elem = _temp(frame, depth), _temp(frame, depth + 1)
+    sub = depth + OWN_SET
+    lines = [
+        f"call {RUNTIME_SET_NEW}  # rax = new owned empty set (mask 7)",
+        f"mov {t_set}, rax  # the growing set lives here for the whole display",
+    ]
+    for element in node.elts:
+        lines += _emit_expr(element, frame, sub)
+        lines += [
+            f"mov {t_elem}, rax  # park the owned new element",
+            f"mov rdi, {t_set}  # arg1 = set (helper borrows it)",
+            f"mov rsi, {t_elem}  # arg2 = element (helper takes its own incref)",
+            f"call {RUNTIME_SET_ADD}  # insert; dupes return quietly (returns None)",
+            f"mov rdi, {t_elem}  # release our reference to the element",
+            f"call {RUNTIME_DECREF}  # (the set keeps its own incref from the add)",
+        ]
+    lines.append(f"mov rax, {t_set}  # rax = the finished owned set")
+    return lines
+
+
 def _emit_comp_prologue(n: int, kind: str, frame: Frame, depth: int) -> tuple[list[str], str, str, str, str, str, str, str]:
     """Render the loop header temps for a comprehension.
 
@@ -1922,7 +1978,7 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
     """Emit a list comprehension via a live ``for`` plus ``append``.
 
     The single generator desugars exactly like :func:`_emit_for` (parked
-    iterable, raw counter, per-pass length checks with the dict size-change
+    iterable, raw counter, per-pass length checks with the dict/set size-change
     guard, positional element access with tuple-target unpacking), except
     the body first runs every ``if`` filter (falsy jumps to the continue
     label) and then appends the element. The target shares the enclosing
@@ -1965,7 +2021,7 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
         f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
         f"mov qword ptr {t_ctr}, 0  # raw counter = 0 (plain integer, never an object)",
         f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
-        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict-change checks",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict/set-change checks",
         f"mov {t_len}, rax  # park the snapshot (an owned int object)",
     ]
     lines.append(f".Lcomp_top_{n}:  # every pass re-reads the live length")
@@ -1976,15 +2032,19 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
         f"mov rax, [r8 + 16]  # rax = live length value",
         f"mov r9, {t_len}  # r9 = snapshot length object (borrowed read)",
         f"cmp rax, [r9 + 16]  # same size as loop entry?",
-        f"je .Lcomp_bound_{n}  # unchanged: skip the dict-change check",
+        f"je .Lcomp_bound_{n}  # unchanged: skip the change check",
         f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
         f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
         f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
         f"cmp rcx, rdx  # is the iterable a dict?",
-        f"jne .Lcomp_bound_{n}  # not a dict: live iteration stays correct",
+        f"je .Lcomp_abort_{n}  # dicts abort on resize, like CPython",
+        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
+        f"cmp rcx, rdx  # is the iterable a set?",
+        f"jne .Lcomp_bound_{n}  # neither: live iteration stays correct",
+        f".Lcomp_abort_{n}:  # dict/set resized mid-loop",
         f"mov rdi, r8  # arg = live length (release before aborting)",
         f"call {RUNTIME_DECREF}  # drop it; abort paths still clean up",
-        f"jmp abort_runtime  # CPython raises RuntimeError on dict resize mid-loop",
+        f"jmp abort_runtime  # CPython raises RuntimeError on resize mid-loop",
         f".Lcomp_bound_{n}:  # size ok: test the counter against the length",
         f"mov rax, [r8 + 16]  # rax reloads live length value (uniform on all paths here)",
         f"mov rcx, {t_ctr}  # rcx = raw counter value",
@@ -2018,6 +2078,9 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
         f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
         f"cmp rcx, rdx  # dicts need positional key access",
         f"je .Lcomp_dict_{n}  # dict path uses dict_key_at",
+        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
+        f"cmp rcx, rdx  # sets need positional table access",
+        f"je .Lcomp_set_{n}  # set path uses set_at",
         f"mov rdi, {t_iter}  # arg1 = container (helper borrows it)",
         f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
         f"call {RUNTIME_OBJ_GETITEM}  # rax = owned element (lists/strs/ranges)",
@@ -2026,6 +2089,11 @@ def _emit_listcomp(node: ast.ListComp, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, {t_iter}  # arg1 = dict (helper borrows it)",
         f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
         f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
+        f"jmp .Lcomp_store_{n}  # join the shared store",
+        f".Lcomp_set_{n}:  # set path: positional table lookup",
+        f"mov rdi, {t_iter}  # arg1 = set (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_SET_AT}  # rax = owned element at table position i",
         f".Lcomp_store_{n}:  # rax = owned element; the slot already waits as None",
     ]
     if unpack is None:
@@ -2106,7 +2174,7 @@ def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
     """Emit a dict comprehension via a live ``for`` plus setitem.
 
     The loop machinery matches :func:`_emit_listcomp` (same parked
-    iterable, raw counter, dict size-change guard, and unpacking);
+    iterable, raw counter, dict/set size-change guard, and unpacking);
     the body runs every ``if`` filter and then inserts the key/value
     pair with ``obj_setitem`` (unhashable keys abort ``TypeError``,
     like a dict display). The target shares the enclosing scope.
@@ -2153,7 +2221,7 @@ def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
         f"mov {t_iter}, rax  # park the owned iterable for the whole loop",
         f"mov qword ptr {t_ctr}, 0  # raw counter = 0 (plain integer, never an object)",
         f"mov rdi, {t_iter}  # arg = iterable (helper borrows it)",
-        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict-change checks",
+        f"call {RUNTIME_OBJ_LEN}  # rax = owned length snapshot for dict/set-change checks",
         f"mov {t_len}, rax  # park the snapshot (an owned int object)",
     ]
     lines.append(f".Lcomp_top_{n}:  # every pass re-reads the live length")
@@ -2164,15 +2232,19 @@ def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
         f"mov rax, [r8 + 16]  # rax = live length value",
         f"mov r9, {t_len}  # r9 = snapshot length object (borrowed read)",
         f"cmp rax, [r9 + 16]  # same size as loop entry?",
-        f"je .Lcomp_bound_{n}  # unchanged: skip the dict-change check",
+        f"je .Lcomp_bound_{n}  # unchanged: skip the change check",
         f"mov rcx, {t_iter}  # rcx = iterable pointer (borrowed read)",
         f"mov rcx, [rcx + 8]  # rcx = iterable type tag",
         f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
         f"cmp rcx, rdx  # is the iterable a dict?",
-        f"jne .Lcomp_bound_{n}  # not a dict: live iteration stays correct",
+        f"je .Lcomp_abort_{n}  # dicts abort on resize, like CPython",
+        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
+        f"cmp rcx, rdx  # is the iterable a set?",
+        f"jne .Lcomp_bound_{n}  # neither: live iteration stays correct",
+        f".Lcomp_abort_{n}:  # dict/set resized mid-loop",
         f"mov rdi, r8  # arg = live length (release before aborting)",
         f"call {RUNTIME_DECREF}  # drop it; abort paths still clean up",
-        f"jmp abort_runtime  # CPython raises RuntimeError on dict resize mid-loop",
+        f"jmp abort_runtime  # CPython raises RuntimeError on resize mid-loop",
         f".Lcomp_bound_{n}:  # size ok: test the counter against the length",
         f"mov rax, [r8 + 16]  # rax reloads live length value (uniform on all paths here)",
         f"mov rcx, {t_ctr}  # rcx = raw counter value",
@@ -2206,6 +2278,9 @@ def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
         f"lea rdx, [rip + {TYPE_DICT}]  # rdx = dict tag address",
         f"cmp rcx, rdx  # dicts need positional key access",
         f"je .Lcomp_dict_{n}  # dict path uses dict_key_at",
+        f"lea rdx, [rip + {TYPE_SET}]  # rdx = set tag address",
+        f"cmp rcx, rdx  # sets need positional table access",
+        f"je .Lcomp_set_{n}  # set path uses set_at",
         f"mov rdi, {t_iter}  # arg1 = container (helper borrows it)",
         f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
         f"call {RUNTIME_OBJ_GETITEM}  # rax = owned element (lists/strs/ranges)",
@@ -2214,6 +2289,11 @@ def _emit_dictcomp(node: ast.DictComp, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, {t_iter}  # arg1 = dict (helper borrows it)",
         f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
         f"call {RUNTIME_DICT_KEY_AT}  # rax = owned key at position i",
+        f"jmp .Lcomp_store_{n}  # join the shared store",
+        f".Lcomp_set_{n}:  # set path: positional table lookup",
+        f"mov rdi, {t_iter}  # arg1 = set (helper borrows it)",
+        f"mov rsi, {t_idx}  # arg2 = index (helper borrows it)",
+        f"call {RUNTIME_SET_AT}  # rax = owned element at table position i",
         f".Lcomp_store_{n}:  # rax = owned element; the slot already waits as None",
     ]
     if unpack is None:
@@ -2613,6 +2693,46 @@ def _emit_read_file(args: list[ast.expr], frame: Frame, depth: int) -> list[str]
     return lines
 
 
+def _emit_write_file(args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit ``write_file(path, data)`` via the ``file_write_all`` helper.
+
+    Both operands may be any supported expressions; the path must be a
+    str (``TypeError``) and name an openable file (``FileNotFoundError``
+    when the open fails, e.g. a missing parent directory). The data must
+    be a str (``TypeError``) of ASCII bytes (``ValueError``); both are
+    checked after the open, so the file is already created or truncated
+    when they fire, like CPython failing the write after the open. The
+    helper returns the byte count as a new owned int; operands are
+    released after the call, like the read path.
+
+    Args:
+        args: Two validated expressions (path, data).
+        frame: Frame layout for slots and temps.
+        depth: Temp base for the argument spills.
+
+    Returns:
+        Assembly lines leaving the owned byte count in rax.
+    """
+    t_path, t_data, t_result = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
+    sub = depth + OWN_BINOP  # three spill slots below, operands above
+    lines = _emit_expr(args[0], frame, sub)
+    lines.append(f"mov {t_path}, rax  # park the owned path")
+    lines += _emit_expr(args[1], frame, sub)
+    lines += [
+        f"mov {t_data}, rax  # park the owned data",
+        f"mov rdi, {t_path}  # arg1 = path (helper borrows it)",
+        f"mov rsi, {t_data}  # arg2 = data (helper borrows it)",
+        f"call {RUNTIME_FILE_WRITE}  # rax = new owned byte count (or aborts ...)",
+        f"mov {t_result}, rax  # park the count across the cleanup calls",
+        f"mov rdi, {t_path}  # release the path",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rdi, {t_data}  # release the data",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rax, {t_result}  # rax = owned byte count for our caller",
+    ]
+    return lines
+
+
 def _emit_argv_list(frame: Frame, depth: int) -> list[str]:
     """Emit ``argv()`` via the ``argv_list`` helper.
 
@@ -2693,6 +2813,8 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         return _emit_range_call(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "read_file":
         return _emit_read_file(node.args, frame, depth)
+    if isinstance(func, ast.Name) and func.id == "write_file":
+        return _emit_write_file(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "argv":
         return _emit_argv_list(frame, depth)
     if isinstance(func, ast.Name) and func.id == "exit":
@@ -2890,9 +3012,12 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
     omitted are filled with their CPython defaults here (``None`` for
     ``split``/``strip``/``get``/``setdefault``, ``0``/``len`` for
     ``find`` bounds, ``-1`` for ``replace`` count). ``pop`` dispatches
-    on arity: no argument pops the last list element, one argument
-    pops a list index or dict key, two arguments pop a dict key with a
-    fallback.
+    on arity: no argument pops the last list element (or an arbitrary
+    set element, like CPython), one argument pops a list index or dict
+    key (a TypeError on a set, like CPython), two arguments pop a dict
+    key with a fallback. Set ``add``/``discard`` mutate and return
+    ``None``; ``remove`` shares the list helper, which branches on the
+    receiver tag (missing set members abort ``KeyError``, like CPython).
 
     Args:
         attr: Validated method name.
@@ -2911,6 +3036,10 @@ def _emit_method_call(attr: str, receiver: ast.expr, args: list[ast.expr], frame
         return _emit_method_void(RUNTIME_LIST_EXTEND, [receiver, args[0]], frame, depth)
     if attr == "remove":
         return _emit_method_void(RUNTIME_LIST_REMOVE, [receiver, args[0]], frame, depth)
+    if attr == "add":
+        return _emit_method_void(RUNTIME_SET_ADD, [receiver, args[0]], frame, depth)
+    if attr == "discard":
+        return _emit_method_void(RUNTIME_SET_DISCARD, [receiver, args[0]], frame, depth)
     if attr == "update":
         return _emit_method_void(RUNTIME_DICT_UPDATE, [receiver, args[0]], frame, depth)
     if attr == "pop":

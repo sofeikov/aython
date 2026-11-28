@@ -9,6 +9,7 @@ dist/
 .DS_Store
 .prog.elf
 *.s.gen
+tests/mvp/tmp_write_*.txt
 *.leak.s
 *.leak.o
 *.leak.elf
