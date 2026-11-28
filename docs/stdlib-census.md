@@ -1,0 +1,48 @@
+# Stdlib census: measuring the subset against the real world
+
+`uv run aython stdlib-census` validates every `.py` file under a stdlib
+root with `frontend.compile_source` and reports how many files the
+subset accepts outright plus a histogram of *first* blockers (the
+feature named by each refusal). The report pins the running CPython
+version; numbers compare only within one version.
+
+## Method
+
+The census is parse-level only: a file counts as accepted when the
+frontend admits it, with no assembly, no execution, and no oracle. The
+first blocker is the `unsupported: <feature>` tail of the refusal, so
+each file votes once, for the shallowest wall. Deeper walls (classes
+behind default arguments, exception payloads behind imports) stay
+hidden until the shallow ones fall — re-running the census after each
+slice shows the wall moving, which is the point.
+
+The default root is the running interpreter's own stdlib
+(`sysconfig.get_path("stdlib")`), currently 637 files on CPython 3.14.
+`--stdlib` points it elsewhere; `--out` writes the Markdown report
+(default `build/stdlib-census.md`, gitignored); `--min-accepted N`
+fails below N accepted files, which is the CI regression floor.
+
+## Baseline (CPython 3.14, main at the emitter slice)
+
+18/637 files accepted (2.8%). First blockers:
+
+| Blocker | Files |
+|---|---|
+| bare expression, mostly docstrings (only calls allowed) | 206 |
+| `def` argument defaults | 152 |
+| `import` statement | 114 |
+| starred `*args` / keyword-only args | 84 |
+| annotations / decorated `def` | 45 |
+| `async def`, classes, misc | 16 |
+
+The ordering is the roadmap: docstring skipping and annotation
+ignoring are near-zero-risk slices; default arguments are contained
+frame-table work; `*args`/keyword args touch the calling convention;
+`import` is the first big slice (multi-file programs). Each slice
+updates this page and bumps the CI floor.
+
+## CI
+
+`.github/workflows/ci.yml` runs the census with the current floor
+(`--min-accepted 18`). The floor moves up with the slices above; the
+report itself is regenerated, never committed.
