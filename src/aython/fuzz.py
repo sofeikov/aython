@@ -662,7 +662,12 @@ class Fuzzer:
         if env.funcs and r.random() < 0.3:
             fname = r.choice(sorted(env.funcs))
             nparams = env.funcs[fname]
-            args = ", ".join(self.printable(env) for _ in range(nparams))
+            # Bodies model every param as an int (arithmetic, ordering),
+            # so arguments must be int-valued; a string argument reaching
+            # `p0 < p0` would be the documented string-ordering divergence,
+            # not a bug. Return values stay unrestricted: they only ever
+            # flow into print or a bare call.
+            args = ", ".join(self.int_expr(env, 2) for _ in range(nparams))
             if r.random() < 0.5:
                 return [f"print({fname}({args}))" if args else f"print({fname}())"]
             call = f"{fname}({args})" if args else f"{fname}()"
