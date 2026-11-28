@@ -387,6 +387,8 @@ exc_check:  # rax = kind id: unwind to a handler, or exit when none
     cmp qword ptr [rip + exc_depth], 0  # any active handler?
     je exc_abort_uncaught  # none: exit with the kind's message
     mov [rip + exc_kind], rax  # remember the kind for handler dispatch
+    mov qword ptr [rip + eq_depth], 0  # unwinding discards in-flight equality nesting: reset the guard
+    mov qword ptr [rip + print_depth], 0  # same for printing: no live nesting survives a handler jump
     mov rcx, [rip + exc_depth]  # rcx = count before popping
     dec rcx  # rcx = index of the top entry
     mov [rip + exc_depth], rcx  # pop it before restoring (reentry-safe)
