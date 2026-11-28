@@ -12,6 +12,7 @@ from . import bench as bench_mod
 from . import fuzz as fuzz_mod
 from . import tokdump as tokdump_mod
 from . import sexpdump as sexpdump_mod
+from . import stdlib as stdlib_mod
 
 log = logging.getLogger("aython")
 
@@ -265,6 +266,45 @@ def bench(
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(report, encoding="utf-8")
     log.info("wrote %s", dest)
+    raise typer.Exit(EXIT_OK)
+
+
+@app.command()
+def stdlib_census(
+    stdlib: Path | None = typer.Option(None, help="Stdlib root to measure (default: running interpreter's)."),
+    out: Path | None = typer.Option(None, help="Write the Markdown report here (default: build/stdlib-census.md)."),
+    min_accepted: int = typer.Option(0, help="Fail when fewer than this many files are accepted (regression floor)."),
+    verbose: bool = typer.Option(False, help="Debug logging."),
+) -> None:
+    """Measure how much of a stdlib tree the frontend accepts.
+
+    Args:
+        stdlib: Root to search recursively; defaults to the running
+            interpreter's own standard library.
+        out: Report destination; defaults into build/.
+        min_accepted: Exit non-zero below this accepted count, so CI
+            catches subset regressions.
+        verbose: Enable debug logging.
+
+    Returns:
+        Nothing; exits 0 after writing the report.
+    """
+    configure_logging(verbose)
+    root = stdlib or stdlib_mod.default_stdlib()
+    if not root.is_dir():
+        log.error("stdlib root not found: %s", root)
+        raise typer.Exit(EXIT_FAIL)
+    report = stdlib_mod.census_dir(root)
+    for feature, count in report["blockers"].most_common(10):
+        log.info("%4d  %s", count, feature)
+    log.info("accepted %d/%d files", report["accepted"], report["files"])
+    dest = out or (Path.cwd() / "build" / "stdlib-census.md")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(stdlib_mod.render_markdown(report), encoding="utf-8")
+    log.info("wrote %s", dest)
+    if report["accepted"] < min_accepted:
+        log.error("accepted %d below floor %d", report["accepted"], min_accepted)
+        raise typer.Exit(EXIT_FAIL)
     raise typer.Exit(EXIT_OK)
 
 
