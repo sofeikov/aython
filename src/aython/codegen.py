@@ -1148,7 +1148,8 @@ def _emit_compare(node: ast.Compare, frame: Frame, depth: int) -> list[str]:
     """Emit a single comparison via the matching ``obj_*`` helper.
 
     Equality delegates to the generic recursive helper; ordering
-    helpers support int/bool operands and abort ``TypeError`` otherwise.
+    helpers support ints/bools by value and lists lexicographically
+    (via ``list_compare``), aborting ``TypeError`` otherwise.
 
     Args:
         node: Validated single-operator comparison.

@@ -1216,9 +1216,23 @@ obj_lt:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # compare left tag against list
+    jne obj_lt_numeric  # not a list: numeric path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare right tag against list
+    jne abort_type  # list vs non-list is a TypeError, like CPython
+    mov rdi, rbx  # arg1 = borrowed left list
+    mov rsi, r12  # arg2 = borrowed right list
+    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    cmp rax, 0  # test the sign of the comparison
+    jl cmp_return_true  # negative means left is less
+    jmp cmp_return_false  # zero or positive means not less
+obj_lt_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
     call numeric_value  # rax holds left i64 value
-    mov r13, rax  # r13 saves left value across second call
+    mov r13, rax  # r13 saves left value across the second call
     mov rdi, r12  # rdi passes right operand to numeric_value
     call numeric_value  # rax holds right i64 value
     cmp r13, rax  # compare left value against right value
@@ -1237,9 +1251,23 @@ obj_le:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # compare tag against list
+    jne obj_le_numeric  # not a list: numeric path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # list vs non-list is a TypeError, like CPython
+    mov rdi, rbx  # arg1 = borrowed left list
+    mov rsi, r12  # arg2 = borrowed right list
+    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    cmp rax, 0  # test the sign of the comparison
+    jle cmp_return_true  # non-positive means left is less or equal
+    jmp cmp_return_false  # positive means not less-or-equal
+obj_le_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
     call numeric_value  # rax holds left i64 value
-    mov r13, rax  # r13 saves left value across second call
+    mov r13, rax  # r13 saves left value across the second call
     mov rdi, r12  # rdi passes right operand to numeric_value
     call numeric_value  # rax holds right i64 value
     cmp r13, rax  # compare left value against right value
@@ -1258,9 +1286,23 @@ obj_gt:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # compare tag against list
+    jne obj_gt_numeric  # not a list: numeric path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # list vs non-list is a TypeError, like CPython
+    mov rdi, rbx  # arg1 = borrowed left list
+    mov rsi, r12  # arg2 = borrowed right list
+    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    cmp rax, 0  # test the sign of the comparison
+    jg cmp_return_true  # positive means left is greater
+    jmp cmp_return_false  # zero or negative means not greater
+obj_gt_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
     call numeric_value  # rax holds left i64 value
-    mov r13, rax  # r13 saves left value across second call
+    mov r13, rax  # r13 saves left value across the second call
     mov rdi, r12  # rdi passes right operand to numeric_value
     call numeric_value  # rax holds right i64 value
     cmp r13, rax  # compare left value against right value
@@ -1279,9 +1321,23 @@ obj_ge:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # compare tag against list
+    jne obj_ge_numeric  # not a list: numeric path below
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # list vs non-list is a TypeError, like CPython
+    mov rdi, rbx  # arg1 = borrowed left list
+    mov rsi, r12  # arg2 = borrowed right list
+    call list_compare  # rax = -1/0/+1 with CPython lexicographic order
+    cmp rax, 0  # test the sign of the comparison
+    jge cmp_return_true  # non-negative means left is greater or equal
+    jmp cmp_return_false  # negative means not greater-or-equal
+obj_ge_numeric:  # int/bool operands: compare by numeric value
     mov rdi, rbx  # rdi passes left operand to numeric_value
     call numeric_value  # rax holds left i64 value
-    mov r13, rax  # r13 saves left value across second call
+    mov r13, rax  # r13 saves left value across the second call
     mov rdi, r12  # rdi passes right operand to numeric_value
     call numeric_value  # rax holds right i64 value
     cmp r13, rax  # compare left value against right value
@@ -1302,6 +1358,83 @@ cmp_ret_common:  # rax holds owned immortal bool result
     pop rbx  # restore callee-saved rbx
     pop rbp  # restore old frame pointer
     ret  # return owned bool pointer in rax
+
+# ---- list_compare: lexicographic ordering for lists (internal) ----------------
+# rdi/rsi = borrowed lists (caller verified both). Returns rax = -1/0/+1.
+# CPython rules: pairwise element compare (recursively, so nested lists
+# work), first unequal pair decides; a strict prefix is smaller.
+# Mixed-type elements abort TypeError via the recursive helpers, matching
+# CPython ([1] < ["a"] is an error there too). Never allocates.
+list_compare:  # rdi = a, rsi = b (both borrowed lists)
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed left list
+    mov r12, rsi  # r12 keeps borrowed right list
+    mov r13, [rbx + 16]  # r13 = left length
+    mov rax, [r12 + 16]  # rax = right length
+    cmp r13, rax  # which run is shorter?
+    cmova r13, rax  # r13 = shared prefix length to compare
+    xor r14d, r14d  # r14d zeroes pair index i
+list_compare_loop:  # compare pair i while both lists have one
+    cmp r14, r13  # check index against shared length
+    jae list_compare_lengths  # prefix equal: length decides
+    mov rax, [rbx + 32]  # rax reloads left items base (stable, kept simple)
+    mov rdi, [rax + r14*8]  # rdi = borrowed left element
+    mov rax, [r12 + 32]  # rax reloads right items base
+    mov rsi, [rax + r14*8]  # rsi = borrowed right element
+    call obj_eq  # rax = owned immortal bool for the pair
+    lea rcx, [rip + aython_true]  # rcx = True address for the test below
+    cmp rax, rcx  # check whether the pair compared equal
+    mov rdi, rax  # rdi = owned bool, to release either way
+    je list_compare_next  # hmm: decref BEFORE branching (flags!)
+    jmp list_compare_ne  # unequal pair: decide by ordering
+list_compare_next:  # pair was equal: release the bool and continue
+    call aython_decref  # release owned True from the equal pair
+    inc r14  # advance to the next pair
+    jmp list_compare_loop  # test the next pair
+list_compare_ne:  # first unequal pair found at index r14
+    call aython_decref  # release owned False from the unequal pair
+    mov rax, [rbx + 32]  # rax reloads left items base (calls clobbered it)
+    mov rdi, [rax + r14*8]  # rdi = borrowed left element again
+    mov rax, [r12 + 32]  # rax reloads right items base
+    mov rsi, [rax + r14*8]  # rsi = borrowed right element again
+    call obj_lt  # rax = owned immortal bool: is left < right here?
+    lea rcx, [rip + aython_true]  # rcx = True address for the test below
+    cmp rax, rcx  # check the ordering answer
+    mov rdi, rax  # rdi = owned bool, to release either way
+    jne list_compare_greater  # anything but True means greater here
+    call aython_decref  # release owned True from the less-than answer
+    mov rax, -1  # return -1: left sorts before right
+    jmp list_compare_ret  # done, no more comparisons
+list_compare_greater:  # equal was ruled out above, so this means greater
+    call aython_decref  # release owned False from the less-than answer
+    mov eax, 1  # return +1: left sorts after right
+    jmp list_compare_ret  # done, no more comparisons
+list_compare_lengths:  # shared prefix: the shorter list is smaller
+    mov rax, [rbx + 16]  # rax reloads left length (stable, kept simple)
+    cmp rax, [r12 + 16]  # compare left length against right length
+    jb list_compare_less  # shorter left means less
+    ja list_compare_greater_len  # longer left means greater
+    xor eax, eax  # equal lengths with an equal prefix: identical
+    jmp list_compare_ret  # done, no more comparisons
+list_compare_less:  # prefix equal and left is shorter
+    mov rax, -1  # return -1: left sorts before right
+    jmp list_compare_ret  # done, no more comparisons
+list_compare_greater_len:  # prefix equal and left is longer
+    mov eax, 1  # return +1: left sorts after right
+list_compare_ret:  # rax holds -1, 0 or +1
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return the ordering in rax (no allocation involved)
 
 # ---- obj_eq / obj_ne (lenient: never abort on mixed types) ------------------
 # None == None by identity. int/bool compare by value (True == 1).

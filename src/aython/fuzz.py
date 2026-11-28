@@ -517,7 +517,13 @@ class Fuzzer:
         target = self.fresh("x")
         lines = [f"for {target} in {iterable}:"]
         snap = self.snapshot(env)
-        env.ints.append(target)
+        # Track the target by element type so later reads stay sound:
+        # ints stay ints, one-char strings go in the str pool (len 1).
+        # Everything else would abort the same way on both sides.
+        if kind == "str":
+            env.strs[target] = 1
+        else:
+            env.ints.append(target)
         if scope is not None:
             scope.append(target)
         for _ in range(r.randint(1, 3)):
