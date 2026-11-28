@@ -52,6 +52,21 @@ printf 'x = \n' > /tmp/badexpr.py && ./parse.elf /tmp/badexpr.py; echo "exit=$? 
 rm -f parse.o parse.elf
 ```
 
+Slice 5: `emit.s` reads the canonical sexp (one statement per line, as
+printed by `parse.elf`) for straight-line programs and writes
+equivalent assembly to stdout. Anything else is refused with
+`parser: unsupported (line N)` (the sexp line). `emitdiff.sh`
+behavior-diffs the self-hosted chain against the host codegen over the
+straight-line `pass_*` subset.
+
+```bash
+as -o emit.o emit.s && cc -o emit.elf emit.o
+./parse.elf prog.py > prog.sexp && ./emit.elf prog.sexp > prog_emit.s
+as -o prog.o prog_emit.s && cc -o prog.elf prog.o ../runtime.s && ./prog.elf
+bash emitdiff.sh && echo EMITDIFF-IDENTICAL
+rm -f emit.o emit.elf
+```
+
 Errors print one `parser: ...` line to stderr and exit 1, matching the
 runtime's error policy. The sexp is syntactic: semantic checks
 (unknown calls, arity, use-before-assignment) stay in the host
