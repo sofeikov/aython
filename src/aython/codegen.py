@@ -89,6 +89,15 @@ _str_seq = 0
 # mode without threading the tree through every emitter.
 _func_params: dict[str, list[str]] = {}
 _func_flexible: dict[str, bool] = {}
+# Current class table (class -> flattened ``__init__`` name or None) and
+# the method resolver (short method name -> flattened function name).
+# Rebuilt once per generate() by walking the validated tree (methods
+# arrive already renamed to ``<Class>__<method>`` by the frontend, so
+# the short name strips that prefix). Method names are unique
+# program-wide (the frontend refuses duplicates), so a ``c.m(...)``
+# call resolves with no receiver tracking.
+_cls_init: dict[str, str | None] = {}
+_cls_method_flat: dict[str, str] = {}
 _current_fn: str | None = None
 # Lexical try-nesting depth of the statement being emitted. _emit_try
 # bumps it around the body so _emit_return can pop every active handler
@@ -408,6 +417,7 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     """
     global _label_seq, _func_params, _func_flexible, _current_fn, _str_pool, _str_seq, _try_depth
     global _try_stack, _except_stack, _exc_base
+    global _cls_init, _cls_method_flat
     _label_seq = 0  # branch labels start over for each program
     _str_pool = {}
     _str_seq = 0  # literal pool likewise starts empty
@@ -418,6 +428,7 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     _exc_base = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS  # save area starts above statement temps
     _func_params = funcs
     _func_flexible = {name: _is_flexible(tree, name) for name in funcs}
+    _cls_init, _cls_method_flat = _class_tables(tree)
     frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
     log.debug("codegen: nvars=%d funcs=%d", frame.nvars, len(funcs))
     lines = _file_header_lines()
@@ -428,6 +439,9 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             lines += _emit_def_defaults(node, frame)
             continue  # declarations emit as fn_<name> below, not inline
+        if isinstance(node, ast.ClassDef):
+            lines += _emit_class_defaults(node, frame)
+            continue  # methods emit as fn_<Class>__<method> below, not inline
         lines += _emit_stmt(node, frame, 0)
     lines += _epilogue_lines(frame)
     for name in funcs:
@@ -664,6 +678,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         target = node.targets[0]
         if isinstance(target, ast.Name):
             return _emit_assign_name(target.id, node.value, node, frame, depth)
+        if isinstance(target, ast.Attribute):
+            return _emit_assign_attr(target, node.value, node, frame, depth)
         if isinstance(target, ast.Tuple):
             names = [e.id for e in target.elts]
             assert all(isinstance(e, ast.Name) for e in target.elts)
@@ -696,6 +712,8 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         if _current_fn is not None:
             raise CodegenError("nested def (frontend refuses these)")
         return _emit_def_defaults(node, frame)
+    elif isinstance(node, ast.ClassDef):
+        return _emit_class_defaults(node, frame)
     raise CodegenError(f"unexpected statement {type(node).__name__}")
 
 
@@ -735,7 +753,8 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
     ``TypeError`` (immutable, like CPython).
 
     Args:
-        target: Validated store-context subscript with a ``Name`` base.
+        target: Validated store-context subscript with a ``Name`` or
+            attribute base.
         value: Right-hand-side expression, leaving rax owned.
         node: Statement node for the debug comment line number.
         frame: Frame layout for slots and temps.
@@ -745,10 +764,14 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
         Assembly lines performing the element store.
     """
     base = target.value
-    assert isinstance(base, ast.Name)
+    assert isinstance(base, (ast.Name, ast.Attribute))
+    if isinstance(base, ast.Name):
+        base_desc = f"{base.id}[i]"
+    else:
+        base_desc = f"<recv>.{base.attr}[i]"
     t_base, t_idx, t_val = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
     sub = depth + OWN_SUBSCRIPT
-    lines = [f"# line {_line_no(node)}: {base.id}[i] = <expr> (eval base, index, value, then store)"]
+    lines = [f"# line {_line_no(node)}: {base_desc} = <expr> (eval base, index, value, then store)"]
     lines += _emit_expr(base, frame, sub)
     lines.append(f"mov {t_base}, rax  # park the borrowed-then-owned container pointer")
     lines += _emit_expr(target.slice, frame, sub)
@@ -766,6 +789,114 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
         f"call {RUNTIME_DECREF}  # index was single-use; usually freed here",
         f"mov rdi, {t_val}  # release our reference to the stored value",
         f"call {RUNTIME_DECREF}  # the list still holds its own incref from the store",
+    ]
+    return lines
+
+
+def _emit_key_lines(name: str, frame: Frame, depth: int) -> list[str]:
+    """Emit code boxing an attribute name into a fresh owned ``str``.
+
+    Attribute keys travel as ordinary strings (``c.x`` reads and
+    writes ``inst["x"]``), so the pooled literal is copied into a
+    fresh box exactly like a string constant.
+
+    Args:
+        name: Attribute name (an ASCII identifier).
+        frame: Frame layout for slots and temps.
+        depth: Temp base (unused: the key lands directly in rax).
+
+    Returns:
+        Assembly lines leaving the owned key in rax.
+    """
+    _ = frame
+    _ = depth
+    label = _str_label(name)
+    raw = name.encode("utf-8")
+    return [
+        f"# attr key {name!r}: copy pooled bytes into a fresh box",
+        f"lea rdi, {label}[rip]  # key bytes (helper borrows them)",
+        f"mov rsi, {len(raw)}  # key length",
+        f"call {RUNTIME_STR_NEW}  # rax = new owned str key (refcnt 1)",
+    ]
+
+
+def _emit_attr_load(receiver: ast.expr, attr: str, frame: Frame, depth: int) -> list[str]:
+    """Emit ``c.x`` as a dict lookup on the instance dict.
+
+    The receiver evaluates to an owned object (normally an instance
+    dict), the key boxes fresh, and ``obj_getitem`` borrows both. A
+    missing attribute aborts ``KeyError`` (CPython raises
+    ``AttributeError`` there: a known kind divergence, since instances
+    are plain dicts with no attribute protocol).
+
+    Args:
+        receiver: Object holding the attribute.
+        attr: Attribute name (never a method: the frontend refuses
+            method values, so this only reads plain attributes).
+        frame: Frame layout for slots and temps.
+        depth: Three spill slots (receiver, key, result).
+
+    Returns:
+        Assembly lines leaving the owned attribute value in rax.
+    """
+    t_recv, t_key, t_res = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
+    sub = depth + OWN_SUBSCRIPT
+    lines = _emit_expr(receiver, frame, sub)
+    lines.append(f"mov {t_recv}, rax  # park the owned receiver")
+    lines += _emit_key_lines(attr, frame, sub)
+    lines += [
+        f"mov {t_key}, rax  # park the owned key",
+        f"mov rdi, {t_recv}  # arg1 = receiver (helper borrows it)",
+        f"mov rsi, {t_key}  # arg2 = key (helper borrows it)",
+        f"call {RUNTIME_OBJ_GETITEM}  # rax = owned value (missing aborts KeyError)",
+        f"mov {t_res}, rax  # park the owned value across the cleanup calls",
+        f"mov rdi, {t_recv}  # release the receiver",
+        f"call {RUNTIME_DECREF}  # (single-use temporary; the slot lives on)",
+        f"mov rdi, {t_key}  # release the key",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rax, {t_res}  # rax = owned attribute value for our caller",
+    ]
+    return lines
+
+
+def _emit_assign_attr(target: ast.Attribute, value: ast.expr, node: ast.stmt, frame: Frame, depth: int) -> list[str]:
+    """Emit ``c.x = value`` as a dict store on the instance dict.
+
+    The receiver evaluates first, then the key boxes and the value
+    evaluates; ``obj_setitem`` borrows all three and takes its own
+    incref of the stored value, so the old entry (if any) is released
+    inside while every temporary is released after.
+
+    Args:
+        target: Validated store-context attribute (never a method).
+        value: Right-hand-side expression, leaving rax owned.
+        node: Statement node for the debug comment line number.
+        frame: Frame layout for slots and temps.
+        depth: Three spill slots (receiver, key, value).
+
+    Returns:
+        Assembly lines performing the attribute store.
+    """
+    t_recv, t_key, t_val = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
+    sub = depth + OWN_SUBSCRIPT
+    lines = [f"# line {_line_no(node)}: <recv>.{target.attr} = <expr> (eval receiver, key, value, then store)"]
+    lines += _emit_expr(target.value, frame, sub)
+    lines.append(f"mov {t_recv}, rax  # park the owned receiver")
+    lines += _emit_key_lines(target.attr, frame, sub)
+    lines.append(f"mov {t_key}, rax  # park the owned key")
+    lines += _emit_expr(value, frame, sub)
+    lines += [
+        f"mov {t_val}, rax  # park the owned new value",
+        f"mov rdi, {t_recv}  # arg1 = receiver (helper borrows it)",
+        f"mov rsi, {t_key}  # arg2 = key (helper borrows it)",
+        f"mov rdx, {t_val}  # arg3 = new value (helper takes its own incref)",
+        f"call {RUNTIME_OBJ_SETITEM}  # store it; old value released inside",
+        f"mov rdi, {t_recv}  # release our reference to the receiver",
+        f"call {RUNTIME_DECREF}  # (the instance itself lives on in its slot)",
+        f"mov rdi, {t_key}  # release our reference to the key",
+        f"call {RUNTIME_DECREF}  # key was single-use; usually freed here",
+        f"mov rdi, {t_val}  # release our reference to the stored value",
+        f"call {RUNTIME_DECREF}  # (the dict still holds its own incref from the store)",
     ]
     return lines
 
@@ -867,7 +998,7 @@ def _emit_delete(node: ast.Delete, frame: Frame, depth: int) -> list[str]:
     ``TypeError``, like CPython deleting from an immutable.
 
     Args:
-        node: Validated ``Delete`` with one ``Name``-based subscript.
+        node: Validated ``Delete`` with a ``Name``- or attribute-based subscript.
         frame: Frame layout for slots and temps.
         depth: Temp base for this statement (two slots: base, index).
 
@@ -877,10 +1008,14 @@ def _emit_delete(node: ast.Delete, frame: Frame, depth: int) -> list[str]:
     target = node.targets[0]
     assert isinstance(target, ast.Subscript)
     base = target.value
-    assert isinstance(base, ast.Name)
+    assert isinstance(base, (ast.Name, ast.Attribute))
+    if isinstance(base, ast.Name):
+        base_desc = f"{base.id}[i]"
+    else:
+        base_desc = f"<recv>.{base.attr}[i]"
     t_base, t_idx = _temp(frame, depth), _temp(frame, depth + 1)
     sub = depth + OWN_SUBSCRIPT
-    lines = [f"# line {_line_no(node)}: del {base.id}[i] (eval base, index, then remove)"]
+    lines = [f"# line {_line_no(node)}: del {base_desc} (eval base, index, then remove)"]
     lines += _emit_expr(base, frame, sub)
     lines.append(f"mov {t_base}, rax  # park the borrowed-then-owned container pointer")
     lines += _emit_expr(target.slice, frame, sub)
@@ -1174,6 +1309,58 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
     return lines
 
 
+def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, str]]:
+    """Collect the class table and method resolver from a validated tree.
+
+    Methods arrive already renamed to ``<Class>__<method>`` by the
+    frontend, so the short name strips that prefix. Conditional
+    classes (inside top-level compounds) count exactly like plain
+    ones; the frontend refused every other shape before this runs.
+
+    Args:
+        tree: Validated module to walk.
+
+    Returns:
+        A ``(init, flat)`` pair: class name to flattened ``__init__``
+        name (None when the class defines none), and method short name
+        to flattened function name.
+    """
+    init: dict[str, str | None] = {}
+    flat: dict[str, str] = {}
+
+    def _walk(stmts: list[ast.stmt]) -> None:
+        """Collect class entries from one statement list, descending into compounds."""
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                found: str | None = None
+                for method in stmt.body:
+                    if not isinstance(method, ast.FunctionDef):
+                        continue
+                    short = method.name[len(stmt.name) + 2:]
+                    if short.startswith("__"):
+                        # Dunder methods live per-class (see the
+                        # frontend): only ``__init__`` resolves, at
+                        # construction through ``init`` below.
+                        if short == "__init__":
+                            found = method.name
+                        continue
+                    flat[short] = method.name
+                init[stmt.name] = found
+            elif isinstance(stmt, ast.If):
+                _walk(stmt.body)
+                _walk(stmt.orelse)
+            elif isinstance(stmt, (ast.While, ast.For)):
+                _walk(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                _walk(stmt.body)
+                for handler in stmt.handlers:
+                    _walk(handler.body)
+                _walk(stmt.finalbody)
+
+    _walk(tree.body)
+    return init, flat
+
+
 def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
     """Locate a function definition by name, however nested in compounds.
 
@@ -1192,6 +1379,10 @@ def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
         for stmt in stmts:
             if isinstance(stmt, ast.FunctionDef) and stmt.name == name:
                 return stmt
+            if isinstance(stmt, ast.ClassDef):
+                for method in stmt.body:
+                    if isinstance(method, ast.FunctionDef) and method.name == name:
+                        return method
             if isinstance(stmt, ast.If):
                 found = _scan(stmt.body) or _scan(stmt.orelse)
                 if found is not None:
@@ -1830,7 +2021,106 @@ def _emit_user_call(name: str, node: ast.Call, frame: Frame, depth: int) -> list
     return _emit_general_call(name, node, frame, depth)
 
 
-def _emit_fast_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+def _emit_method_user_call(attr: str, receiver: ast.expr, node: ast.Call, frame: Frame, depth: int) -> list[str]:
+    """Emit a ``c.m(...)`` user-method call with the instance first.
+
+    The receiver expression becomes the call's explicit first argument
+    (``self`` is an ordinary adopted parameter), so the flattened
+    ``<Class>__<method>`` function sees the instance exactly where a
+    hand-written first argument would sit. Fast and general modes,
+    flexible-signature binding, and ownership all reuse the user-call
+    machinery unchanged: only the argument list gains one element.
+
+    Args:
+        attr: Validated method short name (unique program-wide).
+        receiver: Object the method is called on, evaluated once.
+        node: Validated call with any keyword/star shape.
+        frame: Caller frame layout for slots and temps.
+        depth: Temp base for the call.
+
+    Returns:
+        Assembly lines leaving the owned result in rax.
+    """
+    flat = _cls_method_flat[attr]
+    synth = ast.Call(
+        func=ast.Name(id=flat, ctx=ast.Load()),
+        args=[receiver] + list(node.args),
+        keywords=node.keywords,
+    )
+    ast.copy_location(synth, node)
+    ast.copy_location(synth.func, node.func)
+    lines = [f"# method call {attr}(...) resolves to {flat} (instance travels as arg0)"]
+    lines += _emit_user_call(flat, synth, frame, depth)
+    return lines
+
+
+def _emit_class_inst(cls: str, node: ast.Call, frame: Frame, depth: int) -> list[str]:
+    """Emit a ``C(...)`` instantiation: a fresh dict plus ``__init__``.
+
+    Instances are plain dicts: ``dict_new`` allocates one, an extra
+    incref splits ownership (one ref for the ``__init__`` call, one
+    for the result), and the flattened ``<Class>____init__`` runs with
+    the instance as explicit first argument through the same fast or
+    general path a hand-written call would take. The ``__init__``
+    result is dropped (CPython ignores it too); the surviving
+    instance ref is the value. A class without ``__init__`` skips the
+    call: the bare dict is the value (the frontend refused arguments
+    there, so no arity check is needed).
+
+    Args:
+        cls: Validated class name being instantiated.
+        node: Validated call with any keyword/star shape.
+        frame: Caller frame layout for slots and temps.
+        depth: Temp base (the instance parks at ``depth``; the call
+            builds above it).
+
+    Returns:
+        Assembly lines leaving the owned instance dict in rax.
+    """
+    t_inst = _temp(frame, depth)
+    sub = depth + 1
+    lines = [f"# line {_line_no(node)}: {cls}(...) (fresh instance dict, init when defined)"]
+    lines += [
+        f"call {RUNTIME_DICT_NEW}  # rax = new owned empty dict: the instance namespace",
+        f"mov {t_inst}, rax  # park the owned instance",
+    ]
+    init = _cls_init.get(cls)
+    if init is None:
+        lines.append(f"mov rax, {t_inst}  # no __init__: the bare dict is the value")
+        return lines
+    lines += [
+        f"mov rdi, {t_inst}  # arg = instance (helper borrows it)",
+        f"call {RUNTIME_INCREF}  # split ownership: one ref for the call, one for the result",
+    ]
+    if not _func_flexible.get(init, False) and not _is_general_call(node):
+        lines += _emit_fast_call(init, node.args, frame, sub, leading=(t_inst,))
+    else:
+        lines += _emit_general_call(init, node, frame, sub, leading=(t_inst,))
+    t_res = _temp(frame, sub)
+    lines += [
+        f"mov {t_res}, rax  # park the __init__ result (its temp slot died with the call)",
+        f"lea rcx, {SINGLETON_NONE}[rip]  # the only acceptable __init__ answer",
+        "cmp rax, rcx  # returned None?",
+        "jne abort_type  # no: CPython raises TypeError, like any wrong kind",
+        f"mov rdi, {t_res}  # release the __init__ return (None: a no-op)",
+        f"call {RUNTIME_DECREF}  # (the instance survives in memory, not in a temp)",
+        # NOTE: t_inst's pointer still addresses the instance (one ref
+        # remains: the call adopted its copy and released it at return).
+        # Reloading the temp is safe: no call sits between the decref
+        # above and the move below, and the instance cannot have been
+        # freed (its last ref travels to our caller next).
+        f"mov rax, {t_inst}  # rax = owned instance for our caller (surviving ref)",
+    ]
+    return lines
+
+
+def _emit_fast_call(
+    name: str,
+    args: list[ast.expr],
+    frame: Frame,
+    depth: int,
+    leading: tuple[str, ...] = (),
+) -> list[str]:
     """Emit the register/stack fast path for a positional-only call.
 
     Args:
@@ -1838,23 +2128,29 @@ def _emit_fast_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -
         args: Already-validated positional argument expressions.
         frame: Caller frame layout for slots and temps.
         depth: Temp base; one slot per argument above it.
+        leading: Already-parked owned operands travelling first (the
+            instance for an ``__init__`` call); they sit outside
+            ``[depth, ...)`` and move straight into registers or stack
+            slots ahead of the evaluated arguments.
 
     Returns:
         Assembly lines leaving the owned result in rax.
     """
-    n = len(args)
+    n_site = len(args)
+    n = n_site + len(leading)
     lines = [f"# call {name}(...) ({n} args in registers, count in r10d)"]
     sub = depth + n + 1
     for i, arg in enumerate(args):
         assert not isinstance(arg, ast.Starred)
         lines += _emit_expr(arg, frame, sub)
         lines.append(f"mov {_temp(frame, depth + i)}, rax  # park owned arg{i}")
+    operands = list(leading) + [_temp(frame, depth + i) for i in range(n_site)]
     if n <= len(REG_ARG_ORDER):
         # Registers are caller-saved and no call sits between these
         # moves and the call, so the args survive intact. rsp never
         # moves, so no pad and no cleanup: alignment holds by itself.
         for i in range(n):
-            lines.append(f"mov {REG_ARG_ORDER[i]}, {_temp(frame, depth + i)}  # arg{i} -> register (owned ref travels with it)")
+            lines.append(f"mov {REG_ARG_ORDER[i]}, {operands[i]}  # arg{i} -> register (owned ref travels with it)")
         lines += [
             f"mov r10d, {n}  # argc for the callee's arity check",
             f"call {_fn_sym(name)}  # rax = owned result; args adopted, not borrowed",
@@ -1870,7 +2166,7 @@ def _emit_fast_call(name: str, args: list[ast.expr], frame: Frame, depth: int) -
     if n % 2 == 1:
         lines.append("sub rsp, 8  # pad: odd arg count would misalign rsp at call")
     for i in range(n - 1, -1, -1):
-        lines.append(f"push qword ptr {_temp(frame, depth + i)}  # arg{i} (reverse: arg0 deepest)")
+        lines.append(f"push qword ptr {operands[i]}  # arg{i} (reverse: arg0 deepest)")
     lines += [
         f"mov r10d, {n}  # argc for the callee's arity check",
         f"call {_fn_sym(name)}  # rax = owned result; args adopted, not borrowed",
@@ -1955,6 +2251,31 @@ def _emit_def_defaults(node: ast.FunctionDef, frame: Frame) -> list[str]:
     return lines
 
 
+def _emit_class_defaults(node: ast.ClassDef, frame: Frame) -> list[str]:
+    """Emit a class statement's one runtime effect: method defaults.
+
+    A class body executes once at its statement, exactly like the
+    ``def`` it resembles: each method's defaults evaluate in the
+    defining scope into hidden ``.bss`` statics (see
+    :func:`_emit_def_defaults`). There is no class object to build and
+    no namespace dict to fill: methods already flattened to
+    ``<Class>__<method>`` functions at registration, so defaults are
+    the whole effect.
+
+    Args:
+        node: The validated ``ClassDef`` node with renamed methods.
+        frame: Defining-scope frame for slots and temps.
+
+    Returns:
+        Assembly lines evaluating every method's defaults in order.
+    """
+    lines = [f"# line {_line_no(node)}: class {node.name}: evaluate method defaults in order"]
+    for stmt in node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            lines += _emit_def_defaults(stmt, frame)
+    return lines
+
+
 def _defaults_bss_lines(tree: ast.Module) -> list[str]:
     """Emit the ``.bss`` statics holding per-function default values.
 
@@ -1981,6 +2302,12 @@ def _defaults_bss_lines(tree: ast.Module) -> list[str]:
                 for index in range(_default_count(tree, stmt.name)):
                     out.append(f"{_default_label(stmt.name, index)}:  # hidden default {index} for {stmt.name}")
                     out.append("    .skip 8  # one owned PyObject* (0 until the def executes)")
+            elif isinstance(stmt, ast.ClassDef):
+                for method in stmt.body:
+                    if isinstance(method, ast.FunctionDef):
+                        for index in range(_default_count(tree, method.name)):
+                            out.append(f"{_default_label(method.name, index)}:  # hidden default {index} for {method.name}")
+                            out.append("    .skip 8  # one owned PyObject* (0 until the def executes)")
             elif isinstance(stmt, ast.If):
                 _scan(stmt.body, out)
                 _scan(stmt.orelse, out)
@@ -2268,7 +2595,7 @@ def _emit_general_bind(tree: ast.Module, name: str, frame: Frame) -> list[str]:
     return lines
 
 
-def _emit_general_call(name: str, node: ast.Call, frame: Frame, depth: int) -> list[str]:
+def _emit_general_call(name: str, node: ast.Call, frame: Frame, depth: int, leading: tuple[str, ...] = ()) -> list[str]:
     """Emit a general-mode call building a pos list plus a kw dict.
 
     Positional arguments append in order; ``*xs`` extends via
@@ -2284,6 +2611,10 @@ def _emit_general_call(name: str, node: ast.Call, frame: Frame, depth: int) -> l
         node: Validated call with any keyword/star shape.
         frame: Caller frame layout for slots and temps.
         depth: Temp base for the two containers plus scratches.
+        leading: Already-parked owned operands appended first (the
+            instance for an ``__init__`` call); they sit outside
+            ``[depth, ...)`` and are released after their append, like
+            evaluated positionals.
 
     Returns:
         Assembly lines leaving the owned result in rax.
@@ -2309,6 +2640,14 @@ def _emit_general_call(name: str, node: ast.Call, frame: Frame, depth: int) -> l
         f"call {RUNTIME_LIST_NEW}  # rax = fresh empty list as the duplicate sentinel",
         f"mov {t_sent}, rax  # park it (unique pointer: never a real value)",
     ]
+    for lead in leading:
+        lines += [
+            f"mov rdi, {t_list}  # arg1 = pos list (helper borrows it)",
+            f"mov rsi, {lead}  # arg2 = leading value (helper takes its own incref)",
+            f"call {RUNTIME_LIST_APPEND}  # leading operand lands first, like an explicit arg0",
+            f"mov rdi, {lead}  # release our leading ref",
+            f"call {RUNTIME_DECREF}  # (the list keeps its own incref)",
+        ]
     for argument in node.args:
         if isinstance(argument, ast.Starred):
             lines += _emit_expr(argument.value, frame, sub)
@@ -2539,6 +2878,8 @@ def _emit_expr(node: ast.expr, frame: Frame, depth: int) -> list[str]:
         return _emit_tuple(node, frame, depth)
     if isinstance(node, ast.Dict):
         return _emit_dict(node, frame, depth)
+    if isinstance(node, ast.Attribute):
+        return _emit_attr_load(node.value, node.attr, frame, depth)
     if isinstance(node, ast.Set):
         return _emit_set(node, frame, depth)
     if isinstance(node, ast.Subscript):
@@ -3960,6 +4301,10 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
     func = node.func
     if isinstance(func, ast.Name) and func.id in _func_params:
         return _emit_user_call(func.id, node, frame, depth)
+    if isinstance(func, ast.Name) and func.id in _cls_init:
+        return _emit_class_inst(func.id, node, frame, depth)
+    if isinstance(func, ast.Attribute) and func.attr in _cls_method_flat:
+        return _emit_method_user_call(func.attr, func.value, node, frame, depth)
     if isinstance(func, ast.Name) and func.id == "range":
         return _emit_range_call(node.args, frame, depth)
     if isinstance(func, ast.Name) and func.id == "read_file":

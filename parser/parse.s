@@ -782,6 +782,8 @@ s_for:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(for"  # for head
 s_def:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(def "  # def head with the trailing space
+s_class:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(class "  # class head with the trailing space
 s_block:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(block"  # block head
 s_return:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -946,6 +948,8 @@ err_len:  # byte count of the refusal prefix
     .skip 8  # reserve 8 bytes for the prefix length
 func_depth:  # function-nesting depth (defs only at zero)
     .skip 8  # reserve 8 bytes for the depth
+class_depth:  # class-nesting depth (classes only at zero)
+    .skip 8  # reserve 8 bytes for the depth
 comp_depth:  # comprehension-nesting depth (never above one)
     .skip 8  # reserve 8 bytes for the depth
 comp_serial:  # comprehension builds so far (nested-in-element check)
@@ -959,7 +963,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # ===== slice 3: recursive-descent parser plus canonical sexp printer =====
 .text  # back to executable code (the .bss block above is data)
 # Node layout (bump-allocated in the arena, 8-byte aligned):
-# +0  tag  : u64 node kind (1 BLOCK .. 49 FROM, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
+# +0  tag  : u64 node kind (1 BLOCK .. 50 CLASS, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
 #            low 32 = source line of the leading token
 # +16 nch  : u64 child count
 # +24 ch[] : u64 child pointers (nch entries); leaves carry text
@@ -1233,7 +1237,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov edx, 5  # five bytes
     call .Ptok_is  # rax = 1 for a class
     test eax, eax  # "class"?
-    jnz .Pstmt_unsup  # yes: recognized but refused
+    jnz .Pclass  # yes: parse the class definition
     lea rsi, [rip + k_global]  # compare against "global"
     mov edx, 6  # six bytes
     call .Ptok_is  # rax = 1 for a global
@@ -1324,6 +1328,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Pae_target_ok  # yes: a plain name target
     cmp qword ptr [rbx], 31  # INDEX tag?
     je .Pae_target_ok  # yes: a subscript target
+    cmp qword ptr [rbx], 25  # ATTR tag?
+    je .Pae_target_ok  # yes: an instance-attribute target
     cmp qword ptr [rbx], 28  # TUPLE tag?
     jne .Pae_unsup  # no: calls, slices, literals cannot be assigned
     cmp qword ptr [rbx + 16], 0  # empty tuple target?
@@ -2808,7 +2814,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp al, 0x5b  # "[" open bracket?
     je .Ppost_sub  # yes: a subscript tail
     cmp al, 0x2e  # "." dot?
-    je .Ppost_attr  # yes: a method tail (bare attributes refused)
+    je .Ppost_attr  # yes: an attribute tail (calls chain, bare reads chain too)
     jmp .Ppost_done  # anything else: the postfix chain ends here
 .Ppost_done:  # chain complete: rbx holds the node, r14 the cursor
     mov rax, rbx  # rax = the node
@@ -2867,27 +2873,20 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Ptmp_reset  # forget the temp pointers
     mov r14, r15  # r14 = cursor past ")"
     jmp .Ppost_loop  # the callee may chain another tail
-.Ppost_attr:  # "." at r14: rbx is the receiver, a method must follow
+.Ppost_attr:  # "." at r14: rbx is the receiver, an attribute name must follow
     cmp qword ptr [r14 + 32], 1  # next token a NAME?
     jne .Ppost_bad  # no: lone dots and ".." are invalid here
-    mov eax, [r14 + 32 + 8]  # eax = method-name line (low half of info)
+    mov eax, [r14 + 32 + 8]  # eax = attribute-name line (low half of info)
     mov rsi, rax  # rsi = line for the NAME node
     mov rdi, 14  # rdi = tag NAME
     xor edx, edx  # rdx = aux 0
     mov rcx, 2  # rcx = two children (pointer, length)
     call .Palloc  # rax = NAME node (rbx/r14 survive: callee-saved)
-    mov rcx, [r14 + 32 + 24]  # rcx = method-name text pointer
+    mov rcx, [r14 + 32 + 24]  # rcx = attribute-name text pointer
     mov [rax + 24], rcx  # child 0 = text pointer
-    mov rcx, [r14 + 32 + 16]  # rcx = method-name text length
+    mov rcx, [r14 + 32 + 16]  # rcx = attribute-name text length
     mov [rax + 32], rcx  # child 1 = text length
-    mov r15, rax  # r15 keeps the method-name leaf
-    cmp qword ptr [r14 + 64], 4  # token after the name an OP?
-    jne .Ppost_unsup  # no: bare attributes are refused
-    cmp qword ptr [r14 + 64 + 16], 1  # single-byte operator?
-    jne .Ppost_unsup  # no: bare attributes are refused
-    mov rax, [r14 + 64 + 24]  # rax = operator text pointer
-    cmp byte ptr [rax], 0x28  # "(" open paren?
-    jne .Ppost_unsup  # no: bare attributes are refused
+    mov r15, rax  # r15 keeps the attribute-name leaf
     mov eax, [rbx + 8]  # eax = receiver line (low half of info)
     mov rsi, rax  # rsi = line for the ATTR node
     mov rdi, 25  # rdi = tag ATTR
@@ -2895,10 +2894,17 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov rcx, 2  # rcx = two children
     call .Palloc  # rax = ATTR node (rbx/r14/r15 survive: callee-saved)
     mov [rax + 24], rbx  # child 0 = receiver
-    mov [rax + 32], r15  # child 1 = method-name leaf
-    mov rbx, rax  # rbx = callee for the argument list
-    lea r14, [r14 + 64]  # r14 = cursor at "("
-    jmp .Pdo_callargs  # parse the arguments, build the CALL
+    mov [rax + 32], r15  # child 1 = attribute-name leaf
+    mov rbx, rax  # rbx = attribute node (callee below, or chain link)
+    lea r14, [r14 + 64]  # r14 = cursor past the attribute name
+    cmp qword ptr [r14], 4  # OP kind next?
+    jne .Ppost_loop  # no: a bare attribute read, keep chaining
+    cmp qword ptr [r14 + 16], 1  # single-byte operator?
+    jne .Ppost_loop  # no: a bare attribute read, keep chaining
+    mov rax, [r14 + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x28  # "(" open paren?
+    jne .Ppost_loop  # no: a bare attribute read, keep chaining
+    jmp .Pdo_callargs  # yes: parse the arguments, build the CALL
 .Ppost_sub:  # "[" at r14: rbx is the base, parse a load subscript
     mov r15, rbx  # r15 = base node (r15 is free here)
     lea rdi, [r14 + 32]  # rdi = cursor past "["
@@ -5540,6 +5546,117 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back up the chain with 0 (rdx untouched)
+.Pclass:  # "class" at rdi: a minimal user-defined class (methods only at runtime)
+    cmp qword ptr [rip + simple_only], 0  # simple-only mode?
+    jne .Pclass_simplebad  # yes: compounds never start a simple statement
+    cmp qword ptr [rip + func_depth], 0  # already inside a function?
+    jne .Pclass_nested  # yes: nested classes are refused
+    cmp qword ptr [rip + class_depth], 0  # already inside a class?
+    jne .Pclass_nested  # yes: nested classes are refused
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # r13 keeps the placeholder callee-saved slot
+    push r14  # r14 keeps the name leaf
+    push r15  # r15 keeps the body block
+    lea rbx, [rdi + 32]  # rbx = cursor past "class"
+    cmp qword ptr [rbx], 1  # NAME kind?
+    jne .Pclass_unsup_rbx  # no: a class name must follow
+    mov eax, [rbx + 8]  # eax = name line (low half of info)
+    mov rsi, rax  # rsi = line for the NAME node
+    mov rdi, 14  # rdi = tag NAME
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (pointer, length)
+    call .Palloc  # rax = NAME node (rbx survives: callee-saved)
+    mov rcx, [rbx + 24]  # rcx = name text pointer
+    mov [rax + 24], rcx  # child 0 = text pointer
+    mov rcx, [rbx + 16]  # rcx = name text length
+    mov [rax + 32], rcx  # child 1 = text length
+    mov r14, rax  # r14 keeps the name leaf
+    add rbx, 32  # rbx = cursor past the name
+    cmp qword ptr [rbx], 4  # OP kind (maybe "(")?
+    jne .Pclass_colon  # no: a colon must follow the name
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pclass_colon  # no: a colon must follow the name
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x28  # "(" open paren?
+    jne .Pclass_colon  # no: a colon must follow the name
+    cmp qword ptr [rbx + 32], 4  # OP kind (maybe ")")?
+    jne .Pclass_paren_unsup  # no: only "()" is admitted, never bases
+    cmp qword ptr [rbx + 32 + 16], 1  # single-byte operator?
+    jne .Pclass_paren_unsup  # no: only "()" is admitted, never bases
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x29  # ")" close paren?
+    jne .Pclass_paren_unsup  # no: only "()" is admitted, never bases
+    add rbx, 64  # yes: rbx = cursor past "()"
+.Pclass_colon:  # cursor at the colon: parse the body suite
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pclass_bad  # no: a colon must open the suite
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pclass_bad  # no: a colon must open the suite
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x3a  # ":" colon?
+    jne .Pclass_bad  # no: a colon must open the suite
+    mov rdi, rbx  # rdi = cursor at the colon
+    inc qword ptr [rip + class_depth]  # one class deeper (defs stay allowed)
+    call .Psuite_colon  # rax = body-block, rdx = cursor past it
+    dec qword ptr [rip + class_depth]  # back to the outer depth
+    test rax, rax  # block refused?
+    jz .Pclass_fail  # yes: unwind with 0 (rdx already the offender)
+    mov r15, rax  # r15 = body-block
+    mov rbx, rdx  # rbx = cursor after the block
+    mov rax, r14  # rax = name leaf
+    mov esi, [rax + 8]  # esi = name line (low half of info)
+    mov rdi, 50  # rdi = tag CLASS
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children (name, body)
+    call .Palloc  # rax = CLASS node (r14/r15 survive: callee-saved)
+    mov [rax + 24], r14  # child 0 = name
+    mov [rax + 32], r15  # child 1 = body
+    mov rdx, rbx  # rdx = cursor after the block
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the CLASS node
+.Pclass_nested:  # a "class" inside a function or class at rdi (no frame yet)
+    mov rdx, rdi  # rdx = offending token
+    jmp .Pfail_unsup  # refuse with "unsupported"
+.Pclass_simplebad:  # a "class" inside a simple statement at rdi (no frame yet)
+    mov rdx, rdi  # rdx = offending token
+    jmp .Pfail_bad  # refuse with "bad token"
+.Pclass_unsup_rbx:  # a refused "class" shape at rbx
+    mov rdx, rbx  # rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    jmp .Pfail_unsup  # refuse with "unsupported"
+.Pclass_paren_unsup:  # a base class or keyword at rbx+32
+    lea rdx, [rbx + 32]  # rdx = offending token (the base or junk)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    jmp .Pfail_unsup  # refuse with "unsupported"
+.Pclass_bad:  # junk in the header at rbx
+    mov rdx, rbx  # rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    jmp .Pfail_bad  # refuse with "bad token"
+.Pclass_fail:  # a sub-parse refused: rax = 0, rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back up the chain with 0 (rdx untouched)
 .Preturn:  # "return" at rdi: optional value, functions only
     cmp qword ptr [rip + func_depth], 0  # inside a function?
     jne .Preturn_ok  # yes: returns are allowed here
@@ -7091,7 +7208,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_import  # yes: an import statement
     cmp rax, 49  # FROM tag?
     je .Ppr_from  # yes: a from-import statement
-    ud2  # unreachable: the parser only builds tags 1..49
+    cmp rax, 50  # CLASS tag?
+    je .Ppr_class  # yes: a class definition
+    ud2  # unreachable: the parser only builds tags 1..50
 .Ppr_name:  # a NAME leaf: "(name TEXT)"
     lea rsi, [rip + s_name]  # "(name " with the trailing space
     call .Pemit_c  # write the head
@@ -7381,6 +7500,20 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Ppr_params  # print it
 .Ppr_params_out:  # every parameter printed
     ret  # back to the def block
+.Ppr_class:  # "(class NAME BODY)"
+    lea rsi, [rip + s_class]  # "(class " head with the trailing space
+    call .Pemit_c  # write the head
+    mov rax, [rbx + 24]  # rax = name leaf
+    mov rsi, [rax + 24]  # rsi = class-name text pointer
+    mov rdx, [rax + 32]  # rdx = class-name text length
+    call .Pemit  # write the class-name bytes
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    mov rdi, [rbx + 32]  # rdi = body block
+    call .Pprint  # print the body (preserves rbx)
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
 .Ppr_binop:  # "(binop OP LEFT RIGHT)"
     lea rsi, [rip + s_binop]  # "(binop" head
     call .Pemit_c  # write the head

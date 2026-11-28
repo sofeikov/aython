@@ -26,9 +26,12 @@ import *``, in-function imports, unknown from-names, and ``del
 mod.attr`` are refused.
 
 Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
-unpacking, or ``a[i]`` target, single target only), ``AugAssign``
+unpacking, ``a[i]`` target, or ``c.x`` instance-attribute target,
+single target only), ``AugAssign``
 (``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``import``/``from``-``import``
-(module level only, flattened as above), ``If``/``elif``/``else`` with any
+(module level only, flattened as above), ``class`` (top-level only, no
+bases or decorators: methods become flattened functions, instances are
+plain dicts), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
@@ -58,7 +61,8 @@ single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``; set ordering is the subset test), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
 ``write_file``/``append_file``/``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
-``zip``/``reversed``, ``set`` (no argument for an empty set, one iterable
+``zip``/``reversed``, a class constructor ``C(...)`` (instances are
+plain dicts; see below), ``set`` (no argument for an empty set, one iterable
 like CPython ``set([1, 2])``), methods
 (``str``: ``split``/``join``/``find``/``replace``/``strip``/``lstrip``/
 ``rstrip``/``upper``/``lower``/``startswith``/``endswith``/``splitlines``/
@@ -170,6 +174,9 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     """
     global _in_handler_depth
     _in_handler_depth = 0
+    global _classes, _method_owner
+    _classes = {}
+    _method_owner = {}
     variables: list[str] = []
     funcs: dict[str, list[str]] = {}
     for node in tree.body:
@@ -198,6 +205,9 @@ def _register_top_defs(node: ast.stmt, funcs: dict[str, list[str]]) -> None:
     """
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         _register_def(node, funcs)
+        return
+    if isinstance(node, ast.ClassDef):
+        _register_class(node, funcs)
         return
     if isinstance(node, ast.If):
         for stmt in node.body:
@@ -267,7 +277,7 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
     elif isinstance(node, ast.Assert):
         raise _unsupported("assert statement")
     elif isinstance(node, ast.ClassDef):
-        raise _unsupported("class definition")
+        _check_class(node, variables, funcs, scope)
     else:
         raise _unsupported(f"statement {type(node).__name__}")
 
@@ -275,13 +285,21 @@ def check_statement(node: ast.stmt, variables: list[str], funcs: dict[str, list[
 def _remember(variables: list[str], name: str) -> None:
     """Record a variable name on first appearance.
 
+    Class names are not variables (they bind no slot: instantiation is
+    compile-time), so rebinding one is refused instead of recorded.
+
     Args:
         variables: Ordered accumulator of variable names.
         name: Candidate name to record.
 
     Returns:
         Nothing; appends to ``variables`` only if ``name`` is new.
+
+    Raises:
+        FrontendError: When ``name`` is a defined class.
     """
+    if name in _classes:
+        raise _unsupported(f"rebinding class {name} (classes are not values)")
     if name not in variables:
         variables.append(name)
 
@@ -309,6 +327,8 @@ def _check_assign(node: ast.Assign, variables: list[str], funcs: dict[str, list[
         return
     elif isinstance(target, ast.Subscript) and isinstance(target.ctx, ast.Store):
         _check_subscript_store_target(target, variables, funcs, scope)
+    elif isinstance(target, ast.Attribute) and isinstance(target.ctx, ast.Store):
+        _check_attr_store_target(target, variables, funcs, scope)
     elif isinstance(target, ast.Tuple) and isinstance(target.ctx, ast.Store):
         names = _check_unpack_target(target)
         check_expr(node.value, variables, funcs, scope)
@@ -377,6 +397,30 @@ def _check_unpack_target(node: ast.Tuple) -> list[str]:
     return names
 
 
+def _check_attr_store_target(node: ast.Attribute, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a ``c.x = v`` instance-attribute store target.
+
+    The receiver may be any supported expression (it is read, never
+    bound); the attribute must not name a method (methods are called,
+    never stored) nor a builtin method-vocabulary name. At runtime the
+    store is a dict setitem on the instance dict.
+
+    Args:
+        node: The ``Attribute`` node in ``Store`` context.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating the receiver expression.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On method or builtin-method attribute names.
+    """
+    if node.attr in _method_owner or node.attr in METHOD_ARITIES:
+        raise _unsupported(f"attribute store {node.attr!r} (methods are called, never stored)")
+    if node.attr.startswith("__"):
+        raise _unsupported(f"dunder attribute {node.attr!r} (only __init__ runs, at construction)")
+    check_expr(node.value, variables, funcs, scope)
+
+
 def _check_subscript_store_target(node: ast.Subscript, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate the ``a[i]`` target of a subscript store.
 
@@ -392,6 +436,9 @@ def _check_subscript_store_target(node: ast.Subscript, variables: list[str], fun
     """
     _check_index(node.slice, variables, funcs, scope)
     base = node.value
+    if isinstance(base, ast.Attribute):
+        check_expr(base, variables, funcs, scope)
+        return
     if not isinstance(base, ast.Name):
         raise _unsupported("subscript store on non-name")
     if scope is not None and base.id not in scope:
@@ -557,7 +604,7 @@ def check_expr(node: ast.expr, variables: list[str], funcs: dict[str, list[str]]
     elif isinstance(node, ast.SetComp):
         _check_setcomp(node, variables, funcs, scope)
     elif isinstance(node, ast.Attribute):
-        raise _unsupported("attribute access (only a.append(v) calls allowed)")
+        _check_attr_load(node, variables, funcs, scope)
     elif isinstance(node, ast.NamedExpr):
         raise _unsupported("walrus assignment")
     else:
@@ -592,6 +639,35 @@ def _check_constant(node: ast.Constant) -> None:
     raise _unsupported(f"literal {type(value).__name__}")
 
 
+def _check_attr_load(node: ast.Attribute, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a ``c.x`` instance-attribute read.
+
+    Method names (program-wide) and builtin method-vocabulary names
+    are refused as values: methods are called, never read (functions
+    are not first-class). Any other attribute reads the instance dict
+    at runtime, aborting ``KeyError`` when absent (CPython raises
+    ``AttributeError`` there: a known kind divergence, since instances
+    are plain dicts).
+
+    Args:
+        node: The ``Attribute`` node, which must be in ``Load`` context.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating the receiver expression.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On method-valued attributes or store-context
+            attributes outside assignment targets.
+    """
+    if not isinstance(node.ctx, ast.Load):
+        raise _unsupported("attribute store outside assignment")
+    if node.attr.startswith("__"):
+        raise _unsupported(f"dunder attribute {node.attr!r} (only __init__ runs, at construction)")
+    if node.attr in _method_owner or node.attr in METHOD_ARITIES:
+        raise _unsupported(f"method value {node.attr!r} (call it directly)")
+    check_expr(node.value, variables, funcs, scope)
+
+
 def _check_name_load(node: ast.Name, variables: list[str], scope: list[str] | None) -> None:
     """Validate a variable read.
 
@@ -604,16 +680,20 @@ def _check_name_load(node: ast.Name, variables: list[str], scope: list[str] | No
 
     Raises:
         FrontendError: On reads of names with no slot (use before
-            assignment, or a global/closure from inside a function).
+            assignment, a global/closure from inside a function, or
+            a class name used as a value at module level).
     """
     if not isinstance(node.ctx, ast.Load):
         raise _unsupported(f"name context {type(node.ctx).__name__}")
     if scope is not None:
         if node.id not in scope:
             raise _unsupported(f"name {node.id!r} is not assigned in this function (no globals or closures in MVP)")
+    elif node.id in _classes:
+        raise _unsupported(f"class {node.id} used as a value (classes are not values)")
     elif node.id not in variables:
-        # Function names have no value slots either (calls resolve
-        # through _check_call, never here), so this covers them too.
+        # Function and class names have no value slots either (calls
+        # and construction resolve through _check_call, never here),
+        # so this covers them too.
         raise _unsupported(f"use of unassigned name {node.id!r} (assign before use)")
 
 
@@ -827,6 +907,14 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
         for keyword in node.keywords:
             check_expr(keyword.value, variables, funcs, scope)
         return
+    if isinstance(func, ast.Name) and func.id in _classes and (scope is None or func.id not in scope):
+        _check_class_call(node, func.id, variables, funcs, scope)
+        return
+    if isinstance(func, ast.Attribute) and func.attr in _method_owner:
+        _check_class_method_call(node, func, variables, funcs, scope)
+        return
+    if isinstance(func, ast.Attribute) and func.attr.startswith("__"):
+        raise _unsupported(f"dunder attribute {func.attr!r} (only __init__ runs, at construction)")
     if node.keywords:
         raise _unsupported("keyword arguments")
     for argument in node.args:
@@ -964,6 +1052,79 @@ METHOD_ARITIES: dict[str, tuple[int, int]] = {
     "update": (1, 1),
     "setdefault": (1, 2),
 }
+
+
+def _check_class_call(
+    node: ast.Call,
+    cls: str,
+    variables: list[str],
+    funcs: dict[str, list[str]],
+    scope: list[str] | None,
+) -> None:
+    """Validate a ``C(...)`` class instantiation.
+
+    Arguments validate exactly like a user-function call's (keywords,
+    ``*``/``**`` unpacking admitted: they forward to ``__init__``).
+    A class without ``__init__`` takes no arguments: anything passed
+    is refused at compile time (CPython raises ``TypeError`` there).
+
+    Args:
+        node: The ``Call`` node constructing the instance.
+        cls: Class name being instantiated.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating the arguments.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On arguments without an ``__init__`` to take them.
+    """
+    for argument in node.args:
+        if isinstance(argument, ast.Starred):
+            check_expr(argument.value, variables, funcs, scope)
+        else:
+            check_expr(argument, variables, funcs, scope)
+    for keyword in node.keywords:
+        check_expr(keyword.value, variables, funcs, scope)
+    if _classes[cls] is None and (node.args or node.keywords):
+        raise _unsupported(f"{cls}() takes no arguments (no __init__ defined)")
+
+
+def _check_class_method_call(
+    node: ast.Call,
+    func: ast.Attribute,
+    variables: list[str],
+    funcs: dict[str, list[str]],
+    scope: list[str] | None,
+) -> None:
+    """Validate a ``c.m(...)`` user-method call.
+
+    The receiver becomes the call's explicit first argument (``self``
+    is an ordinary parameter), so arguments validate exactly like a
+    user-function call's: keywords and ``*``/``**`` unpacking are
+    admitted and bind through the flattened method's flexsig
+    machinery. Arity is checked at runtime by the callee, like every
+    other user call. Builtin-dict methods reached through an instance
+    (``c.get(k)`` when no class defines ``get``) keep the existing
+    positional-only method path.
+
+    Args:
+        node: The ``Call`` node; keywords and stars admitted.
+        func: The ``Attribute`` callee holding the method name.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating receiver and arguments.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: Propagated from the receiver and argument checks.
+    """
+    for argument in node.args:
+        if isinstance(argument, ast.Starred):
+            check_expr(argument.value, variables, funcs, scope)
+        else:
+            check_expr(argument, variables, funcs, scope)
+    for keyword in node.keywords:
+        check_expr(keyword.value, variables, funcs, scope)
+    check_expr(func.value, variables, funcs, scope)
 
 
 def _check_method_call(
@@ -1193,10 +1354,73 @@ def _check_delete(node: ast.Delete, variables: list[str], funcs: dict[str, list[
         raise _unsupported("del slice (single index only)")
     if isinstance(target.slice, ast.Tuple):
         raise _unsupported("multiple indices")
-    if not isinstance(target.value, ast.Name):
+    if not isinstance(target.value, (ast.Name, ast.Attribute)):
         raise _unsupported("del target on non-name")
     check_expr(target.value, variables, funcs, scope)
     check_expr(target.slice, variables, funcs, scope)
+
+
+def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
+    """Register one top-level class and flatten its methods.
+
+    Registration runs as a first pass over the module alongside
+    :func:`_register_def`, so constructors resolve before any call
+    site is checked. Each method is renamed in place to
+    ``<Class>__<method>`` and registered as an ordinary function (its
+    first parameter is the instance, an ordinary adopted argument);
+    the class itself binds no slot and gains no runtime object. Only
+    direct ``def`` children register: anything else in the body is
+    refused later by :func:`_check_class`.
+
+    Args:
+        node: The ``ClassDef`` node with a bare name.
+        funcs: Function table, extended with one flattened name per
+            method.
+
+    Raises:
+        FrontendError: On base classes (no inheritance), decorators,
+            a duplicate class, a name taken by a ``def``, a builtin
+            method-vocabulary name, or a method name defined in two
+            classes (calls resolve at compile time, so names stay
+            unique program-wide). Method signatures reuse
+            ``_register_def`` rules (flexible signatures admitted;
+            decorated, async, and positional-only refused).
+    """
+    cls = node.name
+    if node.decorator_list:
+        raise _unsupported("decorated class (plain class only)")
+    if node.bases or node.keywords:
+        raise _unsupported("class bases (inheritance not supported)")
+    if cls in _classes:
+        raise _unsupported(f"duplicate class {cls}")
+    if cls in funcs:
+        raise _unsupported(f"duplicate class {cls} (name taken by def)")
+    init_flat: str | None = None
+    for stmt in node.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        short = stmt.name
+        if short.startswith("__"):
+            # Dunder methods live per-class: only ``__init__`` ever
+            # runs (at construction, where the class is known from
+            # syntax), so they skip the program-wide method table and
+            # ``c.__x`` uses refuse as dunder attributes elsewhere.
+            stmt.name = f"{cls}__{short}"
+            _register_def(stmt, funcs)
+            if short == "__init__":
+                init_flat = stmt.name
+            continue
+        if short in METHOD_ARITIES:
+            raise _unsupported(f"method {short} (builtin method name)")
+        if short in _method_owner:
+            raise _unsupported(
+                f"method {short} defined in multiple classes "
+                f"({_method_owner[short]} and {cls}; method names must be unique)"
+            )
+        stmt.name = f"{cls}__{short}"
+        _register_def(stmt, funcs)
+        _method_owner[short] = cls
+    _classes[cls] = init_flat
 
 
 def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]]) -> None:
@@ -1241,6 +1465,8 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
         seen.add(node.args.kwarg.arg)
     if node.name in funcs:
         raise _unsupported(f"duplicate def {node.name}")
+    if node.name in _classes:
+        raise _unsupported(f"duplicate def {node.name} (name taken by class)")
     if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
         raise _unsupported(f"def {node.name} (builtin name)")
     slots: list[str] = [arg.arg for arg in node.args.args]
@@ -1250,6 +1476,55 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
     if node.args.kwarg is not None:
         slots.append(node.args.kwarg.arg)
     funcs[node.name] = slots
+
+
+def _check_class(node: ast.ClassDef, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate one top-level class body (methods plus docstrings).
+
+    The class statement has one runtime effect: each method's defaults
+    evaluate in the defining scope when the statement runs (codegen
+    emits them at this point, like a ``def``). There is no class
+    object: the body may hold only ``def`` methods (validated exactly
+    like top-level functions, with the instance as an ordinary first
+    parameter), docstrings (skipped silently, like elsewhere), and bare
+    annotations (no-ops, like elsewhere). Class-level value attributes
+    are refused: there is no namespace object to hold them.
+
+    Args:
+        node: The ``ClassDef`` node, already registered by
+            ``_register_class`` (methods renamed to flattened names).
+        variables: Outer accumulator for reads inside defaults and
+            method bodies at module level.
+        funcs: Function table holding the flattened methods.
+        scope: None at module top level; anything else means the
+            class sits inside a function and is refused.
+
+    Raises:
+        FrontendError: On nested classes or any other body statement.
+    """
+    if scope is not None:
+        raise _unsupported("nested class (define classes at top level only)")
+    if node.name in variables or node.name in funcs:
+        raise _unsupported(f"duplicate class {node.name} (name taken)")
+    for stmt in node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _check_def(stmt, funcs, variables, None)
+        elif (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            if not stmt.value.value.isascii():
+                raise _unsupported("non-ascii str literal (bytes == chars only)")
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and stmt.value is None
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.target.ctx, ast.Store)
+        ):
+            pass
+        else:
+            raise _unsupported("class body (methods and docstrings only)")
 
 
 def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]], variables: list[str], scope: list[str] | None) -> None:
@@ -1367,6 +1642,18 @@ EXC_KINDS: dict[str, int] = {
 # function bodies reset it to zero because a ``def`` is a lexical
 # boundary (a bare raise there cannot name its handler at compile time).
 _in_handler_depth = 0
+
+
+# Minimal-class tables, rebuilt by every ``check_program`` run. Classes
+# bind no slots (no runtime class object exists: methods flatten to
+# ``<Class>__<method>`` functions and instances are plain dicts), so
+# they live beside — not inside — the ``funcs`` table. ``_classes``
+# maps each class name to its flattened ``__init__`` name or None when
+# the class defines none; ``_method_owner`` maps each method short name
+# to its defining class (names are unique program-wide, so a method
+# call resolves at compile time with no receiver tracking).
+_classes: dict[str, str | None] = {}
+_method_owner: dict[str, str] = {}
 
 
 def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -1897,6 +2184,8 @@ class _ImportScope:
             if self.in_function:
                 return [stmt]
             return [self.transform_def(stmt)]
+        if isinstance(stmt, ast.ClassDef):
+            return [self.transform_class(stmt)]
         if isinstance(stmt, ast.Delete):
             self.check_delete(stmt)
         return [self.transform_stmt(stmt)]
@@ -2119,6 +2408,49 @@ class _ImportScope:
         """
         self.func_alias.pop(name, None)
         self.mod_alias.pop(name, None)
+
+    def transform_class(self, node: ast.ClassDef) -> ast.stmt:
+        """Rewrite one entry-module class and its method bodies.
+
+        Classes live in the entry module only (imported helpers
+        defining one are refused: cross-module classes are out of the
+        minimal slice). The class name keeps the entry prefix (empty)
+        and shadows any alias, like a rebinding; each method keeps its
+        short name (flattening to ``<Class>__<method>`` happens at
+        registration) while its defaults and body rewrite with a
+        method-locals child scope, so ``mod.attr`` uses inside methods
+        resolve exactly like top-level function bodies.
+
+        Args:
+            node: The ``ClassDef`` node to rewrite in place.
+
+        Returns:
+            The same node, with method bodies rewritten.
+
+        Raises:
+            FrontendError: On a class in an imported module (in-function
+                classes pass through: validation refuses them as
+                nested).
+        """
+        if self.in_function:
+            return node
+        if self.modname != ENTRY_MODULE:
+            raise _unsupported(
+                "class definition in imported module "
+                "(define classes in the entry file only)"
+            )
+        self.drop_binding(node.name)
+        for method in node.body:
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for index, default in enumerate(list(method.args.defaults)):
+                method.args.defaults[index] = self.transform_expr(default)
+            for index, default in enumerate(list(method.args.kw_defaults)):
+                if default is not None:
+                    method.args.kw_defaults[index] = self.transform_expr(default)
+            child = self.child_function(_function_local_names(method))
+            method.body = child.expand_body(list(method.body))
+        return node
 
     def transform_def(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.stmt:
         """Rename one module-level def and rewrite its body.
