@@ -13,7 +13,9 @@ tables — already exist, which is why this track is unblocked now.
 s-expression per statement, names and literals spelled out) that a
 future emitter lowers to the same `.s.gen` the host writes today. The
 sexp is the contract: diffable, testable against a Python reference
-that dumps `ast` the same way.
+that dumps `ast` the same way. Slice 5 lowers the straight-line subset
+of that sexp to equivalent assembly; everything past straight lines
+still waits for the general emitter.
 
 ## Non-goals for the track
 
@@ -21,8 +23,10 @@ that dumps `ast` the same way.
   host frontend refuses today.
 - No accepted superset: exactly the subset `frontend.py` accepts, no
   more. Anything else is refused with `unsupported`, same words.
-- No codegen in the track: the emitter stays Python until the tree
-  printer is byte-stable; only then does the emitter move.
+- No general codegen in the track: the host emitter stays Python for
+  everything past straight lines. Only the straight-line subset
+  (slice 5) has moved to assembly, now that the tree printer is
+  byte-stable.
 
 ## Slices
 
@@ -45,11 +49,21 @@ tokenize to the same `STR` contents. Punctuation covers the whole
 refusal corpus too (`/`, f-string braces, `@`), not just the MVP
 operators, so every `tests/mvp/*.py` file dumps cleanly. Newlines
 and indentation are suppressed inside `([{` brackets, like CPython.
-3. **Parser.** Recursive descent over the token array, one function per
+3. **Parser (done).** Recursive descent over the token array, one function per
    grammar rule, building arena nodes. Tested by sexp-diffing the corpus
    against the Python reference.
-4. **Tree printer.** Canonical sexp output. When it is byte-stable, the
-   emitter moves.
+4. **Tree printer (done).** Canonical sexp output, byte-stable against
+   the reference (see Slice 3).
+5. **Emitter, straight lines (done).** `parser/emit.s` reads the
+   canonical sexp (one statement per line, as printed by `parse.s`)
+   for straight-line programs and writes equivalent assembly to
+   stdout: `assign` to plain names, int/str literals (negatives via
+   `(unary - ...)`), `+ - * / // %` through the same runtime helpers,
+   `print`, `len`, list displays, and subscript loads. Anything else
+   exits 1 with `parser: unsupported (line N)` naming the sexp line.
+   Tested by `parser/emitdiff.sh`, which behavior-diffs the
+   self-hosted chain against the host codegen over the straight-line
+   `pass_*` corpus subset, plus sexp refusal probes.
 
 ## Slice 3 (done)
 
@@ -95,6 +109,39 @@ id 4. The tokenizer never fuses stars, so `**` is two adjacent
 single-`*` `OP` tokens and `**=` is `*` plus an adjacent two-byte `*=`;
 `2 * * 3` stays two multiplies (refused, like CPython) because the
 second star must start where the first ends.
+
+## Slice 5 (done)
+
+`parser/emit.s` closes the straight-line loop without Python: it reads
+the canonical sexp file (one statement per line, as printed by
+`parse.elf`), collects variable names in a first scan, emits one flat
+`main_main` frame with the same helpers and ownership discipline the
+host uses (`int_new`/`int_add`/… for values, `aython_incref` on reads,
+release-old/compute/store on assignment, per-element `list_append`,
+`obj_getitem`/`obj_len` borrowed, `aython_print_obj` plus separators
+and newline), then flushes the pooled string literals as `.rodata`
+and the stack note. Supported shapes are exactly `assign` to plain
+names, int/str literals (negatives via `(unary - ...)`), `+ - * / //
+%` on ints, `print`, `len`, list displays, and subscript loads —
+everything else (including `augassign`, comparisons, slices, and
+method calls) exits 1 with `parser: unsupported (line N)` naming the
+sexp-file line. `parser/emitdiff.sh` is the check: it builds both
+toolchains, and over the straight-line `pass_*` subset
+(`pass_arith`, `pass_floor`, `pass_list`, `pass_nested`,
+`pass_seq_ops`, `pass_leakflat`) both ELFs must print byte-identical
+stdout with the same exit status; hand-written sexp probes pin the
+refusal spelling. CI runs it next to the sexp check.
+
+What changed in the building: the plan said the emitter moves only
+once, whole, after byte-stability. It moves in two steps instead:
+this slice lowers just the straight-line subset straight from the
+sexp text (never from the `.py`), so refusal lines are sexp-file
+lines, not source lines. The frame is a fixed upper bound (`nvars` +
+1024 temp slots) rather than the host's node-count sizing, and
+variable order is first-sexp-appearance (targets and reads in line
+order) rather than the frontend's value-before-target order — slots
+and comments differ from the host's, so `emitdiff` compares behavior
+(stdout bytes plus exit status), not assembly bytes.
 
 ## Conventions (track-wide)
 
