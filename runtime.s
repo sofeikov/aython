@@ -631,11 +631,7 @@ int_new:  # entry, rdi holds raw int64 value
 intnew_alloc:  # uncached value: fall into the bump/free-list path
     push rbp  # save rbp for frame chain
     mov rbp, rsp  # rbp marks this frame
-    push rbx  # save rbx, holds value
-    push r12  # save r12, scratch saved
-    push r13  # save r13, scratch saved
-    push r14  # save r14, scratch saved
-    push r15  # save r15, keeps stack aligned
+    push rbx  # save rbx, holds value (the only callee-saved reg this path uses; two pushes keep 16-alignment)
     mov rbx, rdi  # rbx keeps value across alloc
     mov rax, [rip + free_int_head]  # rax gets int free list head
     test rax, rax  # check if a recycled header is waiting
@@ -651,10 +647,6 @@ intnew_fill:  # fill reused or fresh block
     lea rcx, [rip + type_int]  # rcx gets address of int tag
     mov [rax + 8], rcx  # store int type at offset 8
     mov [rax + 16], rbx  # store boxed value at offset 16
-    pop r15  # restore r15
-    pop r14  # restore r14
-    pop r13  # restore r13
-    pop r12  # restore r12
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # return new owned int in rax
@@ -673,6 +665,24 @@ int_add:  # entry, rdi rsi are borrowed ints
     push r15  # save r15, keeps stack aligned
     mov rbx, rdi  # rbx keeps left borrowed object
     mov r12, rsi  # r12 keeps right borrowed object
+    # Fast path first: both int-like goes straight to the add, skipping
+    # the six sequence-tag compares below (fib/sum loops live here).
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je .Ladd_lint  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne .Ladd_seq  # left is neither: sequence/error path
+.Ladd_lint:  # left int-like; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je .Ladd_compute  # both int-like: add at once
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    je .Ladd_compute  # both int-like: add at once
+.Ladd_seq:  # at least one side is not int-like: concat or TypeError
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx
@@ -694,6 +704,7 @@ int_add:  # entry, rdi rsi are borrowed ints
     cmp rax, rcx
     je abort_type  # int + str is a TypeError in CPython too
     call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
+.Ladd_compute:  # both sides int-like (fast path or validated slow path)
     mov rax, [rbx + 16]  # rax gets left boxed value
     add rax, [r12 + 16]  # add right boxed value, sets flags
     jo abort_overflow  # abort OverflowError on signed overflow
@@ -784,6 +795,24 @@ int_mul:  # entry, rdi rsi are borrowed ints
     push r15  # save r15, keeps stack aligned
     mov rbx, rdi  # rbx keeps left borrowed object
     mov r12, rsi  # r12 keeps right borrowed object
+    # Fast path first: both int-like goes straight to the multiply,
+    # skipping the six sequence-tag compares below.
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je .Lmul_lint  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne .Lmul_seq  # left is neither: sequence/error path
+.Lmul_lint:  # left int-like; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je .Lmul_compute  # both int-like: multiply at once
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    je .Lmul_compute  # both int-like: multiply at once
+.Lmul_seq:  # at least one side is not int-like: repeat or TypeError
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx
@@ -805,6 +834,7 @@ int_mul:  # entry, rdi rsi are borrowed ints
     cmp rax, rcx
     je .Lmul_str_repeat_ba  # n * "x" repeats too
     call check_intlike_rbx_r12  # both operands must be int-like; bools count as 1/0
+.Lmul_compute:  # both sides int-like (fast path or validated slow path)
     mov rax, [rbx + 16]  # rax gets left boxed value
     imul rax, [r12 + 16]  # signed multiply, sets overflow flag
     jo abort_overflow  # abort OverflowError on signed overflow
@@ -1466,6 +1496,24 @@ obj_lt:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    # Fast path first: both int-like compares by payload, skipping the
+    # sequence dispatch and both numeric_value calls (loop tests live here).
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je .Llt_lint  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne .Llt_seqtag  # left is neither: sequence/error path
+.Llt_lint:  # left int-like; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je .Llt_compute  # both int-like: compare at once
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    je .Llt_compute  # both int-like: compare at once
+.Llt_seqtag:  # at least one side is not int-like: sequence or TypeError
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare left tag against list
@@ -1493,6 +1541,11 @@ obj_lt_numeric:  # int/bool operands: compare by numeric value
     cmp r13, rax  # compare left value against right value
     jl cmp_return_true  # jump if left is less than right
     jmp cmp_return_false  # otherwise result is False
+.Llt_compute:  # both sides int-like (fast path): payloads compare directly
+    mov rax, [rbx + 16]  # rax = left payload (bool payloads are 0/1, like numeric_value)
+    cmp rax, [r12 + 16]  # compare against right payload
+    jl cmp_return_true  # less means True
+    jmp cmp_return_false  # otherwise False
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl obj_le  # export less-or-equal helper
 .type obj_le, @function  # mark symbol as a function
@@ -1506,6 +1559,22 @@ obj_le:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je .Lle_lint  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne .Lle_seqtag  # left is neither: sequence/error path
+.Lle_lint:  # left int-like; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je .Lle_compute  # both int-like: compare at once
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    je .Lle_compute  # both int-like: compare at once
+.Lle_seqtag:  # at least one side is not int-like: sequence or TypeError
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
@@ -1532,6 +1601,11 @@ obj_le_numeric:  # int/bool operands: compare by numeric value
     call numeric_value  # rax holds right i64 value
     cmp r13, rax  # compare left value against right value
     jle cmp_return_true  # jump if left is less than or equal
+.Lle_compute:  # both sides int-like (fast path): payloads compare directly
+    mov rax, [rbx + 16]  # rax = left payload (bool payloads are 0/1)
+    cmp rax, [r12 + 16]  # compare against right payload
+    jle cmp_return_true  # condition holds means True
+    jmp cmp_return_false  # otherwise False
     jmp cmp_return_false  # otherwise result is False
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl obj_gt  # export greater-than helper
@@ -1546,6 +1620,22 @@ obj_gt:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je .Lgt_lint  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne .Lgt_seqtag  # left is neither: sequence/error path
+.Lgt_lint:  # left int-like; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je .Lgt_compute  # both int-like: compare at once
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    je .Lgt_compute  # both int-like: compare at once
+.Lgt_seqtag:  # at least one side is not int-like: sequence or TypeError
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
@@ -1572,6 +1662,11 @@ obj_gt_numeric:  # int/bool operands: compare by numeric value
     call numeric_value  # rax holds right i64 value
     cmp r13, rax  # compare left value against right value
     jg cmp_return_true  # jump if left is greater than right
+.Lgt_compute:  # both sides int-like (fast path): payloads compare directly
+    mov rax, [rbx + 16]  # rax = left payload (bool payloads are 0/1)
+    cmp rax, [r12 + 16]  # compare against right payload
+    jg cmp_return_true  # condition holds means True
+    jmp cmp_return_false  # otherwise False
     jmp cmp_return_false  # otherwise result is False
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl obj_ge  # export greater-or-equal helper
@@ -1586,6 +1681,22 @@ obj_ge:  # entry: rdi/rsi hold borrowed left/right operands
     push r15  # save callee-saved r15
     mov rbx, rdi  # rbx keeps borrowed left pointer across calls
     mov r12, rsi  # r12 keeps borrowed right pointer across calls
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je .Lge_lint  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne .Lge_seqtag  # left is neither: sequence/error path
+.Lge_lint:  # left int-like; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je .Lge_compute  # both int-like: compare at once
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    je .Lge_compute  # both int-like: compare at once
+.Lge_seqtag:  # at least one side is not int-like: sequence or TypeError
     mov rax, [rbx + 8]  # rax = left tag at offset 8
     lea rcx, [rip + type_list]  # list tag?
     cmp rax, rcx  # compare tag against list
@@ -1612,6 +1723,11 @@ obj_ge_numeric:  # int/bool operands: compare by numeric value
     call numeric_value  # rax holds right i64 value
     cmp r13, rax  # compare left value against right value
     jge cmp_return_true  # jump if left is greater than or equal
+.Lge_compute:  # both sides int-like (fast path): payloads compare directly
+    mov rax, [rbx + 16]  # rax = left payload (bool payloads are 0/1)
+    cmp rax, [r12 + 16]  # compare against right payload
+    jge cmp_return_true  # condition holds means True
+    jmp cmp_return_false  # otherwise False
     jmp cmp_return_false  # otherwise result is False
 cmp_return_true:  # comparison succeeded, return True
     lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
@@ -2596,33 +2712,33 @@ dict_lookup:  # rdi = borrowed dict, rsi = u64 hash, rdx = borrowed key
     mov r13, [rbx + 40]  # r13 keeps entry buffer base
     mov rax, [rbx + 24]  # rax = capacity for the mask
     dec rax  # mask = cap - 1 (cap is always a power of two)
+    mov [rsp + 8], rax  # park the mask (capacity is stable: no grow mid-probe)
     and rax, r14  # rax = start bucket = hash & mask
 dict_lookup_probe:  # linear probing: an empty slot ends the search
-    mov [rsp], rax  # spill bucket index (the eq call below may use rax)
+    mov [rsp], rax  # spill bucket index (the eq call below clobbers rax)
     mov rcx, [r12 + rax*8]  # rcx = index slot (0 = empty)
     test rcx, rcx  # empty bucket?
     jz dict_lookup_miss  # key is not in the dict
     dec rcx  # rcx = 0-based entry number
     imul rcx, rcx, 24  # rcx = byte offset of the entry
     lea rcx, [r13 + rcx]  # rcx = entry address
+    mov rdx, [rcx + 8]  # rdx = stored key object (borrowed)
+    cmp rdx, r15  # identical pointers are always equal (small-int singletons hit here, as does `for k in d: d[k]`)
+    je dict_lookup_hit  # same object: skip the eq call entirely
     cmp qword ptr [rcx], r14  # compare stored hash against search hash
     jne dict_lookup_next  # different hash cannot be our key
-    mov rdi, [rcx + 8]  # rdi = stored key object (borrowed for eq)
+    mov rdi, rdx  # rdi = stored key object (borrowed for eq)
     mov rsi, r15  # rsi = search key object (borrowed for eq)
-    call obj_eq  # rax = owned immortal bool (True/False)
-    mov [rsp + 8], rax  # spill the bool (the decref below clobbers rax)
-    mov rdi, rax  # rdi = owned eq result, to release either way
-    call aython_decref  # release it (no-op on immortals, kept uniform)
-    mov rax, [rsp + 8]  # rax reloads the released bool (untouched: immortal)
+    call obj_eq  # rax = owned immortal bool (eq_true/eq_false only ever return True/False singletons)
+    # No decref, spill, or reload: the result is provably immortal, so
+    # releasing it would be a no-op call and the pointer survives whole.
     lea rcx, [rip + aython_true]  # rcx = immortal True
     cmp rax, rcx  # check whether the keys compared equal
     je dict_lookup_hit  # equal keys: the spilled bucket is ours
 dict_lookup_next:  # advance one bucket, wrapping with the mask
     mov rax, [rsp]  # rax reloads spilled bucket index
     inc rax  # next bucket index
-    mov rcx, [rbx + 24]  # rcx reloads capacity (stable, kept simple)
-    dec rcx  # rcx = mask again
-    and rax, rcx  # wrap around the table
+    and rax, [rsp + 8]  # wrap around the table with the parked mask
     jmp dict_lookup_probe  # test the next bucket
 dict_lookup_hit:  # recompute the entry address from the spilled bucket
     mov rax, [rsp]  # rax = winning bucket index

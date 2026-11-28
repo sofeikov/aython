@@ -109,6 +109,52 @@ time is dominated by per-argument evaluation, which is unchanged.
 flat-loop newcomers below — which is the point of keeping them: they
 confirm the change touched only the call path.
 
+## Third optimization: int-first arithmetic, leaner boxing, cheaper tests
+
+With calls in registers, profiling (by reading the generated `fib30`
+and `dictlookup` loops) showed the next costs sitting in three places:
+integer helpers checking sequence tags they never match, `int_new`
+saving registers it never touches, and one no-op `decref` per branch
+test plus two `numeric_value` calls per comparison. Four contained
+changes, all semantics-preserving:
+
+- `int_add`/`int_mul` (and the four ordering compares) check int-like
+  tags first and fall through to a shared compute block; the list /
+  tuple / str dispatch runs only on the slow path (`int_sub` was
+  already int-first, so it needed nothing). The int path skips six
+  tag compares plus the `check_intlike` call.
+- `int_new`'s alloc path dropped four dead callee-saved pushes
+  (`r12`–`r15` were saved and restored but never read; `push rbp` +
+  `push rbx` already keeps 16-byte alignment).
+- `if`/`while` tests that are comparisons or `not` skip the test-value
+  `decref`: those helpers return only immortal `True`/`False`, so the
+  call was a provable no-op (same rule the `aython_not` result already
+  used). The `_test_yields_immortal` predicate in `codegen.py` records
+  exactly which test shapes qualify.
+- `dict_lookup` takes a pointer-identity fast path (identical objects
+  are always equal — small-int singletons and `for k in d: d[k]` never
+  reach `obj_eq` now), compares the `obj_eq` result directly instead of
+  spilling plus a no-op `decref` plus reload (both helpers return only
+  immortal bools by construction), and parks the capacity mask instead
+  of reloading it every probe step.
+
+Result on this machine (i5-14600KF, CPython 3.14.4, best of 5; before
+= second-optimization code, after = this slice):
+
+| Program | ELF before (s) | ELF after (s) | Ratio before → after |
+|---|---|---|---|
+| `fib30.py` | 0.073 | 0.068 | 1.42x → 1.32x |
+| `sum10m.py` | 0.347 | 0.259 | 0.69x → 0.54x |
+| `dictlookup.py` | 0.201 | 0.177 | 1.04x → 0.90x |
+| `intsmall.py` | 0.248 | 0.195 | 1.01x → 0.79x |
+| `callnull.py` | 0.128 | 0.115 | 0.55x → 0.50x |
+
+`dictlookup` crossed into ELF-faster; `sum10m`/`intsmall` moved ~15–20%
+(their loops are nearly pure arithmetic plus one compare). `fib30`
+moved ~7%: its remaining cost is per-call frame build/teardown and
+epilogue decrefs, which no callee-side tweak removes — inlining or
+call-site specialization is the next track, not another helper trim.
+
 ## Discriminating programs
 
 The second batch of programs isolates one cost each, so the next
