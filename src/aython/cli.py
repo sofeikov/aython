@@ -45,6 +45,13 @@ def run(
 ) -> None:
     """Compile ``source`` to an ELF and execute it, inheriting stdio.
 
+    The ELF runs under the same 5-second ceiling the judge uses
+    (``judge.ELF_TIMEOUT_S``). On timeout the command writes one line,
+    ``aython: timeout``, to stderr and exits 1. The word ``timeout`` is
+    deliberately lowercase and kind-less: ``TimeoutError`` is not a
+    runtime kind (see ``frontend.EXC_KINDS``), so naming one would
+    pretend the program raised something it cannot raise.
+
     Args:
         source: Program file; ``.s.gen``/``.o``/``.elf`` land beside it.
         runtime: Optional explicit ``runtime.s`` location.
@@ -61,7 +68,12 @@ def run(
         log.error("build failed: %s", exc)
         raise typer.Exit(EXIT_FAIL) from exc
     log.info("running %s", elf_path)
-    completed = subprocess.run([str(elf_path)])
+    try:
+        completed = subprocess.run([str(elf_path)], timeout=judge.ELF_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        sys.stderr.write("aython: timeout\n")
+        log.error("timed out after %ds: %s", judge.ELF_TIMEOUT_S, elf_path)
+        raise typer.Exit(EXIT_FAIL)
     raise typer.Exit(completed.returncode)
 
 
