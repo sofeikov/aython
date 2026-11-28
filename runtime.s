@@ -1581,7 +1581,165 @@ int_neg:  # entry: rdi holds borrowed int pointer
     pop rbp  # restore old frame pointer
     ret  # return owned float pointer in rax
 
-# ---- str helpers: new, concat, repeat, substr, index ---------------------------
+# ---- int_pow (power with CPython kinds) ---------------------------------------
+# `**` binds tighter than unary (`-2**2` is `-4`) and is right-associative
+# (`2**3**2` is 512); both are settled in the parser, this helper only
+# computes. Both int-like with a non-negative exponent: exponentiation by
+# squaring with the overflow flag watched, so `2**63` aborts
+# OverflowError instead of wrapping (`0**0` is 1, `INT64_MIN**1` is exact).
+# A negative int exponent promotes to float (`2**-1` is 0.5, like CPython;
+# `0**-1` aborts ZeroDivisionError first, like CPython). Any float side
+# converts (rounding like CPython's float(int)) and uses libc pow: a zero
+# base with a negative exponent aborts ZeroDivisionError (libc would
+# return inf); a finite negative base with a finite fractional exponent
+# aborts ValueError (CPython yields a complex there, which has no box
+# here — math.pow raises ValueError on the same shape); an infinite
+# result from finite inputs aborts OverflowError (`10.0**400`, like
+# CPython), while infinities from infinite inputs (`2.0**inf`,
+# `(-inf)**2`) pass through. Any other mix (lists, strs, None) aborts
+# TypeError, like CPython (`[1]**2` is a TypeError, not a repeat).
+.p2align 4  # align function to 16 bytes
+.globl int_pow  # make int_pow visible to linker
+.type int_pow, @function  # declare int_pow as a function
+int_pow:  # entry, rdi rsi are borrowed numerics
+    push rbp  # save rbp for frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # save rbx, holds left operand
+    push r12  # save r12, holds right operand
+    push r13  # save r13, holds the squaring result below
+    push r14  # save r14, holds the squaring base below
+    push r15  # save r15, holds the squaring exponent below
+    sub rsp, 8  # align for libc pow below (libm uses aligned SSE moves;
+                # 6 pushes leave rsp % 16 == 8, and every call in this
+                # frame — pow, float_new, int_new — needs rsp % 16 == 0)
+    mov rbx, rdi  # rbx keeps left borrowed object
+    mov r12, rsi  # r12 keeps right borrowed object
+    # Fast path first: both int-like goes straight to the squaring loop,
+    # skipping the float-tag compares below.
+    mov rax, [rbx + 8]  # rax = left tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare left tag against int
+    je .Lpow_lint  # left is an int, check the right side
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare left tag against bool
+    jne .Lpow_float  # left is neither: float promotion or TypeError
+.Lpow_lint:  # left int-like; same test for the right operand
+    mov rax, [r12 + 8]  # rax = right tag at offset 8
+    lea rcx, [rip + type_int]  # int boxes pass
+    cmp rax, rcx  # compare right tag against int
+    je .Lpow_ints  # both int-like: square below
+    lea rcx, [rip + type_bool]  # True/False carry int payloads too
+    cmp rax, rcx  # compare right tag against bool
+    je .Lpow_ints  # both int-like: square below
+.Lpow_float:  # a float is involved (or a non-numeric: aborts TypeError)
+    call num_arith_setup  # xmm0/xmm1 = base/exp as f64 (or aborts TypeError)
+    jmp .Lpow_zero_check  # base/exp are doubles now: check the zero rule
+.Lpow_ints:  # both sides int-like (fast path or validated slow path)
+    mov r14, [rbx + 16]  # r14 = base payload (signed)
+    mov r15, [r12 + 16]  # r15 = exponent payload (signed)
+    test r15, r15  # negative exponent?
+    js .Lpow_neg_exp  # yes: float promotion below (2**-1 is 0.5)
+    mov r13, 1  # r13 = result, the empty product (0**0 lands here as 1)
+    test r15, r15  # zero exponent?
+    jz .Lpow_int_done  # yes: result 1, no multiplies at all
+.Lpow_loop:  # exponentiation by squaring: result *= b when e is odd,
+    # then b *= b and e >>= 1 until e reaches zero (at most 63 passes)
+    test r15b, 1  # exponent odd?
+    jz .Lpow_even  # no: skip the result multiply
+    mov rax, r13  # rax = result so far
+    imul rax, r14  # result *= base, watching the overflow flag
+    jo abort_overflow  # signed overflow aborts, like CPython's bigint refusal
+    mov r13, rax  # keep the widened result
+.Lpow_even:  # halve the exponent; square the base only while more remains
+    shr r15, 1  # e >>= 1 (non-negative throughout: tested above)
+    jz .Lpow_int_done  # e reached zero: result is final, skip the square
+    mov rax, r14  # rax = base
+    imul rax, rax  # base *= base, watching the overflow flag
+    jo abort_overflow  # base overflow aborts even when the result is done
+    mov r14, rax  # keep the squared base
+    jmp .Lpow_loop  # next bit
+.Lpow_int_done:  # r13 holds the exact power
+    mov rdi, r13  # rdi gets raw power for int_new
+    call int_new  # box power as new owned int
+    add rsp, 8  # drop the pow-alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned int in rax
+.Lpow_neg_exp:  # negative int exponent: promote to float, like CPython
+    test r14, r14  # zero base (0 and False both carry payload 0)?
+    jz abort_zero  # yes: ZeroDivisionError, like CPython
+    cvtsi2sd xmm0, r14  # base as f64 (rounds like CPython's float(int))
+    cvtsi2sd xmm1, r15  # exponent as f64 (exact: |e| fits the mantissa)
+    # Fall through to the negative-base rule (base is nonzero, so the
+    # zero check below passes through to the same rule).
+.Lpow_zero_check:  # xmm0/xmm1 = base/exp as f64: zero base, negative exp?
+    xorpd xmm2, xmm2  # xmm2 = +0.0 (-0.0 compares equal, which is wanted)
+    ucomisd xmm0, xmm2  # base == 0?
+    jp .Lpow_call  # NaN base: libc pow decides (nan**0 is 1.0, like CPython)
+    jne .Lpow_negbase  # nonzero base: check the negative-base rule below
+    ucomisd xmm1, xmm2  # zero base: exponent < 0?
+    jb abort_zero  # yes: ZeroDivisionError, like CPython (NaN skips: unordered)
+    jmp .Lpow_call  # 0**non-negative (0**0 is 1.0): libc pow matches CPython
+.Lpow_negbase:  # nonzero base: finite negative + finite fractional exp?
+    xorpd xmm2, xmm2  # xmm2 = +0.0 again
+    ucomisd xmm0, xmm2  # base < 0?
+    jae .Lpow_call  # no (or NaN): libc pow matches CPython
+    movq rax, xmm0  # rax = base bits for the finiteness test
+    movabs rcx, 0x7ff0000000000000  # exponent-all-ones mask
+    and rax, rcx  # isolate the base exponent
+    cmp rax, rcx  # base infinite (-inf)?
+    je .Lpow_call  # yes: libc pow matches ((-inf)**2.5 is inf, like CPython)
+    movq rax, xmm1  # rax = exponent bits
+    and rax, rcx  # isolate the exponent's own exponent
+    cmp rax, rcx  # exponent infinite or NaN?
+    je .Lpow_call  # yes: libc pow matches ((-1.0)**inf is 1.0, like CPython)
+    movq rax, xmm1  # rax = exponent bits again
+    movabs rcx, 0x7fffffffffffffff  # sign-clear mask for the magnitude test
+    and rax, rcx  # rax = |exp| bits
+    movabs rcx, 0x4330000000000000  # 2**52 boundary: every double past it is integral
+    cmp rax, rcx  # |exp| >= 2**52?
+    jae .Lpow_call  # yes: integral, libc pow matches (overflow checked after)
+    cvttsd2si rax, xmm1  # rax = truncated exponent (fits: |exp| < 2**52)
+    cvtsi2sd xmm2, rax  # xmm2 = truncation as f64
+    ucomisd xmm2, xmm1  # truncation == exponent?
+    je .Lpow_call  # yes: integral, libc pow matches ((-8.0)**2.0 is 64.0)
+    jmp abort_value  # fractional: CPython yields complex (no box), mirror math.pow
+.Lpow_call:  # xmm0 = base, xmm1 = exp: libc pow, then the overflow rule
+    movq r13, xmm0  # r13 keeps base bits (pow may clobber all xmm regs)
+    movq r14, xmm1  # r14 keeps exp bits (same reason)
+    call pow  # xmm0 = libc result (rbx/r12-r15 survive: callee-saved)
+    movq rax, xmm0  # rax = result bits
+    mov rcx, rax  # rcx = copy for the infinity test
+    movabs rdx, 0x7fffffffffffffff  # sign-clear mask
+    and rcx, rdx  # rcx = |result| bits
+    movabs rdx, 0x7ff0000000000000  # +inf bits (exponent ones, zero mantissa)
+    cmp rcx, rdx  # infinite result (NaN carries mantissa bits: skips)?
+    jne .Lpow_box  # no: finite or NaN, box it
+    movabs rdx, 0x7ff0000000000000  # exponent-all-ones mask again
+    mov rax, r13  # rax = base bits
+    and rax, rdx  # isolate the base exponent
+    cmp rax, rdx  # base infinite or NaN?
+    je .Lpow_box  # yes: pass through ((-inf)**2 is inf, like CPython)
+    mov rax, r14  # rax = exp bits
+    and rax, rdx  # isolate the exponent's own exponent
+    cmp rax, rdx  # exp infinite or NaN?
+    je .Lpow_box  # yes: pass through (2.0**inf is inf, like CPython)
+    jmp abort_overflow  # finite inputs, infinite result: OverflowError (10.0**400)
+.Lpow_box:  # xmm0 holds the decided result
+    movq rdi, xmm0  # rdi gets raw f64 bits for boxing
+    call float_new  # rax = new owned float box
+    add rsp, 8  # drop the pow-alignment pad before restoring
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # return new owned float in rax
 # A str is a 32-byte header (refcnt/type/len/data-ptr) plus an exact-size
 # byte buffer. ASCII-only by frontend validation, so byte length equals
 # character length and indexing needs no decoding. Buffers leak by design

@@ -34,6 +34,10 @@ SPARE_SLOTS = 8
 
 # Slots reserved at the emitter's own level before recursing deeper.
 OWN_BINOP = 3
+# The minimum boxed integer. ``-(2 ** 63)`` and ``-9223372036854775808``
+# both denote it; negating the magnitude would overflow, so the emitter
+# boxes it directly (mirrors the frontend's ``ABS_LITERAL_MAX`` rule).
+INT64_MIN = -(2**63)
 OWN_SUBSCRIPT = 3
 OWN_UNARY = 1
 OWN_LEN = 1
@@ -171,6 +175,7 @@ RUNTIME_INT_MUL = "int_mul"
 RUNTIME_FLOAT_DIV = "float_div"
 RUNTIME_INT_FLOORDIV = "int_floordiv"
 RUNTIME_INT_MOD = "int_mod"
+RUNTIME_INT_POW = "int_pow"
 RUNTIME_INT_NEG = "int_neg"
 RUNTIME_NOT = "aython_not"
 # Runtime helpers: comparisons, same ownership convention.
@@ -315,6 +320,7 @@ _BINOP_HELPERS = {
     ast.Div: RUNTIME_FLOAT_DIV,
     ast.FloorDiv: RUNTIME_INT_FLOORDIV,
     ast.Mod: RUNTIME_INT_MOD,
+    ast.Pow: RUNTIME_INT_POW,
     ast.BitOr: RUNTIME_INT_OR,
     ast.BitAnd: RUNTIME_INT_AND,
     ast.BitXor: RUNTIME_INT_XOR,
@@ -347,6 +353,7 @@ _AUG_HELPERS = {
     ast.Add: RUNTIME_INT_ADD,
     ast.Sub: RUNTIME_INT_SUB,
     ast.Mult: RUNTIME_INT_MUL,
+    ast.Pow: RUNTIME_INT_POW,
 }
 
 
@@ -1832,8 +1839,39 @@ def _emit_binary(helper: str, left: ast.expr, right: ast.expr, frame: Frame, dep
     return lines
 
 
+def _is_int64_min_operand(node: ast.expr) -> bool:
+    """Whether ``node`` is a ``2 ** 63`` magnitude spelling ``INT64_MIN``.
+
+    Both the decimal literal (``ast`` folds the digits to one constant)
+    and the ``2 ** 63`` power shape denote the same magnitude; under
+    unary minus either spells the minimum, which negation cannot produce.
+
+    Args:
+        node: The operand expression to test.
+
+    Returns:
+        True for the constant ``2 ** 63`` or the power ``2 ** 63``.
+    """
+    if isinstance(node, ast.Constant):
+        return type(node.value) is int and node.value == -(INT64_MIN)
+    return (
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Pow)
+        and isinstance(node.left, ast.Constant)
+        and type(node.left.value) is int
+        and node.left.value == 2
+        and isinstance(node.right, ast.Constant)
+        and type(node.right.value) is int
+        and node.right.value == 63
+    )
+
+
 def _emit_unary(node: ast.UnaryOp, frame: Frame, depth: int) -> list[str]:
     """Emit ``-x`` via ``int_neg``, ``~x`` via ``int_invert``, or ``not x`` via ``aython_not``.
+
+    The ``INT64_MIN`` spellings ``-9223372036854775808`` and ``-(2 ** 63)``
+    bypass ``int_neg`` (negating the magnitude overflows) and box the
+    minimum directly, matching the frontend's admission of both shapes.
 
     Args:
         node: Validated unary node (``USub`` or ``Not``).
@@ -1846,6 +1884,12 @@ def _emit_unary(node: ast.UnaryOp, frame: Frame, depth: int) -> list[str]:
     Raises:
         CodegenError: On any other unary operator.
     """
+    if isinstance(node.op, ast.USub) and _is_int64_min_operand(node.operand):
+        return [
+            "# INT64_MIN spelling: box the minimum directly (negation would overflow)",
+            f"movabs rdi, {INT64_MIN}  # arg = raw INT64_MIN value (not a pointer yet)",
+            f"call {RUNTIME_INT_NEW}  # rax = new owned int box (refcnt 1)",
+        ]
     if isinstance(node.op, ast.USub):
         helper = RUNTIME_INT_NEG
     elif isinstance(node.op, ast.Invert):

@@ -21,7 +21,7 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
 ``except``)::
 
     (assign <target> <expr>)      target: (name x) | (index b i) | (tuple ...)
-    (augassign <op> (name x) <expr>)   op: one of + - *
+    (augassign <op> (name x) <expr>)   op: one of + - * **
     (expr <call>)
     (if <test> (block ...) (block ...))
     (while <test> (block ...))
@@ -70,6 +70,7 @@ BINOP_SPELLING = {
     ast.Div: "/",
     ast.FloorDiv: "//",
     ast.Mod: "%",
+    ast.Pow: "**",
     ast.BitOr: "|",
     ast.BitAnd: "&",
     ast.BitXor: "^",
@@ -90,7 +91,7 @@ CMP_SPELLING = {
     ast.NotIn: "not-in",
 }
 # Augmented-assignment operators admitted, with sexp spellings.
-AUG_SPELLING = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}
+AUG_SPELLING = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Pow: "**"}
 # Exception handler kinds the runtime can unwind (bare ``*`` included).
 EXC_KINDS = {
     "Exception",
@@ -711,7 +712,7 @@ class _Dumper:
             The ``(binop ...)`` sexp.
 
         Raises:
-            SexpError: On power or other operators.
+            SexpError: On power, shifts, or other operators.
         """
         line = node.lineno
         if type(node.op) not in BINOP_SPELLING:

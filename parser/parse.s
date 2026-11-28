@@ -840,6 +840,8 @@ s_minus:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "-"  # minus spelling
 s_star:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "*"  # star spelling
+s_pow:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "**"  # power spelling
 s_slash:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "/"  # slash spelling
 s_floordiv:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -946,9 +948,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # r12 (threaded through every call, never reloaded), return the node
 # in rax (0 = refused, rdx = offending token) and the new cursor in
 # rdx. Refusals set err_ptr/err_len, then return 0 up the chain.
-# Aux op ids: binop 1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 11<< 12>> (10 stays
-# free for the power slice); unary 1- 2not 3~; boolop 1and
-# 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; aug 1+= 2-= 3*=.
+# Aux op ids: binop 1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 10** 11<< 12>>;
+# unary 1- 2not 3~; boolop 1and
+# 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; aug 1+= 2-= 3*= 4**=.
 .Pparse:  # tokens complete: parse the array, print the sexp, exit
     mov rax, [rip + tok_base]  # rax = first token
     mov rdi, rax  # rdi = parse cursor starts at the array
@@ -1260,7 +1262,20 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov rax, [r14 + 24]  # rax = operator text pointer
     cmp byte ptr [rax], 0x3d  # "=" assign?
     je .Pae_assign  # yes: validate the target, parse the value
-    jmp .Pae_exprstmt  # anything else: only a bare call can follow
+    cmp byte ptr [rax], 0x2a  # "*" star (maybe "**=" power-assign)?
+    jne .Pae_exprstmt  # no: only a bare call can follow
+    cmp qword ptr [r14 + 32], 4  # next token an OP too?
+    jne .Pae_exprstmt  # no: only a bare call can follow
+    cmp qword ptr [r14 + 32 + 16], 2  # next a two-byte operator ("*=")?
+    jne .Pae_exprstmt  # no: only a bare call can follow
+    mov rax, [r14 + 32 + 24]  # rax = next operator text pointer
+    cmp word ptr [rax], 0x3d2a  # "*=" times-assign (bytes 0x2a 0x3d)?
+    jne .Pae_exprstmt  # no: only a bare call can follow
+    mov rax, [r14 + 24]  # rax = star text pointer
+    inc rax  # rax = where "*=" must start (adjacency: "x * *= 2" is not "**=")
+    cmp qword ptr [r14 + 32 + 24], rax  # adjacent?
+    je .Pae_augpow  # yes: power-assign
+    jmp .Pae_exprstmt  # no: only a bare call can follow
 .Pae_augmaybe:  # two-byte operator after the left side: augassign?
     cmp qword ptr [r14 + 16], 2  # two bytes?
     jne .Pae_exprstmt  # no: only a bare call can follow
@@ -1323,6 +1338,10 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pae_aug  # share the augassign path
 .Pae_augtimes:  # "*=" at r14
     mov r15d, 3  # r15d = aux id for *=
+    jmp .Pae_aug  # share the augassign path
+.Pae_augpow:  # "**=" at r14: the operator spans two tokens ("*" then "*=")
+    mov r15d, 4  # r15d = aux id for **=
+    lea r14, [r14 + 32]  # step past the first star (.Pae_aug skips one more)
     jmp .Pae_aug  # share the augassign path
 .Pae_aug:  # r15d holds the aux id, r14 the operator, rbx the target
     cmp qword ptr [rbx], 14  # NAME tag?
@@ -2104,11 +2123,6 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back up the chain with 0 (rdx untouched)
-# ---- slice shifts: << >> level (CPython: tighter than &, looser than +) ----
-# Pband calls Pshift, Pshift calls Padd. Like power's `**`, shifts arrive
-# as two adjacent single-byte tokens (the tokenizer only pairs `//` etc.),
-# so a pair counts only when both bytes match AND touch (second text
-# pointer is exactly first + 1): `a < < b` stays a refused comparison.
 .Pshift:  # parse << >> chains at rdi (left-associative, tighter than &)
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
@@ -2181,6 +2195,81 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back up the chain with 0 (rdx untouched)
+.Ppower:  # parse a**b at rdi (right-associative, tighter than unary)
+    push rbp  # save rbp for the frame chain
+    mov rbp, rsp  # rbp marks this frame
+    push rbx  # rbx keeps the cursor
+    push r13  # placeholder callee-saved
+    push r14  # r14 keeps the left node
+    push r15  # r15 keeps the right node
+    call .Patom  # rax = left, rdx = cursor past it
+    test rax, rax  # left refused?
+    jz .Ppower_fail  # yes: unwind with 0
+    mov r14, rax  # r14 = left node
+    mov rbx, rdx  # rbx = cursor after the left side
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Ppower_done  # no: a lone atom, no power
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Ppower_done  # no: a lone atom, no power
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2a  # "*" star?
+    jne .Ppower_done  # no: a lone atom, no power
+    mov rax, [rbx + 24]  # rax = star text pointer
+    inc rax  # rax = where the second star must start (adjacency: "x * * y" is not power)
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Ppower_done  # no: a lone atom (the lonely star dies in .Pmul callers)
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte?
+    jne .Ppower_done  # no: a lone atom
+    cmp qword ptr [rbx + 32 + 24], rax  # next text starts right after this star?
+    jne .Ppower_done  # no: spaced stars are not power
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x2a  # next a star too ("**" power)?
+    jne .Ppower_done  # no: a lone atom
+    lea rdi, [rbx + 64]  # rdi = cursor past both stars
+    call .Punary  # rax = right operand, a factor (so "2**-2" works; a
+                  # "not" operand parses here while CPython refuses it —
+                  # the same leniency .Punary_rec already has for "-not x")
+    test rax, rax  # right refused?
+    jz .Ppower_fail  # yes: unwind with 0
+    mov r15, rax  # r15 = right node
+    mov rbx, rdx  # rbx = cursor after the right side
+    mov esi, [r14 + 8]  # esi = left line (low half of info)
+    mov rdi, 20  # rdi = tag BINOP
+    mov edx, 10  # rdx = aux id 10 for **
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = BINOP node (clobbers rdi/rsi/rdx/rcx only)
+    mov [rax + 24], r14  # child 0 = left
+    mov [rax + 32], r15  # child 1 = right
+    mov r14, rax  # r14 = combined node (recursion already folded the tail right-associatively)
+    mov rdx, rbx  # rdx = cursor after the power
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the power (right-assoc: "2**3**2" is 2**(3**2))
+.Ppower_done:  # no power: r14 holds the atom, rbx the cursor
+    mov rax, r14  # rax = the atom node
+    mov rdx, rbx  # rdx = cursor (unchanged)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the atom
+.Ppower_fail:  # a sub-parse refused: rax = 0, rdx = offending token
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back up the chain with 0 (rdx untouched)
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back up the chain with 0 (rdx untouched)
 .Pmul:  # parse *, /, //, % chains at rdi (left-associative)
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
@@ -2213,7 +2302,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp qword ptr [rbx + 32], 4  # next token an OP too?
     jne .Pmul_star  # no: a plain star, safe to continue
     cmp qword ptr [rbx + 32 + 16], 1  # next single-byte?
-    jne .Pmul_star  # no: a plain star, safe to continue
+    jne .Pmul_ckwide  # no: maybe "**=" power-assign below
     mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
     cmp byte ptr [rax], 0x2a  # next a star too ("**" power)?
     je .Pmul_unsup  # yes: power is refused
@@ -2262,6 +2351,17 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     jmp .Pfail_unsup  # refuse with "unsupported"
+.Pmul_ckwide:  # next is a longer OP: "**=" power-assign spans "*" then "*="
+    cmp qword ptr [rbx + 32 + 16], 2  # next two-byte?
+    jne .Pmul_star  # no: a plain star, safe to continue
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp word ptr [rax], 0x3d2a  # "*=" times-assign (bytes 0x2a 0x3d)?
+    jne .Pmul_star  # no: a plain star, safe to continue
+    mov rax, [rbx + 24]  # rax = star text pointer
+    inc rax  # rax = where "*=" must start (adjacency)
+    cmp qword ptr [rbx + 32 + 24], rax  # adjacent "**="?
+    jne .Pmul_star  # no: spaced stars — multiply, then fail below like CPython
+    jmp .Pmul_done  # yes: stop the chain, the statement folds "**="
 .Pmul_fail:  # a sub-parse refused: rax = 0, rdx = offending token
     pop r15  # restore r15
     pop r14  # restore r14
@@ -6248,12 +6348,14 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_augassign]  # "(augassign" head
     call .Pemit_c  # write the head
     mov rax, [rbx + 8]  # rax = info word
-    shr rax, 32  # rax = aux id (1 +=, 2 -=, 3 *=)
+    shr rax, 32  # rax = aux id (1 +=, 2 -=, 3 *=, 4 **=)
     cmp rax, 1  # "+="?
     je .Ppr_aplus  # yes: spell " +"
     cmp rax, 2  # "-="?
     je .Ppr_aminus  # yes: spell " -"
-    jmp .Ppr_astar  # otherwise: spell " *"
+    cmp rax, 3  # "*="?
+    je .Ppr_astar  # yes: spell " *"
+    jmp .Ppr_apow  # otherwise: spell " **" (parser builds 1..4 only)
 .Ppr_aplus:  # spell " +"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
@@ -6270,6 +6372,12 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_star]  # "*" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_apow:  # spell " **"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_pow]  # "**" spelling
     call .Pemit_c  # write it
     jmp .Ppr_aug_kids  # share the children path
 .Ppr_aug_kids:  # target and value follow the operator
@@ -6426,7 +6534,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_binop]  # "(binop" head
     call .Pemit_c  # write the head
     mov rax, [rbx + 8]  # rax = info word
-    shr rax, 32  # rax = aux id (1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 11<< 12>>)
+    shr rax, 32  # rax = aux id (1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 10** 11<< 12>>)
     cmp rax, 1  # "+"?
     je .Ppr_bplus  # yes: spell " +"
     cmp rax, 2  # "-"?
@@ -6445,6 +6553,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_bcaret  # yes: spell " ^"
     cmp rax, 9  # "&"?
     je .Ppr_bamp  # yes: spell " &"
+    cmp rax, 10  # "**"?
+    je .Ppr_bpow  # yes: spell " **"
     cmp rax, 11  # "<<"?
     je .Ppr_bshl  # yes: spell " <<"
     cmp rax, 12  # ">>"?
@@ -6514,6 +6624,12 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_shr]  # ">>" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_binop_kids  # share the children path
+.Ppr_bpow:  # spell " **" (slice power)
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_pow]  # "**" spelling
     call .Pemit_c  # write it
     jmp .Ppr_binop_kids  # share the children path
 .Ppr_binop_kids:  # left and right follow the operator
@@ -7129,9 +7245,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pfail_bad  # refuse with "bad token"
 .Punary:  # parse an optional unary prefix at rdi: no frame, tail-calls
     cmp qword ptr [rdi], 4  # OP kind?
-    jne .Punary_notop  # no: maybe "not", else an atom
+    jne .Punary_notop  # no: maybe "not", else power
     cmp qword ptr [rdi + 16], 1  # single-byte operator?
-    jne .Patom  # no: an atom starts here
+    jne .Ppower  # no: power starts here
     mov rax, [rdi + 24]  # rax = operator text pointer
     mov al, [rax]  # al = the operator byte
     cmp al, 0x2d  # "-" minus?
@@ -7140,15 +7256,15 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Punary_unsup  # yes: unary plus is refused
     cmp al, 0x7e  # "~" invert?
     je .Punary_invert  # yes: slice-shifts inverts the operand
-    jmp .Patom  # anything else: an atom starts here
-.Punary_notop:  # not an operator: check "not", else an atom
+    jmp .Ppower  # anything else: power starts here
+.Punary_notop:  # not an operator: check "not", else power
     cmp qword ptr [rdi], 1  # NAME kind?
-    jne .Patom  # no: an atom starts here
+    jne .Ppower  # no: power starts here
     lea rsi, [rip + k_not]  # compare against "not"
     mov edx, 3  # three bytes
     call .Ptok_is  # rax = 1 for "not" (rdi survives: read-only)
     test eax, eax  # "not"?
-    jz .Patom  # no: an atom starts here
+    jz .Ppower  # no: power starts here
     jmp .Pnot  # yes: parse a "not" chain (tail-call, rdi intact)
 .Punary_minus:  # "-" at rdi: negate the operand, INT64_MIN spelled whole
     push rbp  # save rbp for the frame chain
@@ -7174,6 +7290,29 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     inc rsi  # past the reference digit
     dec ecx  # one fewer to check
     jnz .Pum_cmp  # check the next digit
+    # Power binds tighter than unary, so "-LIT ** e" negates the power:
+    # the literal is not directly under the minus, and a bare 2**63 is
+    # out of range — refuse it via the general path below, like the
+    # reference does, instead of spelling INT64_MIN here.
+    lea rax, [rbx + 64]  # rax = cursor after "-" and the 19 digits
+    cmp qword ptr [rax], 4  # OP kind?
+    jne .Pum_i64min  # no: genuinely INT64_MIN under unary minus
+    cmp qword ptr [rax + 16], 1  # single-byte operator?
+    jne .Pum_i64min  # no: genuinely INT64_MIN
+    mov rcx, [rax + 24]  # rcx = operator text pointer
+    cmp byte ptr [rcx], 0x2a  # "*" star?
+    jne .Pum_i64min  # no: genuinely INT64_MIN
+    inc rcx  # rcx = where the second star must start (adjacency)
+    cmp qword ptr [rax + 32], 4  # next token an OP too?
+    jne .Pum_i64min  # no: genuinely INT64_MIN
+    cmp qword ptr [rax + 32 + 16], 1  # next single-byte?
+    jne .Pum_i64min  # no: genuinely INT64_MIN
+    cmp qword ptr [rax + 32 + 24], rcx  # adjacent stars?
+    jne .Pum_i64min  # no: genuinely INT64_MIN
+    mov rcx, [rax + 32 + 24]  # rcx = next operator text pointer
+    cmp byte ptr [rcx], 0x2a  # second star ("**" power)?
+    je .Punary_rec  # yes: not INT64_MIN's spelling, refuse the literal below
+.Pum_i64min:  # the digits really are INT64_MIN under unary minus
     mov rdi, 15  # rdi = tag NUM for the INT64_MIN literal
     mov esi, [rax + 8]  # esi = INT line (low half of info)
     xor edx, edx  # rdx = aux 0 (no text length stored here: ch holds it)

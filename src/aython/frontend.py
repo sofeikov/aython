@@ -6,7 +6,7 @@ variable names in order of first appearance plus the function table.
 
 Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
 unpacking, or ``a[i]`` target, single target only), ``AugAssign``
-(``+=``/``-=``/``*=`` on a ``Name``), ``If``/``elif``/``else`` with any
+(``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
@@ -23,7 +23,7 @@ to nested ``for`` loops plus ``append``/setitem/``add``; generator
 expressions refused; every target is flat and shares the enclosing
 scope), ``f"..."`` strings with plain ``{expr}``
 interpolation over int/str/bool/None (no conversions or format specs),
-``BinOp`` (``+ - * / // %``; ``-`` on two sets is the difference,
+``BinOp`` (``+ - * / // % **``; ``-`` on two sets is the difference,
 ``|``/``&``/``^`` on two sets are union/intersection/symmetric difference
 and bitwise on two ints/bools; ``<<``/``>>`` shift two ints/bools),
 ``UnaryOp``
@@ -340,7 +340,9 @@ def _check_while(node: ast.While, variables: list[str], funcs: dict[str, list[st
 
 
 def _check_augassign(node: ast.AugAssign, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate an augmented assignment (``+=``/``-=``/``*=``).
+    """Validate an augmented assignment (``+=``/``-=``/``*=``/``**=``).
+
+    Args:
         node: The ``AugAssign`` node; target must be a ``Name``.
         variables: Ordered accumulator of variable names.
         funcs: Function table for validating the value expression.
@@ -349,7 +351,7 @@ def _check_augassign(node: ast.AugAssign, variables: list[str], funcs: dict[str,
     Raises:
         FrontendError: On other operators or non-name targets.
     """
-    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Pow)):
         raise _unsupported(f"augmented assignment {type(node.op).__name__}")
     if not isinstance(node.target, ast.Name):
         raise _unsupported("augmented assignment to non-name")
@@ -497,11 +499,18 @@ def _check_name_load(node: ast.Name, variables: list[str], scope: list[str] | No
 
 
 def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a binary operation (``+ - * / // %`` plus set ``| & ^`` and shifts).
+    """Validate a binary operation (``+ - * / // %`` plus power ``**``, set ``| & ^``, and shifts).
 
     True division (``/``) always yields a float, like CPython (``7 / 2``
     is ``3.5``); the runtime promotes mixed int/float operands and aborts
-    ``ZeroDivisionError`` on a zero divisor. Set ``-``/``|``/``&``/``^``
+    ``ZeroDivisionError`` on a zero divisor. Power (``**``) binds tighter
+    than unary and is right-associative (``-2**2`` is ``-4``); int bases
+    with non-negative int exponents stay ints (overflow aborts
+    ``OverflowError``), negative int exponents promote to float, and any
+    float side uses libc ``pow`` (zero to a negative power aborts
+    ``ZeroDivisionError``; a finite negative base with a fractional
+    exponent aborts ``ValueError`` where CPython yields a complex).
+    Set ``-``/``|``/``&``/``^``
     dispatch in the runtime (bitwise on two ints/bools, ``TypeError``
     on other mixes, like CPython). Shifts (``<<``/``>>``) take two
     ints/bools with CPython precedence (tighter than ``&``, looser than
@@ -515,9 +524,9 @@ def _check_binop(node: ast.BinOp, variables: list[str], funcs: dict[str, list[st
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On power or other operators.
+        FrontendError: On power, shifts, or other operators.
     """
-    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BitOr, ast.BitAnd, ast.BitXor, ast.LShift, ast.RShift)):
+    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.BitOr, ast.BitAnd, ast.BitXor, ast.LShift, ast.RShift)):
         raise _unsupported(f"binary operator {type(node.op).__name__}")
     check_expr(node.left, variables, funcs, scope)
     check_expr(node.right, variables, funcs, scope)

@@ -66,7 +66,7 @@ Node layout (bump-allocated, 8-byte aligned): `+0` tag id,
 `+8` info word (high 32 = aux op id or leaf text length, low 32 =
 source line), `+16` child count, `+24` child pointers. Expression
 levels mirror CPython precedence (`or`/`and`/`not`/comparison/`|`/
-`^`/`&`/shift/add/mul/unary/postfix); floats reassemble from adjacent
+`^`/`&`/shift/add/mul/unary/power/postfix (power right-associative, tighter than unary)); floats reassemble from adjacent
 `INT`/`OP(.)`/`NAME`
 tokens by pointer arithmetic (`1e-300` is four tokens); f-string
 fields re-tokenize inline from the same file image. Errors keep the
@@ -87,7 +87,14 @@ matches the frontend where both refuse (`unsupported`), with the
 offending construct's line: `else`/`finally` clauses report their
 keyword line, `except` handlers report the `except` line, and a second
 `for` in a comprehension reports `unsupported` at its `for` (the
-generic junk path stays `bad token`).
+generic junk path stays `bad token`). Power landed after slice 3 with
+the same treatment: a right-associative `power` level between `unary`
+and `postfix` (so `-2**2` is `-4` while `(-2)**2` is `4`), spelling
+`(binop ** ...)` with aux id 10 and `(augassign ** ...)` with aug aux
+id 4. The tokenizer never fuses stars, so `**` is two adjacent
+single-`*` `OP` tokens and `**=` is `*` plus an adjacent two-byte `*=`;
+`2 * * 3` stays two multiplies (refused, like CPython) because the
+second star must start where the first ends.
 
 ## Conventions (track-wide)
 
