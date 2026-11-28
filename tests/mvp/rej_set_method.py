@@ -1,3 +1,3 @@
-# mvp: reject:method clear
+# mvp: reject:method frobnicate
 s = {1}
-s.clear()
+s.frobnicate()
