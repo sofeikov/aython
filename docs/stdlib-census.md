@@ -94,6 +94,14 @@ blocker dissolved into missing-module/dotted/in-function walls.
 No new heap object kinds; bare module names and global subscript
 stores in functions are refused at compile time (the latter closed
 a runtime-abort hole the imports slice exposed).
+
+## 2026-11-28: cross-module classes (+0, floor holds 25)
+
+`from m import C` and `m.C(...)` work across modules (flattened
+`m__C__method`, same dict-instance model, same no-new-heap-kind
+guarantee). Accepted stays 25/637 (3.9%): the `class definition in
+imported module` wall (45) dissolved into the usual missing-module,
+dotted, and in-function blockers.
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
