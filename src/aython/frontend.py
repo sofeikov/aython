@@ -908,29 +908,32 @@ def _check_boolop(node: ast.BoolOp, variables: list[str], funcs: dict[str, list[
 
 
 def _check_compare(node: ast.Compare, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a comparison (exactly one operator).
+    """Validate a comparison, single or chained.
 
     Ordering, equality, identity (``is``/``is not``, a pointer compare),
     and membership (``in``/``not in`` over lists, tuples, strings, dicts,
-    and ranges) are admitted.
+    and ranges) are admitted, with any mix of operators across the legs.
+    A chain evaluates left to right with each middle operand evaluated
+    exactly once and lazy ``and`` between the legs.
 
     Args:
-        node: The ``Compare`` node; chained comparisons are rejected
-            because each leg would need its own branch-free lowering.
+        node: The ``Compare`` node with one or more operators.
         funcs: Function table for validating the operands.
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On chained comparisons or other operators.
+        FrontendError: On unsupported operators.
     """
-    if len(node.ops) != 1 or len(node.comparators) != 1:
-        raise _unsupported("chained comparison")
-    if not isinstance(
-        node.ops[0], (ast.Lt, ast.LtE, ast.Eq, ast.NotEq, ast.Gt, ast.GtE, ast.Is, ast.IsNot, ast.In, ast.NotIn)
-    ):
-        raise _unsupported(f"comparison {type(node.ops[0]).__name__}")
+    if len(node.ops) < 1 or len(node.comparators) != len(node.ops):
+        raise _unsupported("comparison arity (one comparator per operator)")
+    for op in node.ops:
+        if not isinstance(
+            op, (ast.Lt, ast.LtE, ast.Eq, ast.NotEq, ast.Gt, ast.GtE, ast.Is, ast.IsNot, ast.In, ast.NotIn)
+        ):
+            raise _unsupported(f"comparison {type(op).__name__}")
     check_expr(node.left, variables, funcs, scope)
-    check_expr(node.comparators[0], variables, funcs, scope)
+    for comparator in node.comparators:
+        check_expr(comparator, variables, funcs, scope)
 
 
 def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:

@@ -79,6 +79,8 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (name <id>)  (bool True|False)  (none)
     (binop <op> <l> <r>)  (unary <op> <x>)  (boolop and|or <v> ...)
     (cmp <op> <l> <r>)    op: < <= == != > >= is is-not in not-in
+    (cmp-chain <op> ... <v> ...)   two or more ops, one more operand
+        than ops (e.g. ``(cmp-chain < <= (name a) (num 1) (name b))``)
     (call <callee> <args>)  callee: (name f) | (attr <recv> <meth>)
     (kw (name <k>) <v>)  (star <expr>)  (dstar <expr>)
     (list ...)  (tuple ...)  (dict (pair <k> <v>) ...)
@@ -1150,24 +1152,34 @@ class _Dumper:
         return f"(unary - {self.expr(operand)})"
 
     def _compare(self, node: ast.Compare) -> str:
-        """Render a single comparison.
+        """Render a single comparison or a chained comparison.
+
+        A single operator spells ``(cmp <op> <l> <r>)`` exactly as
+        before; two or more operators spell
+        ``(cmp-chain <op> ... <v> ...)`` with one more operand than
+        operators, in source order.
 
         Args:
-            node: The ``Compare`` node with exactly one operator.
+            node: The ``Compare`` node with one or more operators.
 
         Returns:
-            The ``(cmp ...)`` sexp.
+            The ``(cmp ...)`` or ``(cmp-chain ...)`` sexp.
 
         Raises:
-            SexpError: On chained comparisons or other operators.
+            SexpError: On unsupported operators.
         """
         line = node.lineno
-        if len(node.ops) != 1 or len(node.comparators) != 1:
+        for op in node.ops:
+            if type(op) not in CMP_SPELLING:
+                raise _unsupported(line)
+        if len(node.ops) == 1 and len(node.comparators) == 1:
+            op = CMP_SPELLING[type(node.ops[0])]
+            return f"(cmp {op} {self.expr(node.left)} {self.expr(node.comparators[0])})"
+        if len(node.ops) < 2 or len(node.comparators) != len(node.ops):
             raise _unsupported(line)
-        if type(node.ops[0]) not in CMP_SPELLING:
-            raise _unsupported(line)
-        op = CMP_SPELLING[type(node.ops[0])]
-        return f"(cmp {op} {self.expr(node.left)} {self.expr(node.comparators[0])})"
+        ops = " ".join(CMP_SPELLING[type(op)] for op in node.ops)
+        operands = " ".join([self.expr(node.left)] + [self.expr(comp) for comp in node.comparators])
+        return f"(cmp-chain {ops} {operands})"
 
     def _subscript(self, node: ast.Subscript, store: bool) -> str:
         """Render a subscript read or store target.
