@@ -2500,7 +2500,19 @@ class _ImportScope:
 
         The first import of a module emits its statements; later imports
         of the same module only record the alias (CPython's module
-        cache). A dotted ``import a.b`` without ``as`` binds the top
+        cache). A plain self-import (``import m`` inside ``m.py`` itself,
+        canonical module name equal to the importing module) is a no-op:
+        CPython finds the partially-initialized module in ``sys.modules``
+        and emits nothing new, so the load and expand are skipped and
+        only the alias binds. The guard excludes the ``__main__`` entry
+        scope only (an entry importing ``__main__`` by name keeps
+        today's circular refusal); an entry importing its own basename
+        still executes the file twice, like CPython — the entry's import
+        loads a fresh copy of the file, and only that copy's inner
+        self-import is the no-op. Method-bearing classes under an
+        entry-self-import refuse as duplicates (each copy registers the
+        same short names); plain defs and variables re-expand cleanly.
+        A dotted ``import a.b`` without ``as`` binds the top
         component (``a``, like CPython) so chained ``a.b.attr`` reads
         resolve to the leaf; with ``as`` the local binds the leaf
         directly. The statement itself emits nothing: module names are
@@ -2528,6 +2540,25 @@ class _ImportScope:
                 local = alias.asname
             else:
                 local = modname.split(".")[0]
+            if modname == self.modname and self.modname != ENTRY_MODULE:
+                # Self-import no-op: the module is already on the
+                # expansion stack (its own body is being rewritten),
+                # matching CPython's partially-initialized
+                # ``sys.modules`` hit, so skip load/expand and bind
+                # the alias only. An entry importing its own basename
+                # reaches here only inside the freshly loaded copy,
+                # which executes a second time exactly like CPython.
+                # ``from``-self-imports keep their circular refusal
+                # (the copy could read a not-yet-assigned slot).
+                self.func_alias.pop(local, None)
+                self.class_alias.pop(local, None)
+                if alias.asname is not None:
+                    self.mod_alias[local] = modname
+                elif "." in modname:
+                    self.mod_alias[local] = local
+                else:
+                    self.mod_alias[local] = modname
+                continue
             if self.job.on_stack(modname):
                 raise _unsupported(f"import statement: circular import ({self.job.cycle_chain(modname)})")
             self.job.load_module(modname, self.job.base_dir(), self.job.importer_label(self.modname))
