@@ -189,6 +189,18 @@ bearing classes refuse as duplicates there). Accepted stays 25/637
 (3.9%): the self-circular walls in `abc.py`, `simple.py`, and
 `subprocess.py` dissolved to missing-module walls (star self-imports
 in `compression/*` stay refused).
+
+## 2026-11-30: class-level constant values + class-body pass (+0, floor holds 25)
+
+Class bodies admit bare `pass` (skipped, class-only) and `NAME =
+const` / `NAME: T = const` with int/float/str/bool/None or tuples
+thereof; construction pre-populates the instance dict base-first
+(subclass wins) before `__init__` runs. Mutable/call values,
+value-method collisions, and builtin-vocab names refuse. Accepted
+stays 25/637 (3.9%): the 4-file `class body` wall dissolved to its
+correct remainders (`NodeFilter` → raise-kind, `keymap` → globals,
+`textwrap` stays on computed values, `ann_module8` stays on nested
+classes).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
