@@ -176,6 +176,10 @@ print_depth:  # nesting depth guard for printing
     .skip 8  # reserve 8 bytes for print depth
 eq_depth:  # nesting depth guard for equality (obj_eq, shared with in/subset paths)
     .skip 8  # reserve 8 bytes for eq depth
+repr_depth:  # live entries in the repr cycle stack below (reset on unwind, like print_depth)
+    .skip 8  # reserve 8 bytes for repr cycle depth
+repr_seen:  # container identities on the current repr() path (cycle markers [...]/ (...)/{...})
+    .skip 4096  # reserve 512 qwords; overflow aborts RecursionError (defensive, unpinned)
 exc_depth:  # active try-handler count (0 means uncaught aborts exit)
     .skip 8  # reserve 8 bytes for handler depth
 exc_kind:  # kind id of the in-flight exception (1..11, see below)
@@ -244,8 +248,6 @@ ch_comma:  # comma plus space separator
     .ascii ", "  # separator between list elements
 ch_colon:  # colon plus space separator for dict entries
     .ascii ": "  # exact bytes between a dict key and its value
-ch_squote:  # single quote for repr() of strings
-    .ascii "'"  # exact byte wrapping a repr string
 ch_obrace:  # single open brace char
     .ascii "{"  # dict opening brace
 ch_cbrace:  # single close brace char
@@ -262,6 +264,16 @@ ch_nl:  # single newline char
     .ascii "\n"  # terminator printed after print() args
 str_int64min:  # literal for most negative int64
     .ascii "-9223372036854775808"  # INT64_MIN cannot be negated, spelled once here
+mark_list_cycle:  # spelling of a recursive list inside repr (CPython's [...] marker)
+    .ascii "[...]"  # five bytes, boxed by str_new in repr_container
+mark_tuple_cycle:  # spelling of a recursive tuple inside repr (CPython's (...) marker)
+    .ascii "(...)"  # five bytes, boxed by str_new in repr_container
+mark_dict_cycle:  # spelling of a recursive dict or set inside repr (CPython's {...} marker)
+    .ascii "{...}"  # five bytes, boxed by str_new in repr_container
+ch_dquote:  # single double-quote char for repr quote choice
+    .ascii "\""  # exact byte wrapping a repr string that holds a single quote but no double quote
+word_range_open:  # constructor head for repr of ranges
+    .ascii "range("  # six bytes; int spellings and the tail append after it
 
 # ----------------------------------------------------------------- text
 .section .text  # executable code section follows
@@ -397,6 +409,7 @@ exc_check:  # rax = kind id: unwind to a handler, or exit when none
     mov [rip + exc_kind], rax  # remember the kind for handler dispatch
     mov qword ptr [rip + eq_depth], 0  # unwinding discards in-flight equality nesting: reset the guard
     mov qword ptr [rip + print_depth], 0  # same for printing: no live nesting survives a handler jump
+    mov qword ptr [rip + repr_depth], 0  # same for repr cycle stack: stale identities must never fake a cycle
     mov rcx, [rip + exc_depth]  # rcx = count before popping
     dec rcx  # rcx = index of the top entry
     mov [rip + exc_depth], rcx  # pop it before restoring (reentry-safe)
@@ -6875,8 +6888,9 @@ po_ret:  # common exit
     ret  # return to caller
 
 # ---- print_repr: CPython repr() spelling, used inside containers --------
-# Same values as print_obj, except strings print single-quoted with
-# backslash escapes (like CPython repr). Containers nest in repr mode.
+# Same values as print_obj, except strings print quoted with CPython's
+# quote choice and backslash escapes (like CPython repr). Containers nest
+# in repr mode.
 .p2align 4  # align code to 16 bytes for fast fetch
 .globl print_repr  # export repr printer (containers call it for elements)
 .type print_repr, @function  # mark symbol as a function for the linker
@@ -7193,10 +7207,13 @@ print_range_close:  # argument list complete
     pop rbp  # restore caller frame pointer
     ret  # return to caller
 
-# ---- print_quoted: one str in '...' with backslash escapes ----------------
-# CPython repr rules for ASCII: backslash and quote double up with a
-# backslash, \n \r \t use letter escapes, other bytes below 32 or at/over
-# 127 use \xNN, everything else prints bare. Single quotes always wrap.
+# ---- print_quoted: one str in quotes with backslash escapes ----------------
+# CPython repr rules for ASCII, shared with repr_quoted_new: a string
+# holding a single quote but no double quote wraps in double quotes,
+# everything else wraps in single quotes. Backslash and the wrapping
+# quote double up with a backslash, \n \r \t use letter escapes, other
+# bytes below 32 or at/over 127 use \xNN, everything else prints bare
+# (the non-wrapping quote included).
 print_quoted:  # rdi = borrowed str
     push rbp  # save caller frame pointer
     mov rbp, rsp  # start our stack frame anchor
@@ -7209,18 +7226,43 @@ print_quoted:  # rdi = borrowed str
     mov rbx, rdi  # rbx keeps borrowed str
     mov r12, [rbx + 24]  # r12 = string data pointer
     mov r13, [rbx + 16]  # r13 = byte length
-    xor r14d, r14d  # r14d zeroes byte index i
+    xor r15d, r15d  # r15d = quote flags (bit 0: holds ', bit 1: holds ")
+    xor ecx, ecx  # ecx zeroes the scan index (no calls in the scan)
+print_quoted_scan:  # one byte per trip, recording which quotes occur
+    cmp rcx, r13  # check index against length
+    jae print_quoted_chose  # done when every byte is seen
+    mov al, [r12 + rcx]  # al loads source byte i
+    cmp al, 39  # single quote?
+    jne print_quoted_not_sq  # skip the flag when different
+    or r15d, 1  # record the single quote
+print_quoted_not_sq:  # check the double quote next
+    cmp al, 34  # double quote?
+    jne print_quoted_not_dq  # skip the flag when different
+    or r15d, 2  # record the double quote
+print_quoted_not_dq:  # advance to the next byte
+    inc rcx  # advance scan index
+    jmp print_quoted_scan  # check the next byte
+print_quoted_chose:  # pick the wrapping quote from the flags
+    cmp r15d, 1  # holds ' but no "?
+    jne print_quoted_single  # anything else keeps single quotes
+    mov r15b, 34  # holds ' but no ": wrap in double quotes, like CPython
+    jmp print_quoted_have  # quote chosen
+print_quoted_single:  # default wrapping quote
+    mov r15b, 39  # single quotes (a fresh byte write: no flag bits survive)
+print_quoted_have:  # r15b = wrapping quote byte
+    mov byte ptr [rsp], r15b  # scratch byte 0 = the opening quote
     mov rdi, 1  # stdout fd
-    lea rsi, [rip + ch_squote]  # point at opening quote
+    mov rsi, rsp  # point at scratch byte
     mov rdx, 1  # one byte
-    call write_all  # write '
+    call write_all  # write the opening quote
+    xor r14d, r14d  # r14d zeroes byte index i
 print_quoted_loop:  # one output chunk per input byte
     cmp r14, r13  # check byte index against length
     jae print_quoted_end  # done when all bytes spelled
     mov al, [r12 + r14]  # al loads source byte i
     cmp al, 92  # backslash?
     je print_quoted_bs  # double it
-    cmp al, 39  # single quote?
+    cmp al, r15b  # wrapping quote? (the other quote spells bare)
     je print_quoted_sq  # backslash it
     cmp al, 10  # newline?
     je print_quoted_nl  # letter escape
@@ -7241,8 +7283,9 @@ print_quoted_loop:  # one output chunk per input byte
 print_quoted_bs:  # backslash doubles to two backslashes
     mov word ptr [rsp], 0x5c5c  # scratch = "\\" (little-endian pair)
     jmp print_quoted_two  # write both scratch bytes
-print_quoted_sq:  # quote gains a backslash: \'
-    mov word ptr [rsp], 0x275c  # scratch = "\'" (little-endian pair)
+print_quoted_sq:  # wrapping quote gains a backslash
+    mov byte ptr [rsp], 92  # scratch[0] = backslash
+    mov byte ptr [rsp + 1], r15b  # scratch[1] = the wrapping quote
     jmp print_quoted_two  # write both scratch bytes
 print_quoted_nl:  # newline spells as backslash-n
     mov word ptr [rsp], 0x6e5c  # scratch = "\n" letters
@@ -7290,10 +7333,11 @@ print_quoted_next:  # advance to the next source byte
     inc r14  # advance byte index
     jmp print_quoted_loop  # spell the next byte
 print_quoted_end:  # all bytes spelled: close the quote
+    mov byte ptr [rsp], r15b  # scratch byte 0 = the closing quote
     mov rdi, 1  # stdout fd
-    lea rsi, [rip + ch_squote]  # point at closing quote
+    mov rsi, rsp  # point at scratch byte
     mov rdx, 1  # one byte
-    call write_all  # write '
+    call write_all  # write the closing quote
     add rsp, 16  # drop the scratch buffer
     pop r15  # restore r15
     pop r14  # restore r14
@@ -7302,6 +7346,877 @@ print_quoted_end:  # all bytes spelled: close the quote
     pop rbx  # restore rbx
     pop rbp  # restore caller frame pointer
     ret  # return to caller
+
+# ---- repr_of: CPython repr() as a new owned str ---------------------------------
+# Input: rdi = borrowed object. Output: rax = new owned str spelling it.
+# Scalars spell exactly like printing (ints decimal incl. INT64_MIN, floats
+# shortest round-trip via ryu_d2d plus format_float, True/False/None by
+# word), except strings, which print bare but quote here with CPython's
+# quote choice: a string holding a single quote but no double quote wraps
+# in double quotes, everything else wraps in single quotes; backslash and
+# the wrapping quote double up with a backslash, tab/newline/carriage
+# return use letter escapes, and every other byte below 32 or at/above 127
+# uses lowercase \xNN (other letter escapes like \a never appear, like
+# CPython). Lists, tuples, dicts, and sets recurse with CPython
+# separators (`[1, 2]`, `(1,)` with its trailing comma, `()`, `{'k': 1}`,
+# non-empty sets in table order like printing, empty set as `set()`),
+# ranges spell their constructor (`range(0, 3)`, step only when not 1),
+# and class instances — plain dicts sharing the dict tag — spell their
+# namespace exactly like printing (no __repr__ lookup exists: instances
+# carry no class tag, so defining __repr__ stays allowed-but-never-called).
+# Reference cycles terminate like CPython: a container already on the
+# current repr path spells `[...]`, `(...)`, or `{...}` instead of
+# recursing, tracked in a 512-entry identity stack (overflow aborts
+# RecursionError defensively; exc_check resets the depth on unwind so a
+# caught failure never fakes a later cycle). Ownership follows the house
+# rule: the input is borrowed, every helper below returns a new owned str
+# built with str_new/str_from_buf/str_concat (byte buffers leak by design,
+# headers recycle), and append helpers consume the accumulator they extend.
+# Bool checks run by singleton identity before the int tag, mirroring the
+# isinstance bool/int asymmetry (the only bool objects are the singletons).
+.equ REPR_SEEN_MAX, 512  # cycle-stack slots (4096 bytes of bss above)
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl repr_of  # export repr builtin for generated code
+.type repr_of, @function  # mark symbol as a function for the linker
+repr_of:  # entry: rdi holds borrowed object pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # keep object in callee-saved rbx
+    lea rcx, [rip + aython_none]  # load immortal None address
+    cmp rbx, rcx  # identity check before type dispatch
+    je repr_scalar  # None spells the same either way
+    lea rcx, [rip + aython_true]  # load immortal True address
+    cmp rbx, rcx  # identity check for True (before the int tag below)
+    je repr_scalar  # True spells the same either way
+    lea rcx, [rip + aython_false]  # load immortal False address
+    cmp rbx, rcx  # identity check for False (before the int tag below)
+    je repr_scalar  # False spells the same either way
+    mov rax, [rbx + 8]  # load ob_type at offset 8
+    lea rcx, [rip + type_int]  # int type marker address
+    cmp rax, rcx  # is it an int box
+    je repr_scalar  # ints spell the same either way
+    lea rcx, [rip + type_float]  # float type marker address
+    cmp rax, rcx  # is it a float box
+    je repr_float  # floats spell the same either way
+    lea rcx, [rip + type_str]  # str type marker address
+    cmp rax, rcx  # is it a str box
+    je repr_str  # strings print QUOTED in repr mode
+    lea rcx, [rip + type_list]  # list type marker address
+    cmp rax, rcx  # is it a list box
+    je repr_cont  # lists recurse with cycle markers
+    lea rcx, [rip + type_tuple]  # tuple type marker address
+    cmp rax, rcx  # is it a tuple box
+    je repr_cont  # tuples recurse with cycle markers
+    lea rcx, [rip + type_dict]  # dict type marker address
+    cmp rax, rcx  # is it a dict box (or a class instance: same tag)
+    je repr_cont  # dicts recurse with cycle markers
+    lea rcx, [rip + type_set]  # set type marker address
+    cmp rax, rcx  # is it a set box
+    je repr_cont  # sets recurse with cycle markers
+    lea rcx, [rip + type_range]  # range type marker address
+    cmp rax, rcx  # is it a range box
+    je repr_range  # ranges spell their constructor
+    jmp abort_type  # defensive: every tag above is covered
+repr_scalar:  # None/True/False/int path (str() and repr() agree here)
+    mov rdi, rbx  # arg = borrowed scalar (helper borrows it)
+    call str_of_value  # rax = new owned word/decimal spelling
+    jmp repr_ret  # join the exit
+repr_float:  # float path (same shortest-round-trip bytes as printing)
+    mov rdi, rbx  # arg = borrowed float (helper borrows it)
+    call repr_float_new  # rax = new owned float spelling
+    jmp repr_ret  # join the exit
+repr_str:  # quoted str path with CPython quote choice
+    mov rdi, rbx  # arg = borrowed str (helper borrows it)
+    call repr_quoted_new  # rax = new owned quoted spelling
+    jmp repr_ret  # join the exit
+repr_range:  # range path (constructor spelling, like printing)
+    mov rdi, rbx  # arg = borrowed range (helper borrows it)
+    call repr_range_new  # rax = new owned range(...) spelling
+    jmp repr_ret  # join the exit
+repr_cont:  # container path (recursive spelling with cycle markers)
+    mov rdi, rbx  # arg = borrowed container (helper borrows it)
+    call repr_container  # rax = new owned recursive spelling
+repr_ret:  # common exit
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- internal: repr_append_cstr -------------------------------------------
+# Inputs: rdi = owned acc (CONSUMED), rsi = const bytes, rdx = const len.
+# Output: rax = new owned acc with the const bytes appended. The const is
+# borrowed; the old acc is released inside, so callers just re-park rax.
+repr_append_cstr:  # entry: owned acc plus borrowed const run
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps owned acc (consumed below)
+    mov r12, rsi  # r12 keeps const pointer across the box call
+    mov r13, rdx  # r13 keeps const length across the box call
+    mov rdi, r12  # arg1 = const bytes (str_new copies them)
+    mov rsi, r13  # arg2 = const length
+    call str_new  # rax = new owned const spelling
+    mov r14, rax  # r14 keeps owned const spelling
+    mov rdi, rbx  # arg1 = acc (str_concat borrows it)
+    mov rsi, r14  # arg2 = const spelling (str_concat borrows it)
+    call str_concat  # rax = new owned extended acc
+    mov r15, rax  # r15 keeps new acc across the cleanup calls
+    mov rdi, rbx  # arg = old owned acc
+    call aython_decref  # release it (the new acc keeps its own copy)
+    mov rdi, r14  # arg = owned const spelling
+    call aython_decref  # release it (same reason)
+    mov rax, r15  # rax = new owned acc for our caller
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned acc in rax
+
+# ---- internal: repr_append_repr -------------------------------------------
+# Inputs: rdi = owned acc (CONSUMED), rsi = borrowed element.
+# Output: rax = new owned acc with repr(element) appended. The element is
+# borrowed (repr_of never consumes); the old acc is released inside.
+repr_append_repr:  # entry: owned acc plus borrowed element
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps owned acc (consumed below)
+    mov r12, rsi  # r12 keeps borrowed element across the spell call
+    mov rdi, r12  # arg = borrowed element (repr_of borrows it)
+    call repr_of  # rax = new owned element spelling (may recurse)
+    mov r14, rax  # r14 keeps owned element spelling
+    mov rdi, rbx  # arg1 = acc (str_concat borrows it)
+    mov rsi, r14  # arg2 = element spelling (str_concat borrows it)
+    call str_concat  # rax = new owned extended acc
+    mov r15, rax  # r15 keeps new acc across the cleanup calls
+    mov rdi, rbx  # arg = old owned acc
+    call aython_decref  # release it (the new acc keeps its own copy)
+    mov rdi, r14  # arg = owned element spelling
+    call aython_decref  # release it (same reason)
+    mov rax, r15  # rax = new owned acc for our caller
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned acc in rax
+
+# ---- internal: repr_append_int --------------------------------------------
+# Inputs: rdi = owned acc (CONSUMED), rsi = raw i64 value.
+# Output: rax = new owned acc with the decimal spelling appended. Boxes
+# through int_new plus str_of_value, so INT64_MIN and zero match print.
+repr_append_int:  # entry: owned acc plus raw integer value
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps owned acc (consumed below)
+    mov r12, rsi  # r12 keeps raw value across the box call
+    mov rdi, r12  # arg = raw value
+    call int_new  # rax = new owned int box (immortal when small, still safe to release)
+    mov r14, rax  # r14 keeps owned int box
+    mov rdi, r14  # arg = borrowed box (str_of_value borrows it)
+    call str_of_value  # rax = new owned decimal spelling
+    mov r15, rax  # r15 keeps owned decimal spelling
+    mov rdi, rbx  # arg1 = acc (str_concat borrows it)
+    mov rsi, r15  # arg2 = decimal spelling (str_concat borrows it)
+    call str_concat  # rax = new owned extended acc
+    mov rbx, rax  # rbx keeps new acc across the cleanup calls
+    mov rdi, r14  # arg = owned int box
+    call aython_decref  # release it (no-op on immortal small ints)
+    mov rdi, r15  # arg = owned decimal spelling
+    call aython_decref  # release it (the new acc keeps its own copy)
+    mov rax, rbx  # rax = new owned acc for our caller
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned acc in rax
+
+# ---- internal: repr_container ----------------------------------------------
+# Input: rdi = borrowed list/tuple/dict/set. Output: rax = new owned str.
+# Pushes the container on the repr identity stack (spelling the CPython
+# cycle marker when it is already there), dispatches to the per-tag
+# builder, then pops. The per-tag loops borrow every element; builders
+# own every intermediate they make.
+repr_container:  # entry: rdi holds borrowed container pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed container
+    mov r12, [rbx + 8]  # r12 keeps the tag (decides marker plus builder)
+    mov r13, [rip + repr_depth]  # r13 = live stack entries
+    lea r15, [rip + repr_seen]  # r15 = stack base (rip+index is illegal)
+    xor r14d, r14d  # r14d zeroes the scan index
+repr_scan:  # walk the live stack looking for this identity
+    cmp r14, r13  # check index against live count
+    jae repr_nocycle  # miss: push and build below
+    mov rax, [r15 + r14*8]  # rax = stacked identity at index
+    cmp rax, rbx  # same object?
+    je repr_cycle  # hit: spell the CPython marker, no recursion
+    inc r14  # advance to the next stacked identity
+    jmp repr_scan  # check the next slot
+repr_nocycle:  # container not on the path: push it and build
+    cmp r13, REPR_SEEN_MAX  # room for one more?
+    jae abort_recursion  # full: defensive RecursionError, like the print cap
+    mov [r15 + r13*8], rbx  # stack[depth] = this identity
+    inc qword ptr [rip + repr_depth]  # one more live entry
+    lea rcx, [rip + type_list]  # list tag?
+    cmp r12, rcx  # compare saved tag against list
+    je repr_do_list  # build the bracketed spelling
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp r12, rcx  # compare saved tag against tuple
+    je repr_do_tuple  # build the parenthesized spelling
+    lea rcx, [rip + type_dict]  # dict tag (instances share it)?
+    cmp r12, rcx  # compare saved tag against dict
+    je repr_do_dict  # build the braced spelling
+    mov rdi, rbx  # only the set tag is left: arg = borrowed set
+    call repr_build_set  # rax = new owned set spelling
+    jmp repr_popped  # pop the stack and exit
+repr_do_list:  # list builder dispatch
+    mov rdi, rbx  # arg = borrowed list (builder borrows it)
+    call repr_build_list  # rax = new owned list spelling
+    jmp repr_popped  # pop the stack and exit
+repr_do_tuple:  # tuple builder dispatch
+    mov rdi, rbx  # arg = borrowed tuple (builder borrows it)
+    call repr_build_tuple  # rax = new owned tuple spelling
+    jmp repr_popped  # pop the stack and exit
+repr_do_dict:  # dict builder dispatch (instances spell the same way)
+    mov rdi, rbx  # arg = borrowed dict (builder borrows it)
+    call repr_build_dict  # rax = new owned dict spelling
+repr_popped:  # builders return here with the owned spelling in rax
+    mov rbx, rax  # rbx keeps owned spelling across the pop
+    dec qword ptr [rip + repr_depth]  # forget this identity
+    mov rax, rbx  # rax = owned spelling for our caller
+    jmp repr_cont_ret  # join the exit
+repr_cycle:  # container already on the path: spell the CPython marker
+    lea rcx, [rip + type_list]  # list tag?
+    cmp r12, rcx  # compare saved tag against list
+    je repr_cyc_list  # lists mark [...]
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp r12, rcx  # compare saved tag against tuple
+    je repr_cyc_tuple  # tuples mark (...)
+    lea rdi, [rip + mark_dict_cycle]  # dicts and sets mark {...}
+    mov rsi, 5  # marker is five bytes
+    call str_new  # rax = new owned marker spelling
+    jmp repr_cont_ret  # join the exit (no push happened, no pop needed)
+repr_cyc_list:  # recursive list marks [...]
+    lea rdi, [rip + mark_list_cycle]  # point at [...] bytes
+    mov rsi, 5  # marker is five bytes
+    call str_new  # rax = new owned marker spelling
+    jmp repr_cont_ret  # join the exit
+repr_cyc_tuple:  # recursive tuple marks (...)
+    lea rdi, [rip + mark_tuple_cycle]  # point at (...) bytes
+    mov rsi, 5  # marker is five bytes
+    call str_new  # rax = new owned marker spelling
+repr_cont_ret:  # common exit
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- internal: repr_build_list ----------------------------------------------
+# Input: rdi = borrowed list (already on the repr stack). Output: rax =
+# new owned `[...]` spelling, elements in repr mode with `, ` separators.
+repr_build_list:  # entry: rdi holds borrowed list pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed list
+    mov r12, [rbx + 16]  # r12 = ob_len list length
+    mov r13, [rbx + 32]  # r13 = ob_items element pointer array
+    lea rdi, [rip + ch_obrack]  # point at open bracket
+    mov rsi, 1  # one byte
+    call str_new  # rax = new owned "[" accumulator
+    mov r14, rax  # r14 keeps owned acc (consumed by appends)
+    xor r15d, r15d  # r15d zeroes element index i
+repr_list_loop:  # one element per trip
+    cmp r15, r12  # check index against length
+    jae repr_list_end  # done when every element is spelled
+    test r15, r15  # check if first element
+    jz repr_list_no_sep  # no separator before element 0
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_comma]  # arg2 = comma-space bytes
+    mov rdx, 2  # two bytes
+    call repr_append_cstr  # rax = acc plus separator
+    mov r14, rax  # re-park the owned acc
+repr_list_no_sep:  # spell one element in repr mode
+    mov rsi, [r13 + r15*8]  # arg2 = borrowed element items[i]
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    call repr_append_repr  # rax = acc plus element spelling
+    mov r14, rax  # re-park the owned acc
+    inc r15  # advance to the next index
+    jmp repr_list_loop  # spell the next element
+repr_list_end:  # list tail
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_cbrack]  # arg2 = close bracket bytes
+    mov rdx, 1  # one byte
+    call repr_append_cstr  # rax = final owned "[...]" spelling
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return final owned spelling in rax
+
+# ---- internal: repr_build_tuple ----------------------------------------------
+# Input: rdi = borrowed tuple (already on the repr stack). Output: rax =
+# new owned `(...)` spelling: `()` when empty, `(x,)` for one element
+# with CPython's trailing comma, `(x, y)` otherwise.
+repr_build_tuple:  # entry: rdi holds borrowed tuple pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed tuple
+    mov r12, [rbx + 16]  # r12 = ob_len tuple length
+    mov r13, [rbx + 32]  # r13 = ob_items element pointer array
+    lea rdi, [rip + ch_oparen]  # point at open parenthesis
+    mov rsi, 1  # one byte
+    call str_new  # rax = new owned "(" accumulator
+    mov r14, rax  # r14 keeps owned acc (consumed by appends)
+    xor r15d, r15d  # r15d zeroes element index i
+repr_tuple_loop:  # one element per trip
+    cmp r15, r12  # check index against length
+    jae repr_tuple_end  # done when every element is spelled
+    test r15, r15  # check if first element
+    jz repr_tuple_no_sep  # no separator before element 0
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_comma]  # arg2 = comma-space bytes
+    mov rdx, 2  # two bytes
+    call repr_append_cstr  # rax = acc plus separator
+    mov r14, rax  # re-park the owned acc
+repr_tuple_no_sep:  # spell one element in repr mode
+    mov rsi, [r13 + r15*8]  # arg2 = borrowed element items[i]
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    call repr_append_repr  # rax = acc plus element spelling
+    mov r14, rax  # re-park the owned acc
+    inc r15  # advance to the next index
+    jmp repr_tuple_loop  # spell the next element
+repr_tuple_end:  # tuple tail: one element needs the trailing comma
+    cmp r12, 1  # exactly one element?
+    jne repr_tuple_close  # zero or many need no extra comma
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_comma]  # arg2 = comma bytes (first byte only)
+    mov rdx, 1  # one byte: just the comma, like CPython's (x,)
+    call repr_append_cstr  # rax = acc plus trailing comma
+    mov r14, rax  # re-park the owned acc
+repr_tuple_close:  # closing parenthesis either way
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_cparen]  # arg2 = close parenthesis bytes
+    mov rdx, 1  # one byte
+    call repr_append_cstr  # rax = final owned "(...)" spelling
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return final owned spelling in rax
+
+# ---- internal: repr_build_dict -----------------------------------------------
+# Input: rdi = borrowed dict (already on the repr stack; class instances
+# share this tag and spell identically). Output: rax = new owned `{...}`
+# spelling in insertion order, keys and values in repr mode with `: `
+# between each pair and `, ` between pairs (`{}` when empty).
+repr_build_dict:  # entry: rdi holds borrowed dict pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed dict
+    mov r12, [rbx + 16]  # r12 = entry count (dense length)
+    mov r13, [rbx + 40]  # r13 = dense entry buffer base
+    lea rdi, [rip + ch_obrace]  # point at open brace
+    mov rsi, 1  # one byte
+    call str_new  # rax = new owned "{" accumulator
+    mov r14, rax  # r14 keeps owned acc (consumed by appends)
+    xor r15d, r15d  # r15d zeroes entry index i
+repr_dict_loop:  # one entry per trip
+    cmp r15, r12  # check index against count
+    jae repr_dict_end  # done when every entry is spelled
+    test r15, r15  # check if first entry
+    jz repr_dict_no_sep  # no separator before entry 0
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_comma]  # arg2 = comma-space bytes
+    mov rdx, 2  # two bytes
+    call repr_append_cstr  # rax = acc plus separator
+    mov r14, rax  # re-park the owned acc
+repr_dict_no_sep:  # spell one key: value pair, both in repr mode
+    imul rax, r15, 24  # rax = byte offset of entry i
+    add rax, r13  # rax = entry address (hash/key/val run)
+    mov rsi, [rax + 8]  # arg2 = borrowed key object
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    call repr_append_repr  # rax = acc plus key spelling
+    mov r14, rax  # re-park the owned acc
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_colon]  # arg2 = colon-space bytes
+    mov rdx, 2  # two bytes
+    call repr_append_cstr  # rax = acc plus separator
+    mov r14, rax  # re-park the owned acc
+    imul rax, r15, 24  # rax recomputes entry offset (calls clobbered it)
+    add rax, r13  # rax = entry address again
+    mov rsi, [rax + 16]  # arg2 = borrowed value object
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    call repr_append_repr  # rax = acc plus value spelling
+    mov r14, rax  # re-park the owned acc
+    inc r15  # advance to the next entry
+    jmp repr_dict_loop  # spell the next entry
+repr_dict_end:  # dict tail
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_cbrace]  # arg2 = close brace bytes
+    mov rdx, 1  # one byte
+    call repr_append_cstr  # rax = final owned "{...}" spelling
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return final owned spelling in rax
+
+# ---- internal: repr_build_set -------------------------------------------------
+# Input: rdi = borrowed set (already on the repr stack). Output: rax =
+# new owned `{...}` spelling walking the table in slot order exactly
+# like printing (virgin and dummy slots skipped), `set()` when empty.
+repr_build_set:  # entry: rdi holds borrowed set pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed set
+    mov rax, [rbx + 16]  # rax = used count (active entries)
+    test rax, rax  # empty set?
+    jnz repr_set_walk  # CPython spells it set(), never {}
+    lea rdi, [rip + word_set_empty]  # point at set() spelling
+    mov rsi, 5  # set() is five bytes
+    call str_new  # rax = new owned empty-set spelling
+    jmp repr_set_ret  # join the exit (no stack entry was built here)
+repr_set_walk:  # non-empty set: brace walk in table order
+    mov r12, [rbx + 40]  # r12 = table buffer base
+    mov r13, [rbx + 32]  # r13 = mask for the slot bound
+    lea rdi, [rip + ch_obrace]  # point at open brace
+    mov rsi, 1  # one byte
+    call str_new  # rax = new owned "{" accumulator
+    mov r14, rax  # r14 keeps owned acc (consumed by appends)
+    xor r15d, r15d  # r15d zeroes the table cursor
+    xor ebx, ebx  # ebx = printed-anything-yet flag (set no longer needed)
+repr_set_loop:  # loop over table slots in order, skipping holes
+    cmp r15, r13  # check if cursor passed the mask
+    ja repr_set_end  # done when every slot visited
+    mov rax, r15  # rax = cursor for the offset math
+    shl rax, 4  # rax = byte offset of the entry (16 bytes each)
+    add rax, r12  # rax = entry address
+    mov rsi, [rax + 8]  # rsi = stored key (borrowed)
+    test rsi, rsi  # virgin?
+    jz repr_set_next  # NULL key: skip
+    lea rcx, [rip + set_dummy]  # dummy marker address
+    cmp rsi, rcx  # tombstone?
+    je repr_set_next  # dummy: skip
+    test ebx, ebx  # check if this is the first printed element
+    jz repr_set_no_sep  # no separator before element 0
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_comma]  # arg2 = comma-space bytes
+    mov rdx, 2  # two bytes
+    call repr_append_cstr  # rax = acc plus separator
+    mov r14, rax  # re-park the owned acc
+repr_set_no_sep:  # spell one element in repr mode
+    mov rax, r15  # rax recomputes the offset (calls clobbered it)
+    shl rax, 4  # rax = byte offset of the entry again
+    add rax, r12  # rax = entry address again (r12 survived: callee-saved)
+    mov rsi, [rax + 8]  # arg2 = borrowed stored key
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    call repr_append_repr  # rax = acc plus element spelling
+    mov r14, rax  # re-park the owned acc
+    mov ebx, 1  # an element printed: later ones need the separator
+repr_set_next:  # advance to the next slot
+    inc r15  # advance cursor
+    jmp repr_set_loop  # check the next slot
+repr_set_end:  # set tail
+    mov rdi, r14  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_cbrace]  # arg2 = close brace bytes
+    mov rdx, 1  # one byte
+    call repr_append_cstr  # rax = final owned "{...}" spelling
+repr_set_ret:  # common exit
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return final owned spelling in rax
+
+# ---- internal: repr_float_new --------------------------------------------------
+# Input: rdi = borrowed float. Output: rax = new owned str with the
+# shortest round-trip spelling, byte-identical to printing (ryu_d2d plus
+# format_float for finite nonzero, fixed `0.0`/`-0.0`, `inf`/`-inf`,
+# `nan` with the sign dropped like CPython).
+repr_float_new:  # entry: rdi holds borrowed float pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed float
+    mov rax, [rbx + 16]  # rax = f64 payload bits
+    mov r12, rax  # r12 = bits for the sign math
+    shr r12, 63  # r12d = sign (0/1, zero-extended)
+    mov rcx, rax  # rcx = bits for the exponent math
+    shr rcx, 52  # shift the exponent field down
+    and ecx, 0x7FF  # ecx = biased exponent field
+    cmp ecx, 0x7FF  # infinite or nan?
+    je repr_float_special  # spelled by kind below
+    test ecx, ecx  # zero exponent field?
+    jnz repr_float_ryu  # normal: Ryu digits below
+    mov rdx, rax  # subnormal or zero: isolate the mantissa
+    shl rdx, 12  # drop the sign and exponent fields
+    shr rdx, 12  # rdx = mantissa (low 52 bits)
+    test rdx, rdx  # zero mantissa?
+    jz repr_float_zero  # +/-0.0: fixed "0.0" spelling below
+repr_float_ryu:  # finite nonzero: shortest digits plus CPython formatting
+    movabs rdx, 0x7fffffffffffffff  # rdx = absolute-value mask
+    and rax, rdx  # rax = abs bits (ryu_d2d takes the magnitude)
+    sub rsp, 32  # output buffer (scientific max is 24 bytes)
+    mov rdi, rax  # rdi = abs bits for the digit core
+    call ryu_d2d  # rax = M, rdx = e (r12d sign survives: callee-saved)
+    mov rsi, rsp  # rsi = output buffer
+    call format_float  # rax = byte length (M/e in rax/rdx, sign in r12d)
+    mov rsi, rax  # arg2 = byte length
+    mov rdi, rsp  # arg1 = output buffer
+    jmp repr_float_box  # box the buffer and exit
+repr_float_zero:  # signed zero: "-" plus "0.0", like CPython
+    sub rsp, 32  # output buffer (4 bytes used)
+    mov rsi, rsp  # rsi = buffer cursor
+    test r12d, r12d  # negative?
+    jz repr_float_zp  # no: plain "0.0"
+    mov byte ptr [rsi], 45  # '-' sign, like CPython's "-0.0"
+    inc rsi  # advance past the sign
+repr_float_zp:  # cursor in rsi: spell "0.0"
+    mov byte ptr [rsi], 48  # '0'
+    mov byte ptr [rsi + 1], 46  # '.'
+    mov byte ptr [rsi + 2], 48  # '0'
+    add rsi, 3  # cursor past "0.0"
+    mov rdx, rsi  # rdx = end for the length math
+    sub rdx, rsp  # rdx = byte length (3 or 4)
+    mov rsi, rdx  # arg2 = byte length
+    mov rdi, rsp  # arg1 = output buffer
+    jmp repr_float_box  # box the buffer and exit
+repr_float_special:  # infinite or nan: spelled by kind, like CPython
+    mov rdx, rax  # rdx = bits for the mantissa test
+    shl rdx, 12  # drop the sign and exponent fields
+    shr rdx, 12  # rdx = mantissa (low 52 bits)
+    test rdx, rdx  # nonzero mantissa?
+    jnz repr_float_nan  # nan: plain "nan" below (CPython drops the sign)
+    sub rsp, 32  # output buffer (4 bytes used)
+    mov rsi, rsp  # rsi = buffer cursor
+    test r12d, r12d  # negative?
+    jz repr_float_ip  # no: plain "inf"
+    mov byte ptr [rsi], 45  # '-' sign, like CPython's "-inf"
+    inc rsi  # advance past the sign
+repr_float_ip:  # cursor in rsi: spell "inf"
+    mov byte ptr [rsi], 105  # 'i'
+    mov byte ptr [rsi + 1], 110  # 'n'
+    mov byte ptr [rsi + 2], 102  # 'f'
+    add rsi, 3  # cursor past "inf"
+    mov rdx, rsi  # rdx = end for the length math
+    sub rdx, rsp  # rdx = byte length (3 or 4)
+    mov rsi, rdx  # arg2 = byte length
+    mov rdi, rsp  # arg1 = output buffer
+    jmp repr_float_box  # box the buffer and exit
+repr_float_nan:  # nan: CPython spells every nan "nan" (sign dropped)
+    sub rsp, 32  # output buffer (3 bytes used)
+    mov byte ptr [rsp], 110  # 'n'
+    mov byte ptr [rsp + 1], 97  # 'a'
+    mov byte ptr [rsp + 2], 110  # 'n'
+    mov rdi, rsp  # arg1 = buffer (own stack slot)
+    mov rsi, 3  # arg2 = "nan" is 3 bytes
+repr_float_box:  # box the stack buffer: rdi = bytes, rsi = length
+    call str_new  # rax = new owned str copying the buffer
+    mov rbx, rax  # rbx keeps owned spelling (float no longer needed)
+    add rsp, 32  # drop the output buffer
+    mov rax, rbx  # rax = owned spelling for our caller
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned str in rax
+
+# ---- internal: repr_range_new ---------------------------------------------------
+# Input: rdi = borrowed range. Output: rax = new owned `range(...)`
+# spelling with the stored verbatim stop, step only when not 1 — the
+# same constructor form printing uses, so repr(range(3)) is range(0, 3).
+repr_range_new:  # entry: rdi holds borrowed range pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed range
+    mov r12, [rbx + 24]  # r12 = start value
+    mov r13, [rbx + 32]  # r13 = step value
+    mov r15, [rbx + 40]  # r15 = stored stop value (verbatim, like CPython)
+    lea rdi, [rip + word_range_open]  # point at the "range(" head
+    mov rsi, 6  # six bytes
+    call str_new  # rax = new owned accumulator
+    mov rbx, rax  # rbx keeps owned acc (consumed by appends)
+    mov rdi, rbx  # arg1 = owned acc (consumed)
+    mov rsi, r12  # arg2 = raw start value
+    call repr_append_int  # rax = acc plus start digits
+    mov rbx, rax  # re-park the owned acc
+    mov rdi, rbx  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_comma]  # arg2 = comma-space bytes
+    mov rdx, 2  # two bytes
+    call repr_append_cstr  # rax = acc plus separator
+    mov rbx, rax  # re-park the owned acc
+    mov rdi, rbx  # arg1 = owned acc (consumed)
+    mov rsi, r15  # arg2 = raw stop value
+    call repr_append_int  # rax = acc plus stop digits
+    mov rbx, rax  # re-park the owned acc
+    cmp r13, 1  # default step?
+    je repr_range_close  # step 1 stays implicit
+    mov rdi, rbx  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_comma]  # arg2 = comma-space bytes
+    mov rdx, 2  # two bytes
+    call repr_append_cstr  # rax = acc plus separator
+    mov rbx, rax  # re-park the owned acc
+    mov rdi, rbx  # arg1 = owned acc (consumed)
+    mov rsi, r13  # arg2 = raw step value
+    call repr_append_int  # rax = acc plus step digits
+    mov rbx, rax  # re-park the owned acc
+repr_range_close:  # argument list complete
+    mov rdi, rbx  # arg1 = owned acc (consumed)
+    lea rsi, [rip + ch_cparen]  # arg2 = close parenthesis bytes
+    mov rdx, 1  # one byte
+    call repr_append_cstr  # rax = final owned "range(...)" spelling
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return final owned spelling in rax
+
+# ---- internal: repr_quoted_new ---------------------------------------------------
+# Input: rdi = borrowed str. Output: rax = new owned quoted spelling with
+# CPython's quote choice: a string holding a single quote but no double
+# quote wraps in double quotes, everything else wraps in single quotes.
+# Backslash and the wrapping quote double up with a backslash, tab /
+# newline / carriage return use letter escapes, and every other byte
+# below 32 or at/above 127 uses lowercase \xHH (ASCII-only input, so no
+# byte needs more). The non-wrapping quote spells bare.
+repr_quoted_new:  # entry: rdi holds borrowed str pointer
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed str
+    mov r12, [rbx + 24]  # r12 = string data pointer
+    mov r13, [rbx + 16]  # r13 = byte length
+    xor r15d, r15d  # r15d = quote flags (bit 0: holds ', bit 1: holds ")
+    xor r14d, r14d  # r14d zeroes the scan index
+repr_quote_scan:  # one byte per trip, recording which quotes occur
+    cmp r14, r13  # check index against length
+    jae repr_quote_chose  # done when every byte is seen
+    mov al, [r12 + r14]  # al loads source byte i
+    cmp al, 39  # single quote?
+    jne repr_quote_not_sq  # skip the flag when different
+    or r15d, 1  # record the single quote
+repr_quote_not_sq:  # check the double quote next
+    cmp al, 34  # double quote?
+    jne repr_quote_not_dq  # skip the flag when different
+    or r15d, 2  # record the double quote
+repr_quote_not_dq:  # advance to the next byte
+    inc r14  # advance scan index
+    jmp repr_quote_scan  # check the next byte
+repr_quote_chose:  # pick the wrapping quote from the flags
+    mov al, 39  # default: single quotes
+    cmp r15d, 1  # holds ' but no "?
+    jne repr_quote_have  # anything else keeps single quotes
+    mov al, 34  # holds ' but no ": wrap in double quotes, like CPython
+repr_quote_have:  # al = wrapping quote byte
+    movzx r14d, al  # r14d = wrapping quote (index dead from here on)
+    mov eax, 2  # rax = output length so far (the wrapping quotes)
+    xor ecx, ecx  # ecx zeroes the length index
+repr_quote_len:  # one length step per input byte
+    cmp rcx, r13  # check index against length
+    jae repr_quote_alloc  # done when every byte is measured
+    mov dl, [r12 + rcx]  # dl loads source byte i
+    cmp dl, 92  # backslash?
+    je repr_quote_len2  # always two bytes
+    cmp dl, r14b  # wrapping quote?
+    je repr_quote_len2  # doubled with a backslash
+    cmp dl, 10  # newline?
+    je repr_quote_len2  # letter escape, two bytes
+    cmp dl, 13  # carriage return?
+    je repr_quote_len2  # letter escape, two bytes
+    cmp dl, 9  # tab?
+    je repr_quote_len2  # letter escape, two bytes
+    cmp dl, 32  # below printable space?
+    jb repr_quote_len4  # hex escape, four bytes
+    cmp dl, 127  # DEL and above?
+    jae repr_quote_len4  # hex escape, four bytes
+    inc rax  # bare byte: one output byte
+    jmp repr_quote_len_next  # measure the next byte
+repr_quote_len2:  # two-byte escape
+    add rax, 2  # backslash plus one
+    jmp repr_quote_len_next  # measure the next byte
+repr_quote_len4:  # four-byte hex escape
+    add rax, 4  # backslash, x, plus two digits
+repr_quote_len_next:  # advance the length index
+    inc rcx  # advance index
+    jmp repr_quote_len  # measure the next byte
+repr_quote_alloc:  # rax = total output length
+    mov rdi, rax  # arg = exact buffer bytes
+    call alloc_raw  # rax = fresh buffer (or aborts MemoryError)
+    mov r15, rax  # r15 = buffer base
+    sub rsp, 16  # park the base: [rsp] keeps it across the fill
+    mov [rsp], r15  # park the buffer base
+    mov rax, r15  # rax = fill cursor starting at the base
+    mov byte ptr [rax], r14b  # opening wrapping quote
+    inc rax  # advance past it
+    xor ecx, ecx  # ecx zeroes the fill index
+repr_quote_fill:  # one output chunk per input byte
+    cmp rcx, r13  # check index against length
+    jae repr_quote_end  # done when every byte is spelled
+    mov dl, [r12 + rcx]  # dl loads source byte i
+    cmp dl, 92  # backslash?
+    je repr_quote_bs  # double it
+    cmp dl, r14b  # wrapping quote?
+    je repr_quote_esc  # backslash it (the other quote spells bare)
+    cmp dl, 10  # newline?
+    je repr_quote_nl  # letter escape
+    cmp dl, 13  # carriage return?
+    je repr_quote_cr  # letter escape
+    cmp dl, 9  # tab?
+    je repr_quote_tab  # letter escape
+    cmp dl, 32  # below printable space?
+    jb repr_quote_hex  # hex escape
+    cmp dl, 127  # DEL and above?
+    jae repr_quote_hex  # hex escape
+    mov byte ptr [rax], dl  # bare byte
+    inc rax  # advance past it
+    jmp repr_quote_next  # spell the next byte
+repr_quote_bs:  # backslash doubles to two backslashes
+    mov byte ptr [rax], 92  # first backslash
+    mov byte ptr [rax + 1], 92  # second backslash
+    add rax, 2  # advance past both
+    jmp repr_quote_next  # spell the next byte
+repr_quote_esc:  # wrapping quote gains a backslash
+    mov byte ptr [rax], 92  # backslash
+    mov byte ptr [rax + 1], r14b  # the wrapping quote itself
+    add rax, 2  # advance past both
+    jmp repr_quote_next  # spell the next byte
+repr_quote_nl:  # newline spells as backslash-n
+    mov byte ptr [rax], 92  # backslash
+    mov byte ptr [rax + 1], 110  # 'n'
+    add rax, 2  # advance past both
+    jmp repr_quote_next  # spell the next byte
+repr_quote_cr:  # carriage return spells as backslash-r
+    mov byte ptr [rax], 92  # backslash
+    mov byte ptr [rax + 1], 114  # 'r'
+    add rax, 2  # advance past both
+    jmp repr_quote_next  # spell the next byte
+repr_quote_tab:  # tab spells as backslash-t
+    mov byte ptr [rax], 92  # backslash
+    mov byte ptr [rax + 1], 116  # 't'
+    add rax, 2  # advance past both
+    jmp repr_quote_next  # spell the next byte
+repr_quote_hex:  # \xHH for control bytes and DEL
+    mov r10b, dl  # r10b keeps the byte while nibbles compute
+    shr r10b, 4  # r10b = high nibble 0..15
+    cmp r10b, 10  # hex digit or letter?
+    jb repr_quote_hex_hi_d  # 0-9 spells directly
+    add r10b, 87  # 10..15 spells as 'a'..'f' (97 - 10)
+    jmp repr_quote_hex_hi_done  # store the high digit
+repr_quote_hex_hi_d:  # high nibble is a decimal digit
+    add r10b, 48  # 0..9 spells as '0'..'9'
+repr_quote_hex_hi_done:  # r10b = high hex digit
+    mov byte ptr [rax], 92  # scratch: backslash
+    mov byte ptr [rax + 1], 120  # scratch: 'x'
+    mov byte ptr [rax + 2], r10b  # scratch: high digit
+    mov r10b, dl  # r10b reloads the byte for the low nibble
+    and r10b, 15  # r10b = low nibble 0..15
+    cmp r10b, 10  # hex digit or letter?
+    jb repr_quote_hex_lo_d  # 0-9 spells directly
+    add r10b, 87  # 10..15 spells as 'a'..'f'
+    jmp repr_quote_hex_lo_done  # store the low digit
+repr_quote_hex_lo_d:  # low nibble is a decimal digit
+    add r10b, 48  # 0..9 spells as '0'..'9'
+repr_quote_hex_lo_done:  # r10b = low hex digit
+    mov byte ptr [rax + 3], r10b  # scratch: low digit
+    add rax, 4  # advance past all four
+repr_quote_next:  # advance to the next source byte
+    inc rcx  # advance fill index
+    jmp repr_quote_fill  # spell the next byte
+repr_quote_end:  # all bytes spelled: close the quote and box
+    mov byte ptr [rax], r14b  # closing wrapping quote
+    inc rax  # cursor past it
+    mov rsi, rax  # rsi = end for the length math
+    sub rsi, [rsp]  # rsi = byte length (end minus base)
+    mov rdi, [rsp]  # rdi = buffer base (adopted below)
+    add rsp, 16  # drop the park
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned quoted str in rax
 
 # ---- Slice 3: methods pack 1 ------------------------------------------------
 # str: split/join/find/replace/strip. list: extend/pop/remove.

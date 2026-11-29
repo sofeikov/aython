@@ -1734,16 +1734,25 @@ class Fuzzer:
         single-character str (a fresh literal or a tracked length-1
         string); ``isinstance`` takes any tracked value (plus
         ``True``/``False``/``None``) with an admitted type name, a flat
-        tuple thereof, or the empty tuple — all exact on both sides.
+        tuple thereof, or the empty tuple — all exact on both sides;
+        ``repr`` spells any tracked value or nested literal container
+        (sets hold ints/bools only, like the tracked-set rule, so table
+        order stays deterministic) and rarely emits a cyclic trio
+        (list/dict self-reference or tuple-indirect cycle) under fresh
+        untracked names, so later statements can never print the cycle
+        raw — only through ``repr``, which terminates with markers.
 
         Args:
             env: Names available for operands.
 
         Returns:
-            One source line printing the builtin result.
+            One source line printing the builtin result (or, for cyclic
+            ``repr``, the build plus mutation plus print lines).
         """
         r = self.rng
-        op = r.choice(["sorted", "min", "max", "sum", "abs", "chr", "ord", "isinstance"])
+        op = r.choice(["sorted", "min", "max", "sum", "abs", "chr", "ord", "isinstance", "repr"])
+        if op == "repr":
+            return self.repr_probe(env)
         if op == "chr":
             return [f"print(chr({r.randint(CHR_LO, CHR_HI)}))"]
         if op == "ord":
@@ -1873,6 +1882,142 @@ class Fuzzer:
         if len(chosen) == 1 and r.random() < 0.5:
             inner += ","
         return f"({inner})"
+
+    def repr_probe(self, env: Env) -> list[str]:
+        """Render one ``repr`` probe: a scalar/container spelling, rarely cyclic.
+
+        Most probes print ``repr`` of a tracked value or a nested
+        literal container; a minority emit a cyclic trio (list or dict
+        self-reference, or a tuple-indirect cycle) under fresh
+        untracked names. Untracked names keep later statements from
+        ever observing the cycle except through ``repr``, which
+        terminates with CPython's markers on both sides.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source lines: one print, or the cyclic build plus print.
+        """
+        if self.rng.random() < 0.15:
+            return self.repr_cycle()
+        return [f"print(repr({self.repr_value(env, 2)}))"]
+
+    def repr_cycle(self) -> list[str]:
+        """Render one cyclic-container ``repr`` trio under fresh names.
+
+        The names stay untracked (never added to ``env``), so no later
+        statement can print or compare the cycle raw — only this
+        probe's ``repr`` observes it, spelling markers on both sides.
+
+        Returns:
+            Build plus mutation plus ``print(repr(...))`` lines.
+        """
+        r = self.rng
+        kind = r.choice(["list", "dict", "tuple"])
+        if kind == "dict":
+            name = self.fresh()
+            return [f"{name} = {{}}", f"{name}['s'] = {name}", f"print(repr({name}))"]
+        if kind == "tuple":
+            elem = self.fresh()
+            name = self.fresh()
+            return [
+                f"{elem} = []",
+                f"{name} = ({elem},)",
+                f"{elem}.append({name})",
+                f"print(repr({name}))",
+            ]
+        name = self.fresh()
+        return [f"{name} = []", f"{name}.append({name})", f"print(repr({name}))"]
+
+    def repr_scalar(self, env: Env) -> str:
+        """Render one scalar ``repr`` operand (tracked name or literal).
+
+        Tracked ints/floats/strs/lists/tuples/dicts/sets all spell
+        exactly (tracked sets exclude strings by construction, so table
+        order is deterministic), plus the ``True``/``False``/``None``
+        singletons and fresh int/float/str/bool/None literals covering
+        the empty-program case.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of the operand.
+        """
+        r = self.rng
+        pool: list[str] = (
+            list(env.ints)
+            + list(env.floats)
+            + sorted(env.strs)
+            + sorted(env.lists)
+            + sorted(env.tuples)
+            + sorted(env.dicts)
+            + sorted(env.sets)
+            + ["True", "False", "None"]
+        )
+        if pool and r.random() < 0.75:
+            return r.choice(pool)
+        return r.choice(
+            [
+                str(r.randint(-20, 20)),
+                r.choice(FLOAT_LITERALS),
+                repr(r.choice(STR_LITERALS)),
+                "True",
+                "False",
+                "None",
+            ]
+        )
+
+    def repr_key(self) -> str:
+        """Render one int/str dict-key literal for a ``repr`` display.
+
+        Bools and ``None`` stay out (int/bool/``None`` equivalence
+        classes would collapse entries): plain ints and quoted strs
+        spell deterministically on both sides.
+
+        Returns:
+            Source text of the key literal.
+        """
+        r = self.rng
+        if r.random() < 0.5:
+            return str(r.randint(0, 9))
+        return repr(r.choice(STR_LITERALS))
+
+    def repr_value(self, env: Env, depth: int) -> str:
+        """Render one nested ``repr`` operand (scalars plus displays).
+
+        Lists, tuples, and dicts nest scalars (dict keys stay int/str
+        literals); sets hold small ints/bools only, so their table
+        order matches CPython exactly. An empty set spells ``set()``.
+
+        Args:
+            env: Names available for operands.
+            depth: Remaining nesting budget; 0 forces a scalar.
+
+        Returns:
+            Source text of the operand.
+        """
+        r = self.rng
+        if depth <= 0 or r.random() < 0.55:
+            return self.repr_scalar(env)
+        kind = r.choice(["list", "tuple", "dict", "set"])
+        n = r.randint(0, 3)
+        if kind == "list":
+            inner = ", ".join(self.repr_value(env, depth - 1) for _ in range(n))
+            return f"[{inner}]"
+        if kind == "tuple":
+            elts = [self.repr_value(env, depth - 1) for _ in range(n)]
+            if n == 1:
+                return f"({elts[0]},)"
+            return "(" + ", ".join(elts) + ")"
+        if kind == "dict":
+            pairs = [f"{self.repr_key()}: {self.repr_value(env, depth - 1)}" for _ in range(n)]
+            return "{" + ", ".join(pairs) + "}"
+        members = [r.choice([str(r.randint(0, 9)), "True", "False"]) for _ in range(n)]
+        if not members:
+            return "set()"
+        return "{" + ", ".join(members) + "}"
 
     def _comp_filter(self, target: str, elem_kind: str) -> str:
         """Render one optional ``if`` filter fragment for a target.

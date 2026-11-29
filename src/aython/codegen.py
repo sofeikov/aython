@@ -268,6 +268,7 @@ RUNTIME_REVERSED = "reversed_new"
 RUNTIME_CHR = "chr_new"
 RUNTIME_ORD = "ord_of"
 RUNTIME_ISINSTANCE = "isinstance_of"
+RUNTIME_REPR = "repr_of"
 RUNTIME_STR_OF_VALUE = "str_of_value"
 RUNTIME_OBJ_DELITEM = "obj_delitem"
 RUNTIME_OBJ_GETITEM = "obj_getitem"
@@ -4962,6 +4963,8 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         return _emit_method_value(RUNTIME_ORD, [node.args[0]], frame, depth)
     if isinstance(func, ast.Name) and func.id == "isinstance":
         return _emit_method_value(RUNTIME_ISINSTANCE, [node.args[0], _owned_int_lines(_isinstance_mask(node.args[1]))], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "repr":
+        return _emit_repr_call(node.args, frame, depth)
     raise CodegenError("unexpected call in codegen")
 
 
@@ -5011,6 +5014,49 @@ def _isinstance_mask(node: ast.expr) -> int:
             mask |= ISINSTANCE_BITS[element.id]
         return mask
     raise CodegenError(f"unexpected isinstance type {type(node).__name__}")
+
+
+def _emit_repr_call(args: list[ast.expr], frame: Frame, depth: int) -> list[str]:
+    """Emit ``repr(...)`` with runtime arity enforcement.
+
+    Every argument evaluates in order first (so a failing argument
+    aborts with its own error, like CPython evaluating before the
+    arity check), then a count other than one aborts ``TypeError``
+    through the shared stub — catchable by ``try``/``except``, like
+    CPython's own arity ``TypeError``. The 1-arg path borrows the
+    parked operand into ``repr_of`` and releases it after.
+
+    Args:
+        args: Already-validated positional argument expressions.
+        frame: Frame layout for slots and temps.
+        depth: Temp base; one spill slot per argument plus one result.
+
+    Returns:
+        Assembly lines leaving the owned repr spelling in rax.
+    """
+    count = len(args)
+    sub = depth + count + 1
+    lines = ["# repr(...) (args evaluate first; arity aborts TypeError at runtime)"]
+    for i, argument in enumerate(args):
+        lines += _emit_expr(argument, frame, sub)
+        lines.append(f"mov {_temp(frame, depth + i)}, rax  # park owned repr arg {i}")
+    if count != 1:
+        for i in range(count):
+            lines += [
+                f"mov rdi, {_temp(frame, depth + i)}  # release arg {i} before the arity abort",
+                f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+            ]
+        lines.append("jmp abort_type  # wrong count aborts TypeError, like CPython")
+        return lines
+    lines += [
+        f"mov rdi, {_temp(frame, depth)}  # arg = value (helper borrows it)",
+        f"call {RUNTIME_REPR}  # rax = new owned repr spelling",
+        f"mov {_temp(frame, depth + 1)}, rax  # park the spelling across the cleanup call",
+        f"mov rdi, {_temp(frame, depth)}  # release the value",
+        f"call {RUNTIME_DECREF}  # (single-use; usually freed here)",
+        f"mov rax, {_temp(frame, depth + 1)}  # rax = owned spelling for our caller",
+    ]
+    return lines
 
 
 def _emit_set_ctor(arg: ast.expr, frame: Frame, depth: int) -> list[str]:
