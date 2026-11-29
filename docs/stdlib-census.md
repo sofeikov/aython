@@ -146,6 +146,17 @@ CPython raises `NameError`, like the pre-existing `+=`). Accepted
 stays 25/637 (3.9%): no file had a remaining augassign op as its
 first blocker (the family is now complete: `+=`/`-=`/`*=`/`**=`
 plus the eight new ones).
+
+## 2026-11-29: single-inheritance class bases (+0, floor holds 25)
+
+`class D(B)` admits one base (a registered user class or `object`);
+2+ bases, keyword bases, and unknown/forward-ref bases refuse, as do
+non-dunder method overrides (short-name resolution stays sound with
+no runtime or layout change). `__init__` is exempt and inherited down
+the chain, including across modules. Accepted stays 25/637 (3.9%):
+the 7-file `class bases (inheritance not supported)` wall dissolved
+to zero (one multiple-inheritance remainder, `transports.py`, votes
+in its own bucket).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
