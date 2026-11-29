@@ -2245,15 +2245,27 @@ def _emit_raise(node: ast.Raise, frame: Frame, depth: int) -> list[str]:
 
     ``raise <Kind>`` (or ``Kind(...)``) unwinds with that kind;
     constructor arguments were validated by the frontend and are ignored
-    here. A bare ``raise`` re-raises the innermost enclosing handler's
-    saved kind (spilled at handler entry, so nested trys cannot corrupt
-    it); the frontend guarantees one exists.
+    here. Any other validated operand (a ``Name`` not naming a
+    supported kind, or a call through a plain ``Name`` — the shapes
+    ``.Praise`` spells) evaluates first — so ``raise f(1 // 0)``
+    unwinds ``ZeroDivisionError`` from the argument, never
+    ``TypeError`` — is released, and unwinds ``TypeError`` via the
+    shared ``abort_type`` stub (which consults the handler stack like
+    every other ``TypeError`` path and spells the exact ``aython:
+    TypeError`` line when uncaught). This matches CPython because the
+    frontend admits only operands that are never ``BaseException``
+    instances (see ``_check_raise``). A bare ``raise`` re-raises the
+    innermost enclosing handler's saved kind (spilled at handler entry,
+    so nested trys cannot corrupt it); the frontend guarantees one
+    exists.
 
     Args:
-        node: Validated ``Raise`` naming one supported error kind, or a
-            bare re-raise inside an ``except`` body.
-        frame: Frame layout for the handler save slots (bare raise only).
-        depth: Temp base (unused: no expressions are evaluated).
+        node: Validated ``Raise`` naming one supported error kind, a
+            bare re-raise inside an ``except`` body, or any other
+            validated operand expression.
+        frame: Frame layout for the handler save slots (bare raise only)
+            and expression temps (operand path only).
+        depth: Temp base for the operand evaluation (operand path only).
 
     Returns:
         Assembly lines that never fall through (unwind or exit).
@@ -2262,7 +2274,6 @@ def _emit_raise(node: ast.Raise, frame: Frame, depth: int) -> list[str]:
         CodegenError: On an unexpected raise shape, or a bare raise with
             no enclosing handler (frontend bug).
     """
-    _ = depth
     exc = node.exc
     if exc is None:
         if not _except_stack:
@@ -2273,18 +2284,36 @@ def _emit_raise(node: ast.Raise, frame: Frame, depth: int) -> list[str]:
             f"mov rdi, {save}  # reload the handler's saved kind",
             f"call {RUNTIME_EXC_RAISE}  # unwind or exit; never falls through",
         ]
-    if isinstance(exc, ast.Name):
+    kind: str | None = None
+    if isinstance(exc, ast.Name) and exc.id in EXC_KIND_IDS and EXC_KIND_IDS[exc.id] != 0:
         kind = exc.id
-    elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
+    elif (
+        isinstance(exc, ast.Call)
+        and isinstance(exc.func, ast.Name)
+        and exc.func.id in EXC_KIND_IDS
+        and EXC_KIND_IDS[exc.func.id] != 0
+    ):
         kind = exc.func.id
-    else:
-        raise CodegenError(f"unexpected raise {ast.dump(exc)}")
-    kind_id = EXC_KIND_IDS[kind]
-    return [
-        f"# line {_line_no(node)}: raise {kind} (unwind to the nearest matching handler)",
-        f"mov rdi, {kind_id}  # kind id for {kind}",
-        f"call {RUNTIME_EXC_RAISE}  # unwind or exit; never falls through",
+    if kind is not None:
+        kind_id = EXC_KIND_IDS[kind]
+        return [
+            f"# line {_line_no(node)}: raise {kind} (unwind to the nearest matching handler)",
+            f"mov rdi, {kind_id}  # kind id for {kind}",
+            f"call {RUNTIME_EXC_RAISE}  # unwind or exit; never falls through",
+        ]
+    callee = exc.id if isinstance(exc, ast.Name) else None
+    if callee is None and isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
+        callee = exc.func.id
+    if callee is not None and callee in EXC_KIND_IDS:
+        raise CodegenError(f"unexpected raise {ast.dump(exc)} (frontend bug: kind id 0)")
+    lines = [f"# line {_line_no(node)}: raise <expr> (evaluate, release, unwind TypeError)"]
+    lines += _emit_expr(exc, frame, depth)
+    lines += [
+        "mov rdi, rax  # rdi = evaluated operand (owned; the abort carries only the kind)",
+        f"call {RUNTIME_DECREF}  # release the operand so the abort path stays tidy",
+        "jmp abort_type  # a non-exception operand is a TypeError, like CPython",
     ]
+    return lines
 
 
 def _emit_return(node: ast.Return, frame: Frame, depth: int) -> list[str]:

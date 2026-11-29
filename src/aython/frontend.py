@@ -59,7 +59,8 @@ tuple-of-names unpacked per element), ``try``/``except``/``else``/``finally``
 cleanly; no ``as`` bindings; handlers name one kind, a tuple of kinds,
 or nothing; bare ``raise`` only re-raising inside an
 ``except`` body), ``raise <Kind>`` (or ``Kind(...)``),
-``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
+``raise <expr>`` (a plain ``Name`` or a call through a plain ``Name``: evaluated, then
+unwinds ``TypeError``), ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
 with positional args, defaults, ``*args`` (or bare ``*``), keyword-only
 args, ``**kwargs`` (parameter, return, and variable annotations are
 parsed and ignored — never evaluated, never stored), and ``Expr``
@@ -211,6 +212,7 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     _in_handler_depth = 0
     global _classes, _method_owner, _class_base, _class_methods, _class_values, _class_mro
     global _class_own_init
+    global _class_exc_derived
     _classes = {}
     _method_owner = {}
     _class_base = {}
@@ -218,6 +220,7 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     _class_values = {}
     _class_mro = {}
     _class_own_init = {}
+    _class_exc_derived = {}
     variables: list[str] = []
     funcs: dict[str, list[str]] = {}
     for node in tree.body:
@@ -1657,8 +1660,11 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     ``EXC_KINDS`` name plus ``BaseException`` and ``EOFError``: erased at
     compile time exactly like ``object``, so instances stay plain dicts
     with no new heap kind). The erasure is sound because user subclasses can never
-    be raised (``raise`` admits only the supported error kinds, never a
-    user class) and ``except`` matching consults only kind ids, never
+    be raised as themselves (``raise`` admits only the supported error
+    kinds, evaluate-then-abort-``TypeError`` operands that are never
+    exception instances, and never an exception-derived construction:
+    ``raise E(...)`` stays refused, and ``raise C`` stays refused
+    because classes are not values) and ``except`` matching consults only kind ids, never
     inheritance — so the builtin base changes no runtime behavior.
     Registration runs in source order, so a base defined later in the
     file is still unknown here and refuses like any other unassigned
@@ -1782,6 +1788,16 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     _class_mro[cls] = mro
     _classes[cls] = init_flat
     _class_values[cls] = direct_values
+    # Whether this class transitively erases a builtin exception base
+    # (a direct ``EXC_ERASED_BASES`` spelling, or any user base that
+    # does): ``raise`` consults this to keep exception-derived
+    # constructions refused in raise position, where CPython would
+    # raise the instance instead of ``TypeError``.
+    exc_here = any(
+        isinstance(base, ast.Name) and base.id in EXC_ERASED_BASES for base in node.bases
+    )
+    exc_inherited = any(_class_exc_derived.get(base, False) for base in bases)
+    _class_exc_derived[cls] = exc_here or exc_inherited
 
 
 def _c3_merge(seqs: list[list[str]]) -> list[str]:
@@ -2191,6 +2207,12 @@ _in_handler_depth = 0
 # (name to constant expression; subclass overrides win by copy-down,
 # unlike method overrides which refuse). ``__slots__`` declarations
 # never reach this map: admitted shapes are skipped, never stored.
+# ``_class_exc_derived`` maps each class to whether it transitively
+# erases a builtin exception base (a direct ``EXC_ERASED_BASES`` base,
+# or any user base that does): construction of such a class evaluates
+# to a ``BaseException`` instance in CPython, so ``raise E(...)``
+# stays refused in raise position (see :func:`_check_raise`), keeping
+# the erasure sound there.
 _classes: dict[str, str | None] = {}
 _method_owner: dict[str, str] = {}
 _class_base: dict[str, list[str]] = {}
@@ -2198,6 +2220,7 @@ _class_mro: dict[str, list[str]] = {}
 _class_own_init: dict[str, str | None] = {}
 _class_methods: dict[str, set[str]] = {}
 _class_values: dict[str, dict[str, ast.expr]] = {}
+_class_exc_derived: dict[str, bool] = {}
 # Bare ``object`` base spelling: a no-op like CPython's implicit
 # ``object`` (``class C(object):`` behaves exactly like ``class C:``).
 OBJECT_BASE_NAME = "object"
@@ -2283,7 +2306,7 @@ def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]],
 
 
 def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate an explicit ``raise`` of a supported exception kind.
+    """Validate an explicit ``raise`` of a kind, a plain name, or a plain-name call.
 
     ``raise <Kind>`` and ``raise <Kind>(...)`` both unwind with that
     kind; constructor arguments are validated but ignored at runtime,
@@ -2294,6 +2317,28 @@ def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[st
     compile time matches the existing refusal style and names the
     feature). ``raise ... from ...`` is refused.
 
+    Any other operand the checker already validates — a ``Name`` not
+    naming a supported kind (the ``xml/sax/handler.py``
+    re-raise-a-parameter shape) or a call through a plain ``Name``
+    (exactly the shapes the self-hosted parser spells: see
+    ``.Praise``) — is admitted as evaluate-then-abort-``TypeError``:
+    the operand evaluates first (so ``raise f(1 // 0)`` unwinds
+    ``ZeroDivisionError`` from the argument, never ``TypeError``), is
+    released, and control unwinds with kind id 1. This matches CPython
+    exactly for every such operand: no subset expression evaluates to a
+    ``BaseException`` instance — kind constructors refuse as values,
+    classes are not values (so ``raise C`` stays refused by that
+    rule), and there are no ``as`` bindings, no ``sys`` module, and no
+    other exception source. One audit yield stays carved out:
+    constructions of exception-derived user classes (``raise E(...)``
+    where ``E`` transitively erases a builtin exception base) stay
+    refused exactly as before, because in CPython they raise the
+    instance instead of ``TypeError``. Attribute-callee calls
+    (``m.E(...)``, ``c.m(...)``) stay refused exactly as before too.
+    (Values smuggled through names — ``e = E(); raise e`` — share the
+    pre-existing erasure boundary already observable via ``print``;
+    no handler can name such a class either way.)
+
     Args:
         node: The ``Raise`` node with the raised expression.
         variables: Ordered accumulator of variable names.
@@ -2301,8 +2346,11 @@ def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[st
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On causes, on unsupported kinds, or on a bare
-            raise outside an ``except`` handler.
+        FrontendError: On causes, on unsupported kinds (including the
+            pinned ``raise Exception`` bare-name refusal and
+            exception-derived constructions), on attribute-callee
+            operands, or on a bare raise outside an ``except``
+            handler.
     """
     if node.exc is None:
         if _in_handler_depth > 0:
@@ -2312,18 +2360,37 @@ def _check_raise(node: ast.Raise, variables: list[str], funcs: dict[str, list[st
         raise _unsupported("raise-from cause (plain raise only)")
     exc = node.exc
     if isinstance(exc, ast.Name):
-        if exc.id not in EXC_KINDS or EXC_KINDS[exc.id] == 0:
-            raise _unsupported(f"raise kind {exc.id!r} (one supported error kind)")
-        return
-    if isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
-        if exc.func.id not in EXC_KINDS or EXC_KINDS[exc.func.id] == 0:
-            raise _unsupported(f"raise kind {exc.func.id!r} (one supported error kind)")
-        if exc.keywords:
-            raise _unsupported("raise keyword arguments")
-        for argument in exc.args:
-            check_expr(argument, variables, funcs, scope)
-        return
-    raise _unsupported("raise expression (Kind or Kind(... ) only)")
+        if exc.id in EXC_KINDS:
+            if EXC_KINDS[exc.id] == 0:
+                raise _unsupported(f"raise kind {exc.id!r} (one supported error kind)")
+            return
+    elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name):
+        if exc.func.id in EXC_KINDS:
+            if EXC_KINDS[exc.func.id] == 0:
+                raise _unsupported(f"raise kind {exc.func.id!r} (one supported error kind)")
+            if exc.keywords:
+                raise _unsupported("raise keyword arguments")
+            for argument in exc.args:
+                check_expr(argument, variables, funcs, scope)
+            return
+    elif isinstance(exc, ast.Call):
+        raise _unsupported("raise expression (Kind or Kind(... ) only)")
+    if not (
+        isinstance(exc, ast.Name)
+        or (isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name))
+    ):
+        # The self-hosted parser spells exactly Name and Name-call
+        # raises (see .Praise), so anything else stays refused here to
+        # keep the frontend within the parsed subset.
+        raise _unsupported("raise expression (Kind, Kind(...), Name, or Name(...) only)")
+    if (
+        isinstance(exc, ast.Call)
+        and isinstance(exc.func, ast.Name)
+        and exc.func.id in _classes
+        and _class_exc_derived.get(exc.func.id, False)
+    ):
+        raise _unsupported(f"raise kind {exc.func.id!r} (one supported error kind)")
+    check_expr(exc, variables, funcs, scope)
 
 
 # Separator between a module name and its flattened top-level names, so
