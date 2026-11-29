@@ -283,6 +283,26 @@ spells its own `(class ...)`), while module flattening and
 `m__`-prefixed method names live entirely in the host frontend —
 the sexp gate stays at zero mismatch with both sides unchanged.
 
+## Class values: pass (done)
+
+Bare `pass` parses in `parse.s` (new `.Ppass` after `.Preturn`,
+new node tag 52 `PASS`) and prints as `(pass)` — a leaf mirroring the
+`(doc ...)` precedent — on both sides byte-identical. The syntactic
+layer admits it everywhere a statement can start (top level, indented
+and same-line suites, function and class bodies, like docstrings), so
+the sexp gate stays green; the frontend skips it only in class bodies
+and refuses it elsewhere as today (`def f: pass` stays refused).
+`Assign` and valued `AnnAssign` inside class bodies needed no change:
+they already print as generic block children (`(assign ...)`), with
+bare `x: T` spelling no line, so both sides round-tripped with zero
+mismatch before this slice (verified over the class corpus). The
+emitter keeps refusing `(class ...)` at the head without descending,
+so `emitdiff.sh` still passes unmodified.
+
+What changed in the building: the plan suggested the emitter might
+need a pass case, but it never sees one — straight-line subset files
+contain no classes and no passes, and class files refuse at the head.
+
 ## Single-inheritance bases (done)
 
 `.Pclass` admits one base in the header: `class D(B):` builds a NAME

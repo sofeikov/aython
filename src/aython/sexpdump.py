@@ -36,6 +36,7 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (augassign <op> (name x) <expr>)   op: one of + - * / // % & | ^ << >> **
     (expr <call>)
     (doc "<escaped>")             a bare str literal (docstring), skipped by codegen
+    (pass)                        a bare pass statement (class bodies only in the frontend)
     (class <name> (block ...))    methods spell as plain (def ...) inside
         (class <name> (base <expr>) (block ...))   single base only:
             a Name (``B``, ``object``) or a dotted chain (``m.B`` spells
@@ -349,6 +350,12 @@ class _Dumper:
     def statement(self, node: ast.stmt, depth: int, in_class: bool = False) -> str | None:
         """Render one statement node as a sexp string.
 
+        A bare ``pass`` spells ``(pass)`` everywhere syntactically
+        (like docstrings); the frontend skips it only in class bodies
+        and refuses it elsewhere. Class ``Assign`` and valued
+        ``AnnAssign`` print as generic block children (no special
+        shape), and bare ``x: T`` spells no line.
+
         Args:
             node: The statement to render.
             depth: Function-nesting depth (``def`` only at zero,
@@ -365,6 +372,8 @@ class _Dumper:
             SexpError: On any shape outside the syntactic subset.
         """
         line = getattr(node, "lineno", 1)
+        if isinstance(node, ast.Pass):
+            return "(pass)"
         if isinstance(node, ast.Assign):
             return self._assign(node)
         if isinstance(node, ast.AnnAssign):

@@ -206,11 +206,12 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     """
     global _in_handler_depth
     _in_handler_depth = 0
-    global _classes, _method_owner, _class_base, _class_methods
+    global _classes, _method_owner, _class_base, _class_methods, _class_values
     _classes = {}
     _method_owner = {}
     _class_base = {}
     _class_methods = {}
+    _class_values = {}
     variables: list[str] = []
     funcs: dict[str, list[str]] = {}
     for node in tree.body:
@@ -1424,6 +1425,93 @@ def _check_delete(node: ast.Delete, variables: list[str], funcs: dict[str, list[
     check_expr(target.slice, variables, funcs, scope)
 
 
+def _is_class_const(node: ast.expr) -> bool:
+    """Decide whether an expression is an admitted class-value constant.
+
+    Admitted shapes are int/float/str/bool/None literals and tuples
+    thereof recursively (including the empty tuple). A unary minus
+    over an int/float literal spells a negative constant (``-1``,
+    ``-2.5`` parse as ``UnaryOp``, not ``Constant``), including the
+    ``INT64_MIN`` magnitude spelling. Anything else (calls, displays
+    other than tuples, names, binops) is refused.
+
+    Args:
+        node: The value expression to test.
+
+    Returns:
+        True when the value may live in the class namespace.
+    """
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if value is None or isinstance(value, bool):
+            return True
+        if isinstance(value, int):
+            return INT64_MIN <= value <= INT64_MAX
+        if isinstance(value, float):
+            return True
+        if isinstance(value, str):
+            return value.isascii()
+        return False
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        operand = node.operand
+        if isinstance(operand, ast.Constant):
+            value = operand.value
+            if isinstance(value, bool):
+                return False
+            if isinstance(value, int):
+                return operand.value == ABS_LITERAL_MAX or INT64_MIN <= value <= INT64_MAX
+            if isinstance(value, float):
+                return True
+        return False
+    if isinstance(node, ast.Tuple):
+        return all(_is_class_const(elt) for elt in node.elts)
+    return False
+
+
+def _register_class_value(
+    cls: str, name: str, value: ast.expr, direct: set[str], direct_values: dict[str, ast.expr]
+) -> None:
+    """Register one class-level value, checking duplicates and shapes.
+
+    The value stays in the class namespace (never a module slot); at
+    construction codegen copies every resolved (name, const) pair into
+    the fresh instance dict base-first, so a subclass wins and
+    ``__init__`` runs after and may overwrite the same name.
+
+    Args:
+        cls: Class being registered.
+        name: Value name (plain ``Name`` target).
+        value: Value expression, which must be an admitted constant.
+        direct: Method shorts seen so far in this class (for same-class
+            collision checks when the value precedes the method).
+        direct_values: Direct value map being built (last-wins on
+            repeats in the same class, like CPython).
+
+    Raises:
+        FrontendError: On a dunder name, a builtin method-vocabulary
+            name, a same-class method collision, a program-wide method
+            collision (reads would refuse), or a non-constant shape
+            (calls, displays other than tuples, names, binops).
+    """
+    if name.startswith("__"):
+        raise _unsupported(f"dunder attribute {name!r} (only __init__ runs, at construction)")
+    if name in direct:
+        raise _unsupported(f"duplicate class value {name!r} (collides with method {cls}.{name})")
+    if name in direct_values:
+        # Same-class repeat: CPython lets the last win; keep that here
+        # (values are per-class, no dispatch involved).
+        pass
+    if name in METHOD_ARITIES:
+        raise _unsupported(f"class value {name!r} (builtin method name)")
+    if name in _method_owner:
+        raise _unsupported(
+            f"duplicate class value {name!r} (collides with method {_method_owner[name]}.{name}; method names must be unique)"
+        )
+    if not _is_class_const(value):
+        raise _unsupported(f"class value {name!r} (only int/float/str/bool/None/tuple constants)")
+    direct_values[name] = value
+
+
 def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     """Register one top-level class and flatten its methods.
 
@@ -1485,7 +1573,29 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
         ancestor = _class_base.get(ancestor)
     init_flat: str | None = None
     direct: set[str] = set()
+    direct_values: dict[str, ast.expr] = {}
     for stmt in node.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Assign):
+            if len(stmt.targets) != 1:
+                raise _unsupported("class value (single Name target only)")
+            target = stmt.targets[0]
+            if not isinstance(target, ast.Name):
+                raise _unsupported(f"class body {type(target).__name__} (methods, pass, docstrings, and NAME = const only)")
+            _register_class_value(cls, target.id, stmt.value, direct, direct_values)
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is None:
+                if not isinstance(stmt.target, ast.Name):
+                    raise _unsupported("class body annotated target (plain name only)")
+                continue
+            if not isinstance(stmt.target, ast.Name):
+                raise _unsupported(f"class body {type(stmt.target).__name__} (methods, pass, docstrings, and NAME = const only)")
+            _register_class_value(cls, stmt.target.id, stmt.value, direct, direct_values)
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
         if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         short = stmt.name
@@ -1505,6 +1615,13 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
             continue
         if short in METHOD_ARITIES:
             raise _unsupported(f"method {short} (builtin method name)")
+        if short in direct_values:
+            raise _unsupported(f"duplicate method {short!r} (collides with class value {cls}.{short})")
+        for other_cls, other_vals in _class_values.items():
+            if short in other_vals:
+                raise _unsupported(
+                    f"duplicate method {short!r} (collides with class value {other_cls}.{short}; method names must be unique)"
+                )
         if short in inherited:
             raise _unsupported(f"method {short} overrides {inherited[short]}.{short} (overrides not supported)")
         if short in _method_owner:
@@ -1526,6 +1643,7 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     _class_methods[cls] = direct
     _class_base[cls] = base
     _classes[cls] = init_flat
+    _class_values[cls] = direct_values
 
 
 def _register_class_base(node: ast.ClassDef, funcs: dict[str, list[str]]) -> str | None:
@@ -1635,16 +1753,23 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
 
 
 def _check_class(node: ast.ClassDef, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate one top-level class body (methods plus docstrings).
+    """Validate one top-level class body (methods, pass, values, docstrings).
 
     The class statement has one runtime effect: each method's defaults
     evaluate in the defining scope when the statement runs (codegen
     emits them at this point, like a ``def``). There is no class
     object: the body may hold only ``def`` methods (validated exactly
     like top-level functions, with the instance as an ordinary first
-    parameter), docstrings (skipped silently, like elsewhere), and bare
-    annotations (no-ops, like elsewhere). Class-level value attributes
-    are refused: there is no namespace object to hold them.
+    parameter), bare ``pass`` (skipped silently, like docstrings, but
+    only here — function and module ``pass`` stay refused), class-level
+    ``NAME = const`` and ``NAME: T = const`` values (int/float/str/
+    bool/None or tuples thereof, validated here and registered by
+    :func:`_register_class`; construction copies them into the fresh
+    instance dict base-first before ``__init__``), docstrings (skipped
+    silently, like elsewhere), and bare annotations (no-ops, like
+    elsewhere). Value targets stay unprefixed (the class namespace,
+    not module slots); their constant expressions validate against the
+    outer scope like method defaults (trivially true for constants).
 
     Args:
         node: The ``ClassDef`` node, already registered by
@@ -1665,6 +1790,24 @@ def _check_class(node: ast.ClassDef, variables: list[str], funcs: dict[str, list
     for stmt in node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_def(stmt, funcs, variables, None)
+        elif isinstance(stmt, ast.Pass):
+            pass
+        elif isinstance(stmt, ast.Assign):
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                raise _unsupported(f"class body {type(stmt.targets[0]).__name__ if stmt.targets else 'missing'} (methods, pass, docstrings, and NAME = const only)")
+            check_expr(stmt.value, variables, funcs, None)
+            if not _is_class_const(stmt.value):
+                raise _unsupported(f"class value {stmt.targets[0].id!r} (only int/float/str/bool/None/tuple constants)")
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is None:
+                if not isinstance(stmt.target, ast.Name):
+                    raise _unsupported("class body annotated target (plain name only)")
+                continue
+            if not isinstance(stmt.target, ast.Name):
+                raise _unsupported(f"class body {type(stmt.target).__name__} (methods, pass, docstrings, and NAME = const only)")
+            check_expr(stmt.value, variables, funcs, None)
+            if not _is_class_const(stmt.value):
+                raise _unsupported(f"class value {stmt.target.id!r} (only int/float/str/bool/None/tuple constants)")
         elif (
             isinstance(stmt, ast.Expr)
             and isinstance(stmt.value, ast.Constant)
@@ -1672,15 +1815,8 @@ def _check_class(node: ast.ClassDef, variables: list[str], funcs: dict[str, list
         ):
             if not stmt.value.value.isascii():
                 raise _unsupported("non-ascii str literal (bytes == chars only)")
-        elif (
-            isinstance(stmt, ast.AnnAssign)
-            and stmt.value is None
-            and isinstance(stmt.target, ast.Name)
-            and isinstance(stmt.target.ctx, ast.Store)
-        ):
-            pass
         else:
-            raise _unsupported("class body (methods and docstrings only)")
+            raise _unsupported("class body (methods, pass, docstrings, and NAME = const only)")
 
 
 def _check_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]], variables: list[str], scope: list[str] | None) -> None:
@@ -1812,11 +1948,15 @@ _in_handler_depth = 0
 # time with no receiver tracking — sound because overrides are
 # refused); ``_class_base`` maps each class to its direct base name or
 # None (no base, or the ``object`` no-op); ``_class_methods`` maps each
-# class to its own non-dunder method shorts for the override walk.
+# class to its own non-dunder method shorts for the override walk;
+# ``_class_values`` maps each class to its own direct value map
+# (name to constant expression; subclass overrides win by copy-down,
+# unlike method overrides which refuse).
 _classes: dict[str, str | None] = {}
 _method_owner: dict[str, str] = {}
 _class_base: dict[str, str | None] = {}
 _class_methods: dict[str, set[str]] = {}
+_class_values: dict[str, dict[str, ast.expr]] = {}
 # Bare ``object`` base spelling: a no-op like CPython's implicit
 # ``object`` (``class C(object):`` behaves exactly like ``class C:``).
 OBJECT_BASE_NAME = "object"

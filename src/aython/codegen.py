@@ -96,9 +96,14 @@ _func_flexible: dict[str, bool] = {}
 # the short name strips that prefix; a subclass inherits the nearest
 # base ``__init__`` through the validated ``bases``). Method names are
 # unique program-wide (the frontend refuses duplicates and overrides),
-# so a ``c.m(...)`` call resolves with no receiver tracking.
+# so a ``c.m(...)`` call resolves with no receiver tracking. Class
+# values (``NAME = const`` in the body) resolve base-first with the
+# subclass winning (copy-down, no dispatch): construction boxes each
+# resolved constant and setitems it into the fresh dict before
+# ``__init__`` runs.
 _cls_init: dict[str, str | None] = {}
 _cls_method_flat: dict[str, str] = {}
+_cls_values: dict[str, list[tuple[str, ast.expr]]] = {}
 _current_fn: str | None = None
 # Lexical try-nesting depth of the statement being emitted. _emit_try
 # bumps it around the body so _emit_return can pop every active handler
@@ -432,7 +437,7 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     """
     global _label_seq, _func_params, _func_flexible, _current_fn, _str_pool, _str_seq, _try_depth
     global _try_stack, _except_stack, _exc_base
-    global _cls_init, _cls_method_flat
+    global _cls_init, _cls_method_flat, _cls_values
     _label_seq = 0  # branch labels start over for each program
     _str_pool = {}
     _str_seq = 0  # literal pool likewise starts empty
@@ -443,7 +448,7 @@ def generate(tree: ast.Module, variables: list[str], funcs: dict[str, list[str]]
     _exc_base = SLOTS_PER_NODE * total_nodes + SPARE_SLOTS  # save area starts above statement temps
     _func_params = funcs
     _func_flexible = {name: _is_flexible(tree, name) for name in funcs}
-    _cls_init, _cls_method_flat = _class_tables(tree)
+    _cls_init, _cls_method_flat, _cls_values = _class_tables(tree)
     frame = Frame(var_index={name: i for i, name in enumerate(variables)}, nvars=len(variables))
     log.debug("codegen: nvars=%d funcs=%d", frame.nvars, len(funcs))
     lines = _file_header_lines()
@@ -1479,8 +1484,10 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
     return lines
 
 
-def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, str]]:
-    """Collect the class table, method resolver, and base chain from a validated tree.
+def _class_tables(
+    tree: ast.Module,
+) -> tuple[dict[str, str | None], dict[str, str], dict[str, list[tuple[str, ast.expr]]]]:
+    """Collect the class table, method resolver, base chain, and values from a validated tree.
 
     Methods arrive already renamed to ``<Class>__<method>`` by the
     frontend, so the short name strips that prefix. Conditional
@@ -1490,38 +1497,56 @@ def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, st
     resolved the same chain into its own table at registration, which
     is what makes ``C(...)`` with subclass-omitted ``__init__``
     validate); this walk repeats that resolution from the validated
-    ``bases`` so codegen never reads the frontend's tables.
+    ``bases`` so codegen never reads the frontend's tables. Class
+    values (``NAME = const`` and valued ``NAME: T = const`` with
+    int/float/str/bool/None or tuples thereof) collect per class and
+    resolve base-first with the subclass winning, like ``__init__``
+    but by copy-down (no dispatch involved, so value overrides stay
+    allowed where method overrides refuse).
 
     Args:
         tree: Validated module to walk.
 
     Returns:
-        A ``(init, flat)`` pair: class name to flattened ``__init__``
-        name (None when neither the class nor any ancestor defines
-        one), and method short name to flattened function name.
+        An ``(init, flat, values)`` triple: class name to flattened
+        ``__init__`` name (None when neither the class nor any ancestor
+        defines one), method short name to flattened function name, and
+        class name to its resolved ``[(name, const)]`` pairs base-first
+        (subclass wins on repeats).
     """
     init: dict[str, str | None] = {}
     flat: dict[str, str] = {}
     base_of: dict[str, str | None] = {}
+    direct_values: dict[str, dict[str, ast.expr]] = {}
 
     def _walk(stmts: list[ast.stmt]) -> None:
         """Collect class entries from one statement list, descending into compounds."""
         for stmt in stmts:
             if isinstance(stmt, ast.ClassDef):
                 found: str | None = None
-                for method in stmt.body:
-                    if not isinstance(method, ast.FunctionDef):
+                own_vals: dict[str, ast.expr] = {}
+                for sub in stmt.body:
+                    if isinstance(sub, ast.Assign):
+                        if len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                            own_vals[sub.targets[0].id] = sub.value
                         continue
-                    short = method.name[len(stmt.name) + 2:]
+                    if isinstance(sub, ast.AnnAssign):
+                        if sub.value is not None and isinstance(sub.target, ast.Name):
+                            own_vals[sub.target.id] = sub.value
+                        continue
+                    if not isinstance(sub, ast.FunctionDef):
+                        continue
+                    short = sub.name[len(stmt.name) + 2:]
                     if short.startswith("__"):
                         # Dunder methods live per-class (see the
                         # frontend): only ``__init__`` resolves, at
                         # construction through ``init`` below.
                         if short == "__init__":
-                            found = method.name
+                            found = sub.name
                         continue
-                    flat[short] = method.name
+                    flat[short] = sub.name
                 init[stmt.name] = found
+                direct_values[stmt.name] = own_vals
                 # The frontend admitted at most one plain-``Name``
                 # base naming a registered class; ``object`` and the
                 # erased builtin-exception bases (like a missing base)
@@ -1558,7 +1583,20 @@ def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, st
                 init[cls] = init[ancestor]
                 break
             ancestor = base_of.get(ancestor)
-    return init, flat
+    resolved: dict[str, list[tuple[str, ast.expr]]] = {}
+    for cls in init:
+        chain: list[str] = []
+        seen_chain: set[str] = set()
+        cursor: str | None = cls
+        while cursor is not None and cursor not in seen_chain and cursor in direct_values:
+            chain.append(cursor)
+            seen_chain.add(cursor)
+            cursor = base_of.get(cursor)
+        merged: dict[str, ast.expr] = {}
+        for link in reversed(chain):
+            merged.update(direct_values.get(link, {}))
+        resolved[cls] = list(merged.items())
+    return init, flat, resolved
 
 
 def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
@@ -2288,39 +2326,96 @@ def _emit_method_user_call(attr: str, receiver: ast.expr, node: ast.Call, frame:
     return lines
 
 
-def _emit_class_inst(cls: str, node: ast.Call, frame: Frame, depth: int) -> list[str]:
-    """Emit a ``C(...)`` instantiation: a fresh dict plus ``__init__``.
+def _emit_class_values(cls: str, frame: Frame, depth: int) -> list[str]:
+    """Emit the copy-down of one class's resolved constants into the instance.
 
-    Instances are plain dicts: ``dict_new`` allocates one, an extra
-    incref splits ownership (one ref for the ``__init__`` call, one
-    for the result), and the flattened ``<Class>____init__`` runs with
-    the instance as explicit first argument through the same fast or
-    general path a hand-written call would take. The ``__init__``
-    result is dropped (CPython ignores it too); the surviving
-    instance ref is the value. A class with no ``__init__`` anywhere
-    in its base chain skips the call: the bare dict is the value (the
-    frontend refused arguments there, so no arity check is needed).
+    Each ``(name, const)`` pair boxes fresh (ints, floats, strs, tuples
+    via the shared emitters; bools/None/empty tuple via the immortal
+    singletons) and setitems into the parked instance dict with a
+    pooled key string, releasing both temps after. Pairs arrive
+    base-first from :func:`_class_tables`, so a subclass overwrites its
+    base, and ``__init__`` (emitted after) may overwrite them again —
+    the same order CPython observes (class dict, then instance dict).
+
+    Args:
+        cls: Validated class name being instantiated.
+        frame: Caller frame layout for slots and temps.
+        depth: Temp base (the instance parks at ``depth``; this uses
+            ``depth + 1``/``depth + 2`` for key/value with constants
+            built above).
+
+    Returns:
+        Assembly lines populating the instance dict, or nothing when
+        neither the class nor any ancestor defines a value.
+    """
+    pairs = _cls_values.get(cls, [])
+    if not pairs:
+        return []
+    t_inst = _temp(frame, depth)
+    t_key = _temp(frame, depth + 1)
+    t_val = _temp(frame, depth + 2)
+    sub = depth + 3
+    lines = [f"# class {cls}: copy {len(pairs)} constant(s) into the instance (base-first)"]
+    for name, const in pairs:
+        lines += _emit_expr(const, frame, sub)
+        lines += [
+            f"mov {t_val}, rax  # park the owned const for {name!r}",
+        ]
+        lines += _emit_key_lines(name, frame, sub)
+        lines += [
+            f"mov {t_key}, rax  # park the owned key for {name!r}",
+            f"mov rdi, {t_inst}  # arg1 = instance (helper borrows it)",
+            f"mov rsi, {t_key}  # arg2 = key (helper borrows it)",
+            f"mov rdx, {t_val}  # arg3 = value (helper takes its own incref)",
+            f"call {RUNTIME_OBJ_SETITEM}  # inst[{name!r}] = const; old entry released inside",
+            f"mov rdi, {t_key}  # release our reference to the key",
+            f"call {RUNTIME_DECREF}  # (the dict keeps its own incref from the store)",
+            f"mov rdi, {t_val}  # release our reference to the const",
+            f"call {RUNTIME_DECREF}  # (the dict keeps its own incref from the store)",
+        ]
+    return lines
+
+
+def _emit_class_inst(cls: str, node: ast.Call, frame: Frame, depth: int) -> list[str]:
+    """Emit a ``C(...)`` instantiation: a fresh dict plus values plus ``__init__``.
+
+    Instances are plain dicts: ``dict_new`` allocates one, class-level
+    constants copy in next (base-first, so a subclass wins, reusing the
+    pooled key strings and the constant boxers with no new heap kind),
+    then an extra incref splits ownership (one ref for the ``__init__``
+    call, one for the result), and the flattened
+    ``<Class>____init__`` runs with the instance as explicit first
+    argument through the same fast or general path a hand-written call
+    would take. The ``__init__`` runs after the values, so it may
+    overwrite the same name (like CPython, where the instance dict
+    shadows the class dict). The ``__init__`` result is dropped
+    (CPython ignores it too); the surviving instance ref is the value.
+    A class with no ``__init__`` anywhere in its base chain skips the
+    call: the populated dict is the value (the frontend refused
+    arguments there, so no arity check is needed). All admitted values
+    are immutable, so sharing across instances is unobservable.
 
     Args:
         cls: Validated class name being instantiated.
         node: Validated call with any keyword/star shape.
         frame: Caller frame layout for slots and temps.
-        depth: Temp base (the instance parks at ``depth``; the call
-            builds above it).
+        depth: Temp base (the instance parks at ``depth``; values and
+            the call build above it).
 
     Returns:
         Assembly lines leaving the owned instance dict in rax.
     """
     t_inst = _temp(frame, depth)
     sub = depth + 1
-    lines = [f"# line {_line_no(node)}: {cls}(...) (fresh instance dict, init when defined)"]
+    lines = [f"# line {_line_no(node)}: {cls}(...) (fresh instance dict, values, init when defined)"]
     lines += [
         f"call {RUNTIME_DICT_NEW}  # rax = new owned empty dict: the instance namespace",
         f"mov {t_inst}, rax  # park the owned instance",
     ]
+    lines += _emit_class_values(cls, frame, depth)
     init = _cls_init.get(cls)
     if init is None:
-        lines.append(f"mov rax, {t_inst}  # no __init__: the bare dict is the value")
+        lines.append(f"mov rax, {t_inst}  # no __init__: the populated dict is the value")
         return lines
     lines += [
         f"mov rdi, {t_inst}  # arg = instance (helper borrows it)",

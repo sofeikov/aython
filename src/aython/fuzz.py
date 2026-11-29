@@ -4,8 +4,8 @@ Generates straight-line-plus-branches programs (assign, int/float
 arithmetic with promotion, lists, tuples, ``print``/``len``/``append``,
 str/dict/set methods, everyday builtins, comprehensions, ``in``/``is``,
 ``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``,
-non-recursive user functions, and single-inheritance class pairs),
-builds each with the judge pipeline, and
+non-recursive user functions, and single-inheritance class pairs with
+constant values), builds each with the judge pipeline, and
 compares ELF vs CPython exactly like ``judge.check_file`` does — but
 without needing a ``# mvp:`` marker, since the generator only emits
 in-subset constructs.
@@ -2308,23 +2308,76 @@ class Fuzzer:
             body.append("    return")
         return lines + body
 
+    def class_const_text(self) -> str:
+        """Render one class-value constant (int/float/str/bool/None/tuple).
+
+        Only immutable literals and tuples thereof, so construction
+        copy-down is unobservable sharing-safe on both sides. Ints stay
+        small (no overflow), floats come from the finite pool, strs from
+        the ASCII pool, and tuples nest at most once with 0-3 elements
+        (empty tuples included).
+
+        Returns:
+            Source text of the constant.
+        """
+        r = self.rng
+        roll = r.random()
+        if roll < 0.15:
+            return str(r.randint(0, 9))
+        if roll < 0.25:
+            return r.choice(FLOAT_LITERALS)
+        if roll < 0.35:
+            return repr(r.choice(STR_LITERALS))
+        if roll < 0.45:
+            return r.choice(["True", "False", "None"])
+        depth = 1 if r.random() < 0.3 else 0
+        n = r.randint(0, 3)
+        if n == 0:
+            return "()"
+        elts: list[str] = []
+        for _ in range(n):
+            sub = r.random()
+            if depth > 0 and sub < 0.2:
+                inner_n = r.randint(0, 2)
+                if inner_n == 0:
+                    elts.append("()")
+                else:
+                    inner = ", ".join(str(r.randint(0, 9)) for _ in range(inner_n))
+                    elts.append(f"({inner},)" if inner_n == 1 else f"({inner})")
+            elif sub < 0.35:
+                elts.append(str(r.randint(0, 9)))
+            elif sub < 0.5:
+                elts.append(r.choice(FLOAT_LITERALS))
+            elif sub < 0.65:
+                elts.append(repr(r.choice(STR_LITERALS)))
+            else:
+                elts.append(r.choice(["True", "False", "None"]))
+        if n == 1:
+            return f"({elts[0]},)"
+        return f"({', '.join(elts)})"
+
     def classop(self, env: Env) -> list[str]:
         """Render one base/subclass pair plus construction and calls.
 
         The base defines ``__init__`` (an int field with a small int
-        default) plus two int methods; the subclass adds two fresh
+        default) plus two int methods and one or two class-value
+        constants (``K1``, ``K2``: int/float/str/bool/None/tuple only,
+        so copy-down is sharing-safe); the subclass adds two fresh
         methods (never an override, so program-wide short-name
-        resolution stays sound) that call the inherited ones, with
-        either an inherited ``__init__`` (construction with zero or
-        one argument, exercising the chain) or its own two-field
-        ``__init__``. One base in four instead subclasses an erased
-        builtin exception (``ValueError`` and friends, which vanish at
-        compile time like ``object``), exercising the exception-base
-        slice with the same methods and construction. Every printed value is an int (method results
-        and attribute loads): instances themselves never print (that
-        spells the namespace here and an object address in CPython).
-        The instance binds a fresh name tracked nowhere, so later
-        statements cannot mistake it for a pool value.
+        resolution stays sound) that call the inherited ones, overrides
+        one value (subclass wins by copy-down, unlike method overrides
+        which stay refused) and adds a fresh one, with either an
+        inherited ``__init__`` (construction with zero or one argument,
+        exercising the chain) or its own two-field ``__init__``. One
+        base in four instead subclasses an erased builtin exception
+        (``ValueError`` and friends, which vanish at compile time like
+        ``object``), exercising the exception-base slice with the same
+        methods and construction. Every printed value is an int or an
+        immutable constant (method results, attribute loads, and class
+        values): instances themselves never print (that spells the
+        namespace here and an object address in CPython). The instance
+        binds a fresh name tracked nowhere, so later statements cannot
+        mistake it for a pool value.
 
         Args:
             env: Top-level tracked names; untouched (the instance and
@@ -2347,8 +2400,14 @@ class Fuzzer:
         exc_base = ""
         if r.random() < 0.25:
             exc_base = f"({r.choice(sorted(frontend.EXC_ERASED_BASES))})"
+        base_k1 = self.class_const_text()
+        base_k2 = self.class_const_text()
+        sub_k1 = self.class_const_text()
+        sub_k3 = self.class_const_text()
         lines = [
             f"class {base}{exc_base}:",
+            f"    K1 = {base_k1}",
+            f"    K2 = {base_k2}",
             f"    def __init__(self, a={field_default}):",
             "        self.n = a",
             f"    def {get}(self):",
@@ -2362,6 +2421,8 @@ class Fuzzer:
             other_default = r.randint(0, 9)
             lines += [
                 f"class {sub}({base}):",
+                f"    K1 = {sub_k1}",
+                f"    K3 = {sub_k3}",
                 f"    def __init__(self, a={field_default}, b={other_default}):",
                 "        self.n = a",
                 "        self.m = b",
@@ -2373,6 +2434,8 @@ class Fuzzer:
         else:
             lines += [
                 f"class {sub}({base}):",
+                f"    K1 = {sub_k1}",
+                f"    K3 = {sub_k3}",
                 f"    def {new}(self):",
                 f"        return self.{get}() + 1",
                 f"    def {extra}(self, k={extra_default}):",
@@ -2393,6 +2456,8 @@ class Fuzzer:
             lines.append(f"print({inst}.m)")
         else:
             lines.append(f"print({inst}.n)")
+        lines.append(f"print({inst}.K1)")
+        lines.append(f"print({inst}.K3)")
         return lines
 
     def program(self) -> str:
