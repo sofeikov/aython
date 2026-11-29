@@ -1523,9 +1523,11 @@ def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, st
                     flat[short] = method.name
                 init[stmt.name] = found
                 # The frontend admitted at most one plain-``Name``
-                # base naming a registered class; ``object`` (like a
-                # missing base) ends the chain, and anything else
-                # cannot survive validation.
+                # base naming a registered class; ``object`` and the
+                # erased builtin-exception bases (like a missing base)
+                # end the chain — none of them registers, so the
+                # ``ancestor in init`` walk below stops at once — and
+                # anything else cannot survive validation.
                 if len(stmt.bases) == 1 and isinstance(stmt.bases[0], ast.Name):
                     base_of[stmt.name] = stmt.bases[0].id
                 else:

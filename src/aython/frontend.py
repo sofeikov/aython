@@ -43,7 +43,9 @@ unpacking, ``a[i]`` target, or ``c.x`` instance-attribute target,
 single target only), ``AugAssign``
 (``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``import``/``from``-``import``
 (module level only, flattened as above), ``class`` (top-level only, at most one base naming a registered
-user class or the bare name ``object``; no decorators: methods become
+user class, the bare name ``object``, or a builtin exception kind
+(``Exception`` and the raisable kinds, plus ``BaseException``: all
+erased at compile time like ``object``); no decorators: methods become
 flattened functions, instances are plain dicts, subclasses inherit
 methods and ``__init__`` without overriding), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
@@ -1434,10 +1436,17 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     direct ``def`` children register: anything else in the body is
     refused later by :func:`_check_class`. At most one base is
     admitted: a registered user class (same or imported module,
-    already flattened), or the bare name ``object`` (a no-op, like
-    CPython's implicit ``object``). Registration runs in source
-    order, so a base defined later in the file is still unknown here
-    and refuses like any other unassigned name. A subclass inherits
+    already flattened), the bare name ``object`` (a no-op, like
+    CPython's implicit ``object``), or a builtin exception kind (every
+    ``EXC_KINDS`` name plus ``BaseException``: erased at compile time
+    exactly like ``object``, so instances stay plain dicts with no new
+    heap kind). The erasure is sound because user subclasses can never
+    be raised (``raise`` admits only the supported error kinds, never a
+    user class) and ``except`` matching consults only kind ids, never
+    inheritance — so the builtin base changes no runtime behavior.
+    Registration runs in source order, so a base defined later in the
+    file is still unknown here and refuses like any other unassigned
+    name. A subclass inherits
     its base chain's methods and nearest ``__init__`` without
     overriding: redefining an inherited non-dunder method refuses,
     which is what keeps program-wide short-name method resolution
@@ -1537,8 +1546,8 @@ def _register_class_base(node: ast.ClassDef, funcs: dict[str, list[str]]) -> str
 
     Returns:
         The direct base class name, or None when the header spells no
-        base (bare ``class C:``, empty ``class C():``, or the
-        ``object`` no-op).
+        base (bare ``class C:``, empty ``class C():``, the ``object``
+        no-op, or an erased builtin-exception base).
 
     Raises:
         FrontendError: On multiple bases, keyword bases, unknown or
@@ -1555,16 +1564,18 @@ def _register_class_base(node: ast.ClassDef, funcs: dict[str, list[str]]) -> str
     if isinstance(base, ast.Name):
         if base.id == OBJECT_BASE_NAME:
             return None
+        if base.id in EXC_ERASED_BASES:
+            return None
         if base.id in _classes:
             return base.id
         if base.id in funcs:
-            raise _unsupported(f"class base {base.id!r} is not a class (only user classes and object)")
+            raise _unsupported(f"class base {base.id!r} is not a class (only user classes, object, and builtin exceptions)")
         raise _unsupported(f"use of unassigned name {base.id!r} (assign before use)")
     if isinstance(base, ast.Attribute):
         root, steps = _flatten_attr_chain(base)
         if root is not None:
             spelled = root + "".join(f".{step}" for step in steps)
-            raise _unsupported(f"class base {spelled!r} is not a known class (only user classes and object)")
+            raise _unsupported(f"class base {spelled!r} is not a known class (only user classes, object, and builtin exceptions)")
     raise _unsupported("class bases (base must be a plain class name)")
 
 
@@ -1809,6 +1820,14 @@ _class_methods: dict[str, set[str]] = {}
 # Bare ``object`` base spelling: a no-op like CPython's implicit
 # ``object`` (``class C(object):`` behaves exactly like ``class C:``).
 OBJECT_BASE_NAME = "object"
+# Builtin exception names admittable as erased no-op class bases: every
+# ``EXC_KINDS`` name (``Exception`` plus the raisable error kinds) and
+# ``BaseException``. ``BaseException`` is not a raise/except kind, but
+# admitting it as an erased base is harmless — like ``object`` it
+# vanishes at compile time (asyncio's ``CancelledError(BaseException)``
+# is the motivating shape) — and anything else non-user (``str``,
+# unknown names) stays refused exactly as before.
+EXC_ERASED_BASES = frozenset(EXC_KINDS) | {"BaseException"}
 
 
 def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -2762,9 +2781,11 @@ class _ImportScope:
         plain ``B`` in a helper gains the module prefix (``m__B``), and
         ``m.B`` or ``a.b.C`` rewrites through the shared module-attribute
         chain logic; the bare name ``object`` is left alone (the no-op
-        base needs no prefix). Chained bases that the resolver cannot
-        flatten stay an ``Attribute`` and refuse later, naming the
-        written chain.
+        base needs no prefix), as is any erased builtin-exception base
+        (a builtin name is module-independent, so prefixing it would
+        only manufacture an unassigned name). Chained bases that the
+        resolver cannot flatten stay an ``Attribute`` and refuse later,
+        naming the written chain.
 
         Args:
             node: The ``ClassDef`` node to rewrite in place.
@@ -2787,7 +2808,8 @@ class _ImportScope:
             node.name = self.prefix() + original
         node.bases = [
             base
-            if isinstance(base, ast.Name) and base.id == OBJECT_BASE_NAME
+            if isinstance(base, ast.Name)
+            and (base.id == OBJECT_BASE_NAME or base.id in EXC_ERASED_BASES)
             else self.transform_expr(base)
             for base in node.bases
         ]

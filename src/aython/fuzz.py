@@ -2317,7 +2317,10 @@ class Fuzzer:
         resolution stays sound) that call the inherited ones, with
         either an inherited ``__init__`` (construction with zero or
         one argument, exercising the chain) or its own two-field
-        ``__init__``. Every printed value is an int (method results
+        ``__init__``. One base in four instead subclasses an erased
+        builtin exception (``ValueError`` and friends, which vanish at
+        compile time like ``object``), exercising the exception-base
+        slice with the same methods and construction. Every printed value is an int (method results
         and attribute loads): instances themselves never print (that
         spells the namespace here and an object address in CPython).
         The instance binds a fresh name tracked nowhere, so later
@@ -2341,8 +2344,11 @@ class Fuzzer:
         field_default = r.randint(0, 9)
         add_default = r.randint(0, 9)
         extra_default = r.randint(0, 9)
+        exc_base = ""
+        if r.random() < 0.25:
+            exc_base = f"({r.choice(sorted(frontend.EXC_ERASED_BASES))})"
         lines = [
-            f"class {base}:",
+            f"class {base}{exc_base}:",
             f"    def __init__(self, a={field_default}):",
             "        self.n = a",
             f"    def {get}(self):",
