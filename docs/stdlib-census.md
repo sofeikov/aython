@@ -157,6 +157,17 @@ the chain, including across modules. Accepted stays 25/637 (3.9%):
 the 7-file `class bases (inheritance not supported)` wall dissolved
 to zero (one multiple-inheritance remainder, `transports.py`, votes
 in its own bucket).
+
+## 2026-11-30: list slice stores (+0, floor holds 25)
+
+`a[lo:hi] = v` through a `list_slice_store` helper (clamps like
+loads, inverted spans anchor at `lo`, RHS snapshotted so `a[:] = a`
+works, grow-by-doubling); `del a[lo:hi]` lowers to a store of `[]`;
+stepped stores/deletions refuse at compile; non-list receivers abort
+`TypeError` at runtime (dict slice keys included — the subset has no
+slice objects, so CPython's identity-hashed slice key can't exist).
+Accepted stays 25/637 (3.9%): the 2-file `slices` wall dissolved
+(`pgo.py`, `tsan.py`, now blocked on the globals wall).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
