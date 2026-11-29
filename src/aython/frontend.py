@@ -456,7 +456,7 @@ def _check_attr_store_target(node: ast.Attribute, variables: list[str], funcs: d
 
 
 def _check_subscript_store_target(node: ast.Subscript, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate the ``a[i]`` target of a subscript store.
+    """Validate the ``a[i]`` or ``a[lo:hi]`` target of a subscript store.
 
     Args:
         node: The ``Subscript`` node in ``Store`` context.
@@ -466,8 +466,12 @@ def _check_subscript_store_target(node: ast.Subscript, variables: list[str], fun
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On slices, multi-indices, or non-name bases.
+        FrontendError: On stepped slices (``a[::2] = v`` stays refused:
+            extended stores need an exact length match), multi-indices,
+            or non-name bases.
     """
+    if isinstance(node.slice, ast.Slice) and node.slice.step is not None:
+        raise _unsupported("stepped slice store")
     _check_index(node.slice, variables, funcs, scope)
     base = node.value
     if isinstance(base, ast.Attribute):
@@ -864,7 +868,7 @@ def _check_compare(node: ast.Compare, variables: list[str], funcs: dict[str, lis
     check_expr(node.comparators[0], variables, funcs, scope)
 
 
-def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None, allow_slice: bool = False) -> None:
+def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a subscript index expression.
 
     Args:
@@ -872,21 +876,18 @@ def _check_index(node: ast.expr, variables: list[str], funcs: dict[str, list[str
             admitted, including negative ones; negativity adjusts by the
             length at runtime (``idx += len``) and aborts ``IndexError``
             only if still out of range. Slices admit optional bounds and
-            an optional step on loads (``a[lo:hi:step]`` with any part
-            omitted, including negative strides like ``a[::-1]``).
+            an optional step (``a[lo:hi:step]`` with any part omitted,
+            including negative strides like ``a[::-1]``); stores and
+            deletions refuse stepped slices in their own check, before
+            reaching this shared bound validation.
         variables: Module-level assigned names for top-level reads.
         funcs: Function table for validating the index expression.
         scope: Enclosing function slots, or None at module top level.
-        allow_slice: Whether ``a:b`` slices are admitted (loads only;
-            stores and multi-indices never allow them).
 
     Raises:
-        FrontendError: On slices (loads only), or
-            multi-dimensional indices.
+        FrontendError: On multi-dimensional indices.
     """
     if isinstance(node, ast.Slice):
-        if not allow_slice:
-            raise _unsupported("slices")
         if node.lower is not None:
             check_expr(node.lower, variables, funcs, scope)
         if node.upper is not None:
@@ -918,7 +919,7 @@ def _check_subscript_load(node: ast.Subscript, variables: list[str], funcs: dict
     if not isinstance(node.ctx, ast.Load):
         raise _unsupported("subscript store outside assignment")
     check_expr(node.value, variables, funcs, scope)
-    _check_index(node.slice, variables, funcs, scope, allow_slice=True)
+    _check_index(node.slice, variables, funcs, scope)
 
 
 def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -1380,12 +1381,15 @@ def _check_joinedstr(node: ast.JoinedStr, variables: list[str], funcs: dict[str,
 
 
 def _check_delete(node: ast.Delete, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate ``del d[k]`` / ``del a[i]`` (single index only).
+    """Validate ``del d[k]`` / ``del a[i]`` / ``del a[lo:hi]``.
 
     The base is read like any other load (no slot is created), so
     deleting from a never-assigned name is refused as a use-before-
-    assignment, matching a load. Slice deletion is refused; negative
-    indices abort ``IndexError`` at runtime, like loads.
+    assignment, matching a load. Slice deletion lowers to a slice
+    store of ``[]`` (bounds clamp like loads, so no ``IndexError``
+    is possible); stepped slice deletion stays refused like stepped
+    slice stores. Negative single indices abort ``IndexError`` at
+    runtime, like loads.
 
     Args:
         node: The ``Delete`` node; must hold exactly one subscript.
@@ -1395,7 +1399,7 @@ def _check_delete(node: ast.Delete, variables: list[str], funcs: dict[str, list[
 
     Raises:
         FrontendError: On multiple targets, non-subscript targets,
-            slices, or non-name bases.
+            stepped slices, multi-indices, or non-name bases.
     """
     if len(node.targets) != 1:
         raise _unsupported("multiple delete targets")
@@ -1403,7 +1407,13 @@ def _check_delete(node: ast.Delete, variables: list[str], funcs: dict[str, list[
     if not isinstance(target, ast.Subscript):
         raise _unsupported("del target (only del d[k] / del a[i] supported)")
     if isinstance(target.slice, ast.Slice):
-        raise _unsupported("del slice (single index only)")
+        if target.slice.step is not None:
+            raise _unsupported("stepped slice store")
+        if not isinstance(target.value, (ast.Name, ast.Attribute)):
+            raise _unsupported("del target on non-name")
+        check_expr(target.value, variables, funcs, scope)
+        _check_index(target.slice, variables, funcs, scope)
+        return
     if isinstance(target.slice, ast.Tuple):
         raise _unsupported("multiple indices")
     if not isinstance(target.value, (ast.Name, ast.Attribute)):

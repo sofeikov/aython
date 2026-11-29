@@ -1352,10 +1352,12 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Pae_target_ok  # yes: a plain name target
     cmp qword ptr [rbx], 31  # INDEX tag?
     je .Pae_target_ok  # yes: a subscript target
+    cmp qword ptr [rbx], 32  # SLICE tag?
+    je .Pae_target_ok  # yes: a slice-store target (bounds checked by the frontend)
     cmp qword ptr [rbx], 25  # ATTR tag?
     je .Pae_target_ok  # yes: an instance-attribute target
     cmp qword ptr [rbx], 28  # TUPLE tag?
-    jne .Pae_unsup  # no: calls, slices, literals cannot be assigned
+    jne .Pae_unsup  # no: calls, literals cannot be assigned
     cmp qword ptr [rbx + 16], 0  # empty tuple target?
     je .Pae_bad  # yes: () cannot be assigned, like CPython
     xor r15d, r15d  # r15d = element index for the name check
@@ -6022,6 +6024,19 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp byte ptr [rax], 0x5b  # "[" open bracket?
     jne .Pdel_unsup  # no: a subscript must follow the name
     add rbx, 32  # rbx = cursor past "["
+    cmp qword ptr [rbx], 4  # OP kind (maybe an absent lower bound)?
+    jne .Pdel_expr  # no: a lower-bound expression starts here
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pdel_expr  # no: a lower-bound expression starts here
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x3a  # ":" colon?
+    jne .Pdel_expr  # no: a lower-bound expression starts here
+    mov r15, r13  # r15 = base (mirrors .Ppost_sub: base lives in r15)
+    xor r13d, r13d  # r13 = 0: no lower bound
+    add rbx, 32  # rbx = cursor past ":"
+    mov r14, rbx  # r14 = cursor for the slice rest
+    jmp .Pdel_rest  # parse the upper bound and step
+.Pdel_expr:  # a plain first index at rbx: parse it
     mov rdi, rbx  # rdi = cursor for the index
     call .Pexpr  # rax = index, rdx = cursor past it
     test rax, rax  # index refused?
@@ -6037,7 +6052,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp al, 0x5d  # "]" close bracket?
     je .Pdel_close  # yes: a single plain index
     cmp al, 0x3a  # ":" colon?
-    je .Pdel_unsup  # yes: slice deletion is refused
+    je .Pdel_slice  # yes: slice deletion lowers to a slice store of []
     cmp al, 0x2c  # "," comma?
     je .Pdel_unsup  # yes: multiple indices are refused
     jmp .Pdel_bad  # anything else: junk inside the brackets
@@ -6061,6 +6076,146 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back to the caller with the DEL node
+.Pdel_slice:  # ":" at rbx with lower bound in r14, base NAME leaf in r13
+    mov r15, r13  # r15 = base (mirrors .Ppost_sub: base lives in r15)
+    mov r13, r14  # r13 = lower bound node
+    add rbx, 32  # rbx = cursor past ":"
+    mov r14, rbx  # r14 = cursor for the slice rest
+    jmp .Pdel_rest  # share the slice-rest path below
+.Pdel_rest:  # slice rest at r14: r13 = lower, r15 = base
+    cmp qword ptr [r14], 4  # OP kind?
+    jne .Pdel_hi  # no: an upper-bound expression starts here
+    cmp qword ptr [r14 + 16], 1  # single-byte operator?
+    jne .Pdel_hi  # no: an upper-bound expression starts here
+    mov rax, [r14 + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x3a  # ":" colon?
+    je .Pdel_step  # yes: no upper bound, parse the step
+    cmp al, 0x5d  # "]" close bracket?
+    je .Pdel_nostep  # yes: no upper bound and no step
+    jmp .Pdel_hi  # anything else: an upper-bound expression starts here
+.Pdel_hi:  # an upper bound at r14: parse it
+    mov rdi, r14  # rdi = cursor for the bound
+    call .Pexpr  # rax = bound, rdx = cursor past it
+    test rax, rax  # bound refused?
+    jz .Pdel_fail  # yes: unwind with 0 (rdx already the offender)
+    mov rbx, rax  # rbx = upper-bound node (cursor lives in r14 below)
+    mov r14, rdx  # r14 = cursor after the bound
+    cmp qword ptr [r14], 4  # OP kind?
+    jne .Pdel_bad  # no: junk inside brackets
+    cmp qword ptr [r14 + 16], 1  # single-byte operator?
+    jne .Pdel_bad  # no: junk inside brackets
+    mov rax, [r14 + 24]  # rax = operator text pointer
+    mov al, [rax]  # al = the operator byte
+    cmp al, 0x3a  # ":" colon?
+    je .Pdel_step2  # yes: parse the step
+    cmp al, 0x5d  # "]" close bracket?
+    je .Pdel_nostep2  # yes: no step
+    jmp .Pdel_bad  # anything else (a comma mixes tuple and slice): junk
+.Pdel_step:  # ":" at r14, no upper bound: parse the step
+    add r14, 32  # r14 = cursor past ":"
+    xor ebx, ebx  # rbx = 0: no upper bound
+    jmp .Pdel_step_bound  # share the step-bound path
+.Pdel_step2:  # ":" at r14 with an upper bound in rbx: parse the step
+    add r14, 32  # r14 = cursor past ":"
+    jmp .Pdel_step_bound  # share the step-bound path
+.Pdel_step_bound:  # step bound at r14: rbx = upper (0 absent)
+    cmp qword ptr [r14], 4  # OP kind (maybe a missing step)?
+    jne .Pdel_step_expr  # no: a step expression starts here
+    cmp qword ptr [r14 + 16], 1  # single-byte operator?
+    jne .Pdel_step_expr  # no: a step expression starts here
+    mov rax, [r14 + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x5d  # "]" close bracket?
+    jne .Pdel_step_expr  # no: a step expression starts here
+    jmp .Pdel_step_absent  # yes: no step bound
+.Pdel_step_expr:  # a step expression at r14: parse it
+    mov rdi, r14  # rdi = cursor for the bound
+    call .Pexpr  # rax = step, rdx = cursor past it
+    test rax, rax  # step refused?
+    jz .Pdel_fail  # yes: unwind with 0 (rdx already the offender)
+    push rax  # spill the step (validated with rcx below, no call)
+    mov r14, rdx  # r14 = cursor after the step
+    cmp qword ptr [r14], 4  # OP kind?
+    jne .Pdel_pop1_bad  # no: junk inside brackets (one spill to drop)
+    cmp qword ptr [r14 + 16], 1  # single-byte operator?
+    jne .Pdel_pop1_bad  # no: junk inside brackets
+    mov rcx, [r14 + 24]  # rcx = operator text pointer
+    cmp byte ptr [rcx], 0x5d  # "]" close bracket?
+    jne .Pdel_pop1_bad  # no: junk inside brackets
+    push r14  # spill the "]" cursor (seven pushes: still aligned)
+    jmp .Pdel_build  # share the slice build
+.Pdel_pop1_bad:  # one spill to drop before failing at r14
+    add rsp, 8  # drop the step spill
+    jmp .Pdel_bad  # refuse with "bad token"
+.Pdel_step_absent:  # "]" at r14: no step bound
+    push 0  # spill step 0 (pairs with the cursor push below)
+    push r14  # spill the "]" cursor (seven pushes: still aligned)
+    jmp .Pdel_build  # share the slice build
+.Pdel_build:  # stack holds [step, cursor]: r15 base, r13 lo, rbx hi
+    mov eax, [r15 + 8]  # eax = base line (low half of info)
+    mov rsi, rax  # rsi = line for the SLICE node
+    mov rdi, 32  # rdi = tag SLICE
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 4  # rcx = four children
+    call .Palloc  # rax = SLICE node (stack spills survive: untouched)
+    mov [rax + 24], r15  # child 0 = base
+    mov [rax + 32], r13  # child 1 = lower (0 when absent)
+    mov [rax + 40], rbx  # child 2 = upper (0 when absent)
+    pop r14  # r14 = "]" cursor
+    add r14, 32  # r14 = cursor past "]"
+    pop qword ptr [rax + 48]  # child 3 = step (0 when absent)
+    mov rbx, rax  # rbx = SLICE node (upper bound dead from here)
+    jmp .Pdel_wrap  # wrap the slice in a DEL node
+.Pdel_nostep:  # "]" at r14: r13 = lower, r15 = base, no upper, no step
+    mov eax, [r15 + 8]  # eax = base line (low half of info)
+    mov rsi, rax  # rsi = line for the SLICE node
+    mov rdi, 32  # rdi = tag SLICE
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 4  # rcx = four children
+    call .Palloc  # rax = SLICE node (r13/r14/r15 survive)
+    mov [rax + 24], r15  # child 0 = base
+    mov [rax + 32], r13  # child 1 = lower (0 when absent)
+    mov qword ptr [rax + 40], 0  # child 2 = no upper bound
+    mov qword ptr [rax + 48], 0  # child 3 = no step
+    mov rbx, rax  # rbx = SLICE node
+    add r14, 32  # r14 = cursor past "]"
+    jmp .Pdel_wrap  # wrap the slice in a DEL node
+.Pdel_nostep2:  # "]" at r14: rbx = upper, r13 = lower, r15 = base
+    mov eax, [r15 + 8]  # eax = base line (low half of info)
+    mov rsi, rax  # rsi = line for the SLICE node
+    mov rdi, 32  # rdi = tag SLICE
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 4  # rcx = four children
+    call .Palloc  # rax = SLICE node (rbx/r13/r14/r15 survive)
+    mov [rax + 24], r15  # child 0 = base
+    mov [rax + 32], r13  # child 1 = lower (0 when absent)
+    mov [rax + 40], rbx  # child 2 = upper
+    mov qword ptr [rax + 48], 0  # child 3 = no step
+    mov rbx, rax  # rbx = SLICE node
+    add r14, 32  # r14 = cursor past "]"
+    jmp .Pdel_wrap  # wrap the slice in a DEL node
+.Pdel_wrap:  # SLICE node in rbx, "]" cursor in r14, base in r15
+    cmp qword ptr [r14], 5  # NEWLINE kind?
+    jne .Pdel_wrap_bad  # no: trailing junk after the statement
+    mov eax, [r15 + 8]  # eax = base line (low half of info)
+    mov rsi, rax  # rsi = line for the DEL node
+    mov rdi, 10  # rdi = tag DEL
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 2  # rcx = two children
+    call .Palloc  # rax = DEL node (rbx/r14/r15 survive)
+    mov [rax + 24], r15  # child 0 = base name
+    mov [rax + 32], rbx  # child 1 = slice
+    add r14, 32  # r14 = cursor past NEWLINE
+    mov rdx, r14  # rdx = cursor past NEWLINE
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the DEL node
+.Pdel_wrap_bad:  # junk after the "]" at r14: rbx is dead, reuse it
+    mov rbx, r14  # rbx = offending token for the shared fail path
+    jmp .Pdel_bad  # refuse with "bad token"
 .Pdel_unsup:  # a refused "del" shape at rbx
     mov rdx, rbx  # rdx = offending token
     pop r15  # restore r15

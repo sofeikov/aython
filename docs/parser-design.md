@@ -331,6 +331,33 @@ message, different line) keeps its syntax-error path on both sides.
 `parser/emit.s` is unaffected: it refuses `(try ...)` at the head
 without descending, so `emitdiff.sh` still passes unmodified.
 
+## Slice stores (done)
+
+`a[lo:hi] = v` parses in `parse.s` (`.Pae_assign` accepts tag 32
+`SLICE` beside tag 31 `INDEX`) and prints as `(assign (slice
+<base> <lo> <hi> <step>) <value>)` through the generic assign
+printer — no printer change, and the reference (`sexpdump._subscript`
+with `store=True`) spells the same shape, so the sexp gate holds with
+both sides byte-identical. Stepped stores parse and print the same
+way; only the host frontend refuses them (`unsupported: stepped
+slice store`), so the gate never sees a refusal there.
+
+`del a[lo:hi]` parses in `parse.s` (`.Pdel` takes a slice-rest branch
+mirroring `.Psub_slice` with `DEL[base, SLICE[base,lo,hi,step]]`
+builds) and prints as `(del <base> (slice ...))` through the generic
+del printer; the reference renders the same string. An absent lower
+bound (`del a[:]`) checks for the colon before parsing an index,
+mirroring `.Ppost_sub`. `parser/emit.s` is unaffected: it refuses
+`(assign ...)` slice targets and `(del ...)` slice children like
+every other non-straight-line shape, so `emitdiff.sh` still passes
+unmodified.
+
+What changed in the building: the `.Pdel` slice rest duplicates the
+`.Psub_slice` bound logic with `DEL` terminal builds instead of
+chaining into `.Ppost_loop` (a shared tail was not possible: slice
+loads chain, deletions wrap). Junk after the closing bracket reports
+the bracket cursor, like the load path.
+
 ## Conventions (track-wide)
 
 - Same assembly standards as `runtime.s`: `.intel_syntax noprefix`,
