@@ -136,6 +136,16 @@ handler-less `else` stays refused (a CPython syntax error, reshaped
 into an `unsupported` refusal). Accepted stays 25/637 (3.9%): the
 1-file try-else wall (`_compat_pickle.py`) dissolved, now blocked on
 an unsupported except kind.
+
+## 2026-11-29: remaining augassign (+0, floor holds 25)
+
+`/=`, `//=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` each lower to
+`x = x OP e` through the existing binop helper (Name targets only;
+subscript targets refused; a fresh name aborts `TypeError` where
+CPython raises `NameError`, like the pre-existing `+=`). Accepted
+stays 25/637 (3.9%): no file had a remaining augassign op as its
+first blocker (the family is now complete: `+=`/`-=`/`*=`/`**=`
+plus the eight new ones).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
