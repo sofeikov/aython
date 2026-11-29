@@ -93,9 +93,10 @@ _func_flexible: dict[str, bool] = {}
 # the method resolver (short method name -> flattened function name).
 # Rebuilt once per generate() by walking the validated tree (methods
 # arrive already renamed to ``<Class>__<method>`` by the frontend, so
-# the short name strips that prefix). Method names are unique
-# program-wide (the frontend refuses duplicates), so a ``c.m(...)``
-# call resolves with no receiver tracking.
+# the short name strips that prefix; a subclass inherits the nearest
+# base ``__init__`` through the validated ``bases``). Method names are
+# unique program-wide (the frontend refuses duplicates and overrides),
+# so a ``c.m(...)`` call resolves with no receiver tracking.
 _cls_init: dict[str, str | None] = {}
 _cls_method_flat: dict[str, str] = {}
 _current_fn: str | None = None
@@ -1323,23 +1324,29 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
 
 
 def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, str]]:
-    """Collect the class table and method resolver from a validated tree.
+    """Collect the class table, method resolver, and base chain from a validated tree.
 
     Methods arrive already renamed to ``<Class>__<method>`` by the
     frontend, so the short name strips that prefix. Conditional
     classes (inside top-level compounds) count exactly like plain
-    ones; the frontend refused every other shape before this runs.
+    ones; the frontend refused every other shape before this runs. A
+    subclass inherits the nearest base ``__init__`` (the frontend
+    resolved the same chain into its own table at registration, which
+    is what makes ``C(...)`` with subclass-omitted ``__init__``
+    validate); this walk repeats that resolution from the validated
+    ``bases`` so codegen never reads the frontend's tables.
 
     Args:
         tree: Validated module to walk.
 
     Returns:
         A ``(init, flat)`` pair: class name to flattened ``__init__``
-        name (None when the class defines none), and method short name
-        to flattened function name.
+        name (None when neither the class nor any ancestor defines
+        one), and method short name to flattened function name.
     """
     init: dict[str, str | None] = {}
     flat: dict[str, str] = {}
+    base_of: dict[str, str | None] = {}
 
     def _walk(stmts: list[ast.stmt]) -> None:
         """Collect class entries from one statement list, descending into compounds."""
@@ -1359,6 +1366,14 @@ def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, st
                         continue
                     flat[short] = method.name
                 init[stmt.name] = found
+                # The frontend admitted at most one plain-``Name``
+                # base naming a registered class; ``object`` (like a
+                # missing base) ends the chain, and anything else
+                # cannot survive validation.
+                if len(stmt.bases) == 1 and isinstance(stmt.bases[0], ast.Name):
+                    base_of[stmt.name] = stmt.bases[0].id
+                else:
+                    base_of[stmt.name] = None
             elif isinstance(stmt, ast.If):
                 _walk(stmt.body)
                 _walk(stmt.orelse)
@@ -1372,6 +1387,19 @@ def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, st
                 _walk(stmt.finalbody)
 
     _walk(tree.body)
+    for cls, own in list(init.items()):
+        if own is not None:
+            continue
+        ancestor = base_of.get(cls)
+        seen = {cls}
+        while ancestor is not None and ancestor not in seen and ancestor in init:
+            # ``object`` never registers, so it ends the walk with
+            # the bare dict, exactly like a baseless class.
+            seen.add(ancestor)
+            if init[ancestor] is not None:
+                init[cls] = init[ancestor]
+                break
+            ancestor = base_of.get(ancestor)
     return init, flat
 
 
@@ -2111,9 +2139,9 @@ def _emit_class_inst(cls: str, node: ast.Call, frame: Frame, depth: int) -> list
     the instance as explicit first argument through the same fast or
     general path a hand-written call would take. The ``__init__``
     result is dropped (CPython ignores it too); the surviving
-    instance ref is the value. A class without ``__init__`` skips the
-    call: the bare dict is the value (the frontend refused arguments
-    there, so no arity check is needed).
+    instance ref is the value. A class with no ``__init__`` anywhere
+    in its base chain skips the call: the bare dict is the value (the
+    frontend refused arguments there, so no arity check is needed).
 
     Args:
         cls: Validated class name being instantiated.

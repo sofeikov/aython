@@ -3,8 +3,9 @@
 Generates straight-line-plus-branches programs (assign, int/float
 arithmetic with promotion, lists, tuples, ``print``/``len``/``append``,
 str/dict/set methods, everyday builtins, comprehensions, ``in``/``is``,
-``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``, and
-non-recursive user functions), builds each with the judge pipeline, and
+``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``,
+non-recursive user functions, and single-inheritance class pairs),
+builds each with the judge pipeline, and
 compares ELF vs CPython exactly like ``judge.check_file`` does — but
 without needing a ``# mvp:`` marker, since the generator only emits
 in-subset constructs.
@@ -621,9 +622,10 @@ class Fuzzer:
 
         Loop bodies skip ``if`` (the increment must stay unconditional)
         and function bodies are validated against their own scope.
-        Classes are out of scope for generation: no ``class`` statement,
-        instantiation, or attribute access is ever emitted (only builtin
-        method calls on plain containers).
+        Classes are emitted only by :meth:`classop` (one base/subclass
+        pair per program, top level): no ``class`` statement,
+        instantiation, or attribute access is ever emitted here (only
+        builtin method calls on plain containers).
 
         Args:
             env: Tracked names; updated in place for assignments.
@@ -2186,10 +2188,92 @@ class Fuzzer:
             body.append("    return")
         return lines + body
 
+    def classop(self, env: Env) -> list[str]:
+        """Render one base/subclass pair plus construction and calls.
+
+        The base defines ``__init__`` (an int field with a small int
+        default) plus two int methods; the subclass adds two fresh
+        methods (never an override, so program-wide short-name
+        resolution stays sound) that call the inherited ones, with
+        either an inherited ``__init__`` (construction with zero or
+        one argument, exercising the chain) or its own two-field
+        ``__init__``. Every printed value is an int (method results
+        and attribute loads): instances themselves never print (that
+        spells the namespace here and an object address in CPython).
+        The instance binds a fresh name tracked nowhere, so later
+        statements cannot mistake it for a pool value.
+
+        Args:
+            env: Top-level tracked names; untouched (the instance and
+                its fields live outside every pool).
+
+        Returns:
+            Source lines for the two class statements, one
+            construction, and several inherited-call prints.
+        """
+        r = self.rng
+        base = self.fresh("B")
+        sub = self.fresh("D")
+        get = self.fresh("g")
+        add = self.fresh("h")
+        new = self.fresh("k")
+        extra = self.fresh("w")
+        field_default = r.randint(0, 9)
+        add_default = r.randint(0, 9)
+        extra_default = r.randint(0, 9)
+        lines = [
+            f"class {base}:",
+            f"    def __init__(self, a={field_default}):",
+            "        self.n = a",
+            f"    def {get}(self):",
+            "        return self.n",
+            f"    def {add}(self, k={add_default}):",
+            "        self.n = self.n + k",
+            "        return self.n",
+        ]
+        own_init = r.random() < 0.5
+        if own_init:
+            other_default = r.randint(0, 9)
+            lines += [
+                f"class {sub}({base}):",
+                f"    def __init__(self, a={field_default}, b={other_default}):",
+                "        self.n = a",
+                "        self.m = b",
+                f"    def {new}(self):",
+                "        return self.n + self.m",
+                f"    def {extra}(self, k={extra_default}):",
+                f"        return self.{add}(k) + self.{get}()",
+            ]
+        else:
+            lines += [
+                f"class {sub}({base}):",
+                f"    def {new}(self):",
+                f"        return self.{get}() + 1",
+                f"    def {extra}(self, k={extra_default}):",
+                f"        return self.{add}(k) + self.{get}()",
+            ]
+        inst = self.fresh("i")
+        if r.random() < 0.5:
+            lines.append(f"{inst} = {sub}()")
+        else:
+            lines.append(f"{inst} = {sub}({r.randint(0, 9)})")
+        lines.append(f"print({inst}.{get}())")
+        lines.append(f"print({inst}.{new}())")
+        if r.random() < 0.5:
+            lines.append(f"print({inst}.{extra}())")
+        else:
+            lines.append(f"print({inst}.{extra}({r.randint(0, 9)}))")
+        if own_init:
+            lines.append(f"print({inst}.m)")
+        else:
+            lines.append(f"print({inst}.n)")
+        return lines
+
     def program(self) -> str:
         """Render one complete terminating program.
 
-        Functions come first (top-level ``def``), then main-line code
+        Functions come first (top-level ``def``), then an optional
+        base/subclass pair, then main-line code
         with calls only to already-defined functions. An ``# mvp-argv:``
         header is emitted when this program reads ``argv`` (extras are
         chosen first so indexed loads stay in range), and a bare
@@ -2211,6 +2295,8 @@ class Fuzzer:
             env.funcs[fname] = self.flex_sig(fi)
         for fname, sig in env.funcs.items():
             chunks.extend(self.funcdef(env, fname, sig))
+        if r.random() < 0.4:
+            chunks.extend(self.classop(env))
         for _ in range(r.randint(3, MAX_STMTS)):
             chunks.extend(self.top_stmt(env))
         body = "\n".join(chunks)

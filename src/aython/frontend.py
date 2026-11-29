@@ -42,9 +42,10 @@ Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
 unpacking, ``a[i]`` target, or ``c.x`` instance-attribute target,
 single target only), ``AugAssign``
 (``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``import``/``from``-``import``
-(module level only, flattened as above), ``class`` (top-level only, no
-bases or decorators: methods become flattened functions, instances are
-plain dicts), ``If``/``elif``/``else`` with any
+(module level only, flattened as above), ``class`` (top-level only, at most one base naming a registered
+user class or the bare name ``object``; no decorators: methods become
+flattened functions, instances are plain dicts, subclasses inherit
+methods and ``__init__`` without overriding), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
@@ -203,9 +204,11 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     """
     global _in_handler_depth
     _in_handler_depth = 0
-    global _classes, _method_owner
+    global _classes, _method_owner, _class_base, _class_methods
     _classes = {}
     _method_owner = {}
+    _class_base = {}
+    _class_methods = {}
     variables: list[str] = []
     funcs: dict[str, list[str]] = {}
     for node in tree.body:
@@ -1112,8 +1115,10 @@ def _check_class_call(
 
     Arguments validate exactly like a user-function call's (keywords,
     ``*``/``**`` unpacking admitted: they forward to ``__init__``).
-    A class without ``__init__`` takes no arguments: anything passed
-    is refused at compile time (CPython raises ``TypeError`` there).
+    A class with no ``__init__`` anywhere in its base chain takes no
+    arguments: anything passed is refused at compile time (CPython
+    raises ``TypeError`` there); a subclass otherwise inherits the
+    nearest base ``__init__`` (see ``_register_class``).
 
     Args:
         node: The ``Call`` node constructing the instance.
@@ -1417,7 +1422,16 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     first parameter is the instance, an ordinary adopted argument);
     the class itself binds no slot and gains no runtime object. Only
     direct ``def`` children register: anything else in the body is
-    refused later by :func:`_check_class`.
+    refused later by :func:`_check_class`. At most one base is
+    admitted: a registered user class (same or imported module,
+    already flattened), or the bare name ``object`` (a no-op, like
+    CPython's implicit ``object``). Registration runs in source
+    order, so a base defined later in the file is still unknown here
+    and refuses like any other unassigned name. A subclass inherits
+    its base chain's methods and nearest ``__init__`` without
+    overriding: redefining an inherited non-dunder method refuses,
+    which is what keeps program-wide short-name method resolution
+    sound with no runtime change.
 
     Args:
         node: The ``ClassDef`` node with a bare name.
@@ -1425,24 +1439,33 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
             method.
 
     Raises:
-        FrontendError: On base classes (no inheritance), decorators,
-            a duplicate class, a name taken by a ``def``, a builtin
-            method-vocabulary name, or a method name defined in two
-            classes (calls resolve at compile time, so names stay
-            unique program-wide). Method signatures reuse
-            ``_register_def`` rules (flexible signatures admitted;
-            decorated, async, and positional-only refused).
+        FrontendError: On base classes beyond one (multiple
+            inheritance), keyword bases, unknown or forward-ref bases
+            (named like an unassigned name), non-class bases, base
+            overrides, decorators, a duplicate class, a name taken by
+            a ``def``, a builtin method-vocabulary name, or a method
+            name defined in two unrelated classes (calls resolve at
+            compile time, so names stay unique program-wide). Method
+            signatures reuse ``_register_def`` rules (flexible
+            signatures admitted; decorated, async, and positional-only
+            refused).
     """
     cls = node.name
     if node.decorator_list:
         raise _unsupported("decorated class (plain class only)")
-    if node.bases or node.keywords:
-        raise _unsupported("class bases (inheritance not supported)")
+    base = _register_class_base(node, funcs)
     if cls in _classes:
         raise _unsupported(f"duplicate class {cls}")
     if cls in funcs:
         raise _unsupported(f"duplicate class {cls} (name taken by def)")
+    inherited: dict[str, str] = {}
+    ancestor = base
+    while ancestor is not None:
+        for owned in _class_methods.get(ancestor, ()):
+            inherited.setdefault(owned, ancestor)
+        ancestor = _class_base.get(ancestor)
     init_flat: str | None = None
+    direct: set[str] = set()
     for stmt in node.body:
         if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -1451,7 +1474,11 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
             # Dunder methods live per-class: only ``__init__`` ever
             # runs (at construction, where the class is known from
             # syntax), so they skip the program-wide method table and
-            # ``c.__x`` uses refuse as dunder attributes elsewhere.
+            # ``c.__x`` uses refuse as dunder attributes elsewhere. A
+            # subclass may define its own ``__init__`` or inherit the
+            # nearest base one (walked below): the exemption that
+            # keeps construction per-class while every other method
+            # name stays unique.
             stmt.name = f"{cls}__{short}"
             _register_def(stmt, funcs)
             if short == "__init__":
@@ -1459,6 +1486,8 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
             continue
         if short in METHOD_ARITIES:
             raise _unsupported(f"method {short} (builtin method name)")
+        if short in inherited:
+            raise _unsupported(f"method {short} overrides {inherited[short]}.{short} (overrides not supported)")
         if short in _method_owner:
             raise _unsupported(
                 f"method {short} defined in multiple classes "
@@ -1467,7 +1496,66 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
         stmt.name = f"{cls}__{short}"
         _register_def(stmt, funcs)
         _method_owner[short] = cls
+        direct.add(short)
+    if init_flat is None and base is not None:
+        ancestor = base
+        while ancestor is not None:
+            if _classes[ancestor] is not None:
+                init_flat = _classes[ancestor]
+                break
+            ancestor = _class_base.get(ancestor)
+    _class_methods[cls] = direct
+    _class_base[cls] = base
     _classes[cls] = init_flat
+
+
+def _register_class_base(node: ast.ClassDef, funcs: dict[str, list[str]]) -> str | None:
+    """Resolve one class header's base list to a direct base name.
+
+    At most one base is admitted, and it must already be registered
+    (registration runs in source order, so forward references refuse
+    here). The base arrives already flattened by
+    :meth:`_ImportScope.transform_class`: a plain ``B`` in a helper
+    module gained the module prefix, and ``m.B`` rewrote to the flat
+    name through the module-attribute chain — so only a ``Name`` can
+    resolve, and any surviving ``Attribute`` names a non-module chain.
+
+    Args:
+        node: The ``ClassDef`` node whose base list to resolve.
+        funcs: Function table, distinguishing a ``def`` name from an
+            unknown one.
+
+    Returns:
+        The direct base class name, or None when the header spells no
+        base (bare ``class C:``, empty ``class C():``, or the
+        ``object`` no-op).
+
+    Raises:
+        FrontendError: On multiple bases, keyword bases, unknown or
+            forward-ref bases (named like an unassigned name),
+            non-class bases, or non-name bases.
+    """
+    if node.keywords:
+        raise _unsupported("class bases (keyword bases not supported)")
+    if len(node.bases) > 1:
+        raise _unsupported("class bases (multiple inheritance not supported)")
+    if not node.bases:
+        return None
+    base = node.bases[0]
+    if isinstance(base, ast.Name):
+        if base.id == OBJECT_BASE_NAME:
+            return None
+        if base.id in _classes:
+            return base.id
+        if base.id in funcs:
+            raise _unsupported(f"class base {base.id!r} is not a class (only user classes and object)")
+        raise _unsupported(f"use of unassigned name {base.id!r} (assign before use)")
+    if isinstance(base, ast.Attribute):
+        root, steps = _flatten_attr_chain(base)
+        if root is not None:
+            spelled = root + "".join(f".{step}" for step in steps)
+            raise _unsupported(f"class base {spelled!r} is not a known class (only user classes and object)")
+    raise _unsupported("class bases (base must be a plain class name)")
 
 
 def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]]) -> None:
@@ -1696,11 +1784,21 @@ _in_handler_depth = 0
 # ``<Class>__<method>`` functions and instances are plain dicts), so
 # they live beside — not inside — the ``funcs`` table. ``_classes``
 # maps each class name to its flattened ``__init__`` name or None when
-# the class defines none; ``_method_owner`` maps each method short name
-# to its defining class (names are unique program-wide, so a method
-# call resolves at compile time with no receiver tracking).
+# neither it nor any ancestor defines one (a subclass inherits the
+# nearest base ``__init__``, since construction is per-class syntax);
+# ``_method_owner`` maps each method short name to its defining class
+# (names are unique program-wide, so a method call resolves at compile
+# time with no receiver tracking — sound because overrides are
+# refused); ``_class_base`` maps each class to its direct base name or
+# None (no base, or the ``object`` no-op); ``_class_methods`` maps each
+# class to its own non-dunder method shorts for the override walk.
 _classes: dict[str, str | None] = {}
 _method_owner: dict[str, str] = {}
+_class_base: dict[str, str | None] = {}
+_class_methods: dict[str, set[str]] = {}
+# Bare ``object`` base spelling: a no-op like CPython's implicit
+# ``object`` (``class C(object):`` behaves exactly like ``class C:``).
+OBJECT_BASE_NAME = "object"
 
 
 def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
@@ -2640,7 +2738,7 @@ class _ImportScope:
         self.mod_alias.pop(name, None)
 
     def transform_class(self, node: ast.ClassDef) -> ast.stmt:
-        """Rewrite one class and its method bodies with module prefix.
+        """Rewrite one class, its bases, and its method bodies with module prefix.
 
         Entry-module classes keep their name (empty prefix); helper-module
         classes gain the module prefix (``C`` in ``m.py`` becomes
@@ -2650,19 +2748,26 @@ class _ImportScope:
         ``<Class>__<method>`` happens at registration) while its defaults
         and body rewrite with a method-locals child scope, so
         ``mod.attr`` uses inside methods resolve exactly like top-level
-        function bodies.
+        function bodies. Bases rewrite like any other expression: a
+        plain ``B`` in a helper gains the module prefix (``m__B``), and
+        ``m.B`` or ``a.b.C`` rewrites through the shared module-attribute
+        chain logic; the bare name ``object`` is left alone (the no-op
+        base needs no prefix). Chained bases that the resolver cannot
+        flatten stay an ``Attribute`` and refuse later, naming the
+        written chain.
 
         Args:
             node: The ``ClassDef`` node to rewrite in place.
 
         Returns:
-            The same node, with name prefixed and method bodies rewritten.
+            The same node, with name, bases, and method bodies rewritten.
 
         Raises:
             FrontendError: Never here (in-function classes pass
                 through: validation refuses them as nested; unsupported
                 shapes refuse later during validation, naming the
-                feature).
+                feature; bare module names in base position refuse
+                through the shared module-as-value rule).
         """
         if self.in_function:
             return node
@@ -2670,6 +2775,12 @@ class _ImportScope:
         self.drop_binding(original)
         if self.modname != ENTRY_MODULE:
             node.name = self.prefix() + original
+        node.bases = [
+            base
+            if isinstance(base, ast.Name) and base.id == OBJECT_BASE_NAME
+            else self.transform_expr(base)
+            for base in node.bases
+        ]
         for method in node.body:
             if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
