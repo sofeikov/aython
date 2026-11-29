@@ -72,8 +72,9 @@ and indentation are suppressed inside `([{` brackets, like CPython.
    `(as X Y)`, byte-identical to the `sexpdump.py` reference. The
    level is the leading-dot count (0 for absolute imports); a missing
    module (`from . import m`, level 1) spells an empty `(name )` child
-   so the module slot stays in place. Dotted modules (including dotted
-   parts after relative dots) and star imports refuse `unsupported` on
+   so the module slot stays in place. Absolute dotted modules spell
+   with their dots (`(name a.b)`, `(as a.b c)`); dotted parts after
+   relative dots and star imports refuse `unsupported` on
    both sides; parenthesized name lists refuse `bad token` on both
    sides; every other malformed shape refuses `bad token` on both
    sides. The emitter refuses the new nodes like every other
@@ -213,15 +214,19 @@ counts the leading dots into the `FROM` aux word (the level: 0 for
 absolute imports, 1 for `from .`, 2 for `from ..`); `import` right
 after the dots means the module is absent (`from . import m`), spelled
 as an empty `(name )` leaf, while a `NAME` there is the module (a dot
-after it is a dotted module, refused). Dotted modules (including
-dotted parts after relative dots) and star imports refuse
-`unsupported` at the offending token; parenthesized name lists and
-every other malformed shape refuse `bad token`. The reference mirrors
-each rule (including the segment scan that keeps parenthesized lists
-a `bad token` refusal), so the sexp gate holds on importing corpus
-files, relative ones included. The tree printer spells the new nodes
+after an absolute module extends the leaf across the adjacent dotted
+parts by pointer arithmetic, exactly like floats reassemble from
+adjacent tokens; a dot on a relative import, or a spaced dot, is
+refused). Dotted parts after relative dots, dotted from-aliases, and
+star imports refuse `unsupported` at the offending token;
+parenthesized name lists and every other malformed shape refuse `bad
+token`. The reference mirrors each rule (including the segment scans
+that keep parenthesized lists a `bad token` refusal and spaced dots an
+`unsupported` refusal), so the sexp gate holds on importing corpus
+files, dotted ones included. The tree printer spells the new nodes
 with the generic head-plus-kids shape (`(import` / `(from <level>`,
-`(as` spelled from the two leaf texts), and the emitter refuses them
+`(as` spelled from the two leaf texts, dotted modules spelling their
+dots inside the leaf text), and the emitter refuses them
 like every other non-straight-line shape, so `emitdiff.sh` still
 passes unmodified.
 
@@ -230,7 +235,12 @@ refused, but the frontend slice needed them, so `FROM` carries the dot
 level in aux (absolute imports spell `(from 0 ...)` too — both sides
 moved together, keeping the gate at zero mismatch) and the frontend
 refuses only what packages would need (level 3+ as above the
-top-level package, dotted parts after the dots).
+top-level package, dotted parts after the dots). The dotted-imports
+slice then taught both sides absolute dotted modules (`import a.b`,
+`from a.b import x`, `import a.b as c`): one `(name a.b)` / `(as a.b
+c)` leaf with the dots inside, extended in assembly by the shared
+`.Pial_dot` routine (which drops its own return address before
+refusing, since the import-failure labels pop the import frame).
 
 ## Classes (done)
 

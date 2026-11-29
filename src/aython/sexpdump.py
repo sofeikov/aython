@@ -56,8 +56,10 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
         absolute imports); (<mod>) is (name <mod>), or (name ) when the
         module is absent (``from . import m``); alias: (name <f>) | (as <f> <local>)
 
-    Dotted module names (``import a.b``, ``from .pkg.mod import x``) and
-    star imports (``from m import *``) are refused on both sides with
+    Absolute dotted modules (``import a.b``, ``from a.b import x``) spell
+    with their dots (``(name a.b)``, ``(as a.b c)``); dotted parts after
+    relative dots (``from .pkg.mod import x``) and star imports
+    (``from m import *``) are refused on both sides with
     ``unsupported``; parenthesized name lists (``from m import (a, b)``)
     are refused on both sides with ``bad token``. The sexp spells the
     level of plain relative imports (``from .`` is 1, ``from ..`` is 2).
@@ -82,6 +84,7 @@ covers recognized-but-refused shapes.
 
 import ast
 import logging
+import re
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -163,6 +166,12 @@ def _bad_token(line: int) -> SexpError:
         A ``SexpError`` spelling ``parser: bad token (line <N>)``.
     """
     return SexpError(f"parser: bad token (line {line})")
+
+
+# A dot with whitespace on either side inside an absolute import
+# statement spells spaced dots (``a . b``), which the assembly parser
+# refuses (it reassembles dotted modules from adjacent tokens only).
+_SPACED_DOT_RE = re.compile(r"\.\s|\s\.")
 
 
 def _unsupported(line: int) -> SexpError:
@@ -664,6 +673,12 @@ class _Dumper:
     def _import(self, node: ast.Import) -> str:
         """Render an ``import m [, n [as l]]`` statement.
 
+        Absolute dotted modules spell with their dots (``import a.b``
+        is ``(name a.b)``); the assembly parser reassembles them from
+        adjacent tokens by pointer arithmetic, so spaced dots (``a .
+        b``) are refused on both sides (like floats, which reassemble
+        from adjacent tokens the same way).
+
         Args:
             node: The ``Import`` node with one or more aliases.
 
@@ -671,12 +686,14 @@ class _Dumper:
             The ``(import ...)`` sexp with one child per alias.
 
         Raises:
-            SexpError: On dotted module names or dotted aliases.
+            SexpError: On dotted aliases or spaced dots.
         """
         line = node.lineno
+        if _SPACED_DOT_RE.search(self._segment(node)):
+            raise _unsupported(line)
         parts: list[str] = []
         for alias in node.names:
-            if "." in alias.name or (alias.asname is not None and "." in alias.asname):
+            if alias.asname is not None and "." in alias.asname:
                 raise _unsupported(line)
             if alias.asname is not None:
                 parts.append(f"(as {alias.name} {alias.asname})")
@@ -690,21 +707,27 @@ class _Dumper:
         Level 0 is an absolute import; level 1+ counts the leading dots
         (``from .`` is 1, ``from ..`` is 2). A missing module (``from .
         import m``) spells an empty ``(name )`` child, so the module slot
-        stays in place and the aliases after it stay unambiguous.
+        stays in place and the aliases after it stay unambiguous. An
+        absolute dotted module spells with its dots (``from a.b import
+        x`` is ``(from 0 (name a.b) ...)``); dotted parts after relative
+        dots stay refused.
 
         Args:
-            node: The ``ImportFrom`` node with a plain module and names.
+            node: The ``ImportFrom`` node with a module and names.
 
         Returns:
             The ``(from <level> (<mod>) ...)`` sexp with one child per name.
 
         Raises:
-            SexpError: On dotted modules, star imports, dotted names
-                (``unsupported``), or parenthesized lists (``bad token``).
+            SexpError: On dotted modules after relative dots, star
+                imports, dotted names (``unsupported``), or parenthesized
+                lists (``bad token``).
         """
         line = node.lineno
         level = node.level
-        if node.module is not None and "." in node.module:
+        if node.module is not None and "." in node.module and level > 0:
+            raise _unsupported(line)
+        if level == 0 and _SPACED_DOT_RE.search(self._segment(node)):
             raise _unsupported(line)
         if "(" in self._segment(node):
             raise _bad_token(line)
