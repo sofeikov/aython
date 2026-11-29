@@ -40,7 +40,8 @@ unassigned globals), while from-imports bind true locals and work.
 
 Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
 unpacking, ``a[i]`` target, or ``c.x`` instance-attribute target,
-single target only), ``AugAssign``
+single target only; or a multi-target ``Name = Name = value`` chain
+binding one shared value left to right), ``AugAssign``
 (``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``import``/``from``-``import``
 (module level only, flattened as above), ``class`` (top-level only, any number of bases each naming a
 registered user class, the bare name ``object``, or a builtin
@@ -349,17 +350,28 @@ def _remember(variables: list[str], name: str) -> None:
 def _check_assign(node: ast.Assign, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
     """Validate a plain assignment statement.
 
+    A multi-target chain (``a = b = value``) binds one shared value
+    left to right: every target must be a plain ``Name`` in ``Store``
+    context (names may repeat: ``x = x = v`` binds twice, like
+    CPython, since each store takes its own shared reference). The
+    value is validated before any target binds, so ``x = y = x`` with
+    a fresh ``x`` refuses exactly like the single-target ``x = x + 1``.
+
     Args:
-        node: The ``Assign`` node; must have exactly one target.
+        node: The ``Assign`` node; one target of any admitted shape,
+            or two-plus plain-``Name`` targets.
         variables: Ordered accumulator of variable names.
         funcs: Function table for validating the value expression.
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On multiple targets or unsupported target kinds.
+        FrontendError: On mixed shapes (subscript, attribute, tuple,
+            or starred targets anywhere in a chain) or on unsupported
+            target kinds.
     """
     if len(node.targets) != 1:
-        raise _unsupported("multiple assignment targets")
+        _check_multi_assign(node, variables, funcs, scope)
+        return
     target = node.targets[0]
     if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
         # Check the value FIRST so `x = x + 1` cannot read the slot the
@@ -380,6 +392,45 @@ def _check_assign(node: ast.Assign, variables: list[str], funcs: dict[str, list[
     else:
         raise _unsupported(f"assignment target {type(target).__name__}")
     check_expr(node.value, variables, funcs, scope)
+
+
+def _check_multi_assign(node: ast.Assign, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
+    """Validate a multi-target assignment chain (``a = b = value``).
+
+    Every target must be a plain ``Name`` in ``Store`` context;
+    subscript, attribute, tuple (unpacking stays single-target-only),
+    and starred targets are refused with a message naming the shape, as
+    are annotated chains (which never reach here: ``x: T = ...`` is an
+    ``AnnAssign`` with one target). Names may repeat (each store takes
+    its own shared reference, so ``x = x = v`` binds twice like
+    CPython). The value is validated before any target binds, so a
+    read of a fresh name in the value refuses exactly like the
+    single-target rule.
+
+    Args:
+        node: The ``Assign`` node; must hold two or more targets.
+        variables: Ordered accumulator of variable names.
+        funcs: Function table for validating the value expression.
+        scope: Enclosing function slots, or None at module top level.
+
+    Raises:
+        FrontendError: On any non-``Name`` target.
+    """
+    for target in node.targets:
+        if isinstance(target, ast.Starred):
+            raise _unsupported("starred target in multi-target assignment (plain names only)")
+        if isinstance(target, ast.Tuple):
+            raise _unsupported("tuple target in multi-target assignment (unpacking stays single-target-only)")
+        if isinstance(target, ast.Subscript):
+            raise _unsupported("subscript target in multi-target assignment (plain names only)")
+        if isinstance(target, ast.Attribute):
+            raise _unsupported("attribute target in multi-target assignment (plain names only)")
+        if not isinstance(target, ast.Name) or not isinstance(target.ctx, ast.Store):
+            raise _unsupported(f"assignment target {type(target).__name__} (plain names only in multi-target assignment)")
+    check_expr(node.value, variables, funcs, scope)
+    for target in node.targets:
+        assert isinstance(target, ast.Name)
+        _remember(variables, target.id)
 
 
 def _check_annassign(node: ast.AnnAssign, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:

@@ -696,6 +696,10 @@ def _emit_stmt(node: ast.stmt, frame: Frame, depth: int) -> list[str]:
         CodegenError: On any other statement kind (frontend bug).
     """
     if isinstance(node, ast.Assign):
+        if len(node.targets) != 1:
+            names = [t.id for t in node.targets]
+            assert all(isinstance(t, ast.Name) for t in node.targets)
+            return _emit_assign_multi(names, node.value, node, frame, depth)
         target = node.targets[0]
         if isinstance(target, ast.Name):
             return _emit_assign_name(target.id, node.value, node, frame, depth)
@@ -763,6 +767,53 @@ def _emit_assign_name(name: str, value: ast.expr, node: ast.stmt, frame: Frame, 
         f"call {RUNTIME_DECREF}  # release old {name}; may free it right here",
         f"mov rax, {spill}  # rax = new value again (survived the call in memory)",
         f"mov {_slot(frame, name)}, rax  # {name} now owns the new value",
+    ]
+    return lines
+
+
+def _emit_assign_multi(names: list[str], value: ast.expr, node: ast.stmt, frame: Frame, depth: int) -> list[str]:
+    """Emit ``a = b = value`` with one evaluation and shared ownership.
+
+    The value is computed exactly once and parked in a temp that takes
+    its own shared reference, so every store below is uniform (release
+    the old slot, incref the parked value, store it) and names may
+    repeat freely (``x = x = v`` binds twice, like CPython). Every
+    target ends up holding the same object, so ``x = y = []`` aliases
+    one list like CPython. The park's reference is released at the end,
+    so each target holds exactly one ownership.
+
+    Args:
+        names: Assignment target variables, left to right (two or
+            more plain names; the frontend refused every other shape).
+        value: Right-hand-side expression, leaving rax owned.
+        node: Statement node for the debug comment line number.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for this statement.
+
+    Returns:
+        Assembly lines binding every name to the one shared value.
+    """
+    spill = _temp(frame, depth)
+    lines = [f"# line {_line_no(node)}: {' = '.join(names)} = <expr> (eval once, park owns a ref, each store increfs)"]
+    lines += _emit_expr(value, frame, depth + OWN_ASSIGN)
+    lines += [
+        f"mov {spill}, rax  # park the new owned value where calls cannot clobber it",
+        f"mov rdi, {spill}  # rdi = parked value (borrowed for the incref)",
+        f"call {RUNTIME_INCREF}  # the park takes its own shared ownership",
+        f"mov rdi, rax  # rdi = the expression's original reference (now redundant)",
+        f"call {RUNTIME_DECREF}  # drop it; the parked reference keeps the object alive",
+    ]
+    for name in names:
+        lines += [
+            f"mov rdi, {_slot(frame, name)}  # rdi = old {name} (borrowed for the call)",
+            f"call {RUNTIME_DECREF}  # release old {name}; the parked reference keeps the value alive",
+            f"mov rdi, {spill}  # rdi = shared value (borrowed for the incref)",
+            f"call {RUNTIME_INCREF}  # take one more shared ownership; rax = same pointer",
+            f"mov {_slot(frame, name)}, rax  # {name} now shares the one value",
+        ]
+    lines += [
+        f"mov rdi, {spill}  # rdi = parked value (borrowed for the final call)",
+        f"call {RUNTIME_DECREF}  # release the park; each target holds exactly one ownership",
     ]
     return lines
 

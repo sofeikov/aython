@@ -153,6 +153,22 @@ like `**` adjacency; annotated tuple/subscript targets stay
 `unsupported`. `parser/emit.s` is unaffected: no new sexp shape
 exists, so `emitdiff.sh` still passes unmodified.
 
+Multi-target chains landed the same way, but this time the sexp does
+grow: `a = b = v` spells `(assign (name a) (name b) <v>)` on both
+sides, so every pre-chain sexp stays byte-identical while chains print
+targets-then-value through the generic assign printer (which already
+prints all children — no printer change). `.Pae_assign` parks each
+target on the temp stack and loops on `=`: every link must be a plain
+`NAME` leaf with fresh text (subscript, attribute, tuple, starred, and
+repeated targets refuse `unsupported` at the `=` token; annotated
+chains never reach the loop — `x: T = y = v` is a syntax error on both
+sides, `bad token` in the assembly, a parse failure in the
+reference). The build fills one `ASSIGN` node with the parked targets
+plus the shared value. `parser/emit.s` is unaffected: it parses one
+`(name ...)` target and one value expression, so a two-name assign
+fails its closing-paren check exactly like any other non-straight-line
+shape, and `emitdiff.sh` still passes unmodified.
+
 second star must start where the first ends. Flexible signatures landed
 after power the same way: new node tags 40–46 (`DEFAULT`, `VARARG`,
 `STAR` with 0 children for bare `*` and 1 for `*x`, `KWONLY`,
