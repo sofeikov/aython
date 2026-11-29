@@ -123,7 +123,23 @@ and `postfix` (so `-2**2` is `-4` while `(-2)**2` is `4`), spelling
 id 4. The tokenizer never fuses stars, so `**` is two adjacent
 single-`*` `OP` tokens and `**=` is `*` plus an adjacent two-byte `*=`;
 `2 * * 3` stays two multiplies (refused, like CPython) because the
-second star must start where the first ends. Annotations landed after
+second star must start where the first ends. The remaining augmented
+assignments landed the same way, with aug aux ids 5–12 mirroring the
+binop numbering (`/` `//` `%` `|` `^` `&` `<<` `>>`; `**` stays 4):
+`(augassign / ...)` through `(augassign >> ...)` spell identically on
+both sexp sides. Their token shapes follow from what the tokenizer
+already fuses: `/=`/`%=`/`&=`/`|=`/`^=` arrive as two adjacent
+single-byte `OP` tokens, `//=` as two-byte `//` plus an adjacent `=`,
+and `<<=`/`>>=` as a single `<`/`>` plus the fused `<=`/`>=` tail (the
+tokenizer merges the last two bytes, so the parser checks the tail
+spelling and adjacency instead). `.Passign_expr` and `.Pae_*` check
+each shape with the same adjacency rule as `**=` (spaced `x / = 2` or
+`x < <= 2` stays refused on both sides, like CPython), advancing past
+both tokens before the shared `.Pae_aug` path, and each expression
+level stops before a fused tail — `.Pmul` for `/`/`%`/`//`, `.Pbor` /
+`.Pbxor` / `.Pband` for `|`/`^`/`&`, `.Pcmp` for `<`/`>` — mirroring
+`.Pmul_ckwide`, so the statement fold sees the operator untouched and
+every pre-existing sexp stays byte-identical. Annotations landed after
 slice 3 the same way: each `:` type (one per parameter, one after
 `->`, one in `AnnAssign`) parses a single `.Pexpr` and discards it,
 so only subset-shaped annotations are admitted and no new sexp node

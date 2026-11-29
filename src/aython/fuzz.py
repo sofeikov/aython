@@ -636,7 +636,7 @@ class Fuzzer:
             Source lines for the statement.
         """
         r = self.rng
-        kinds = ["assign", "fassign", "print", "listop", "strop", "dictop", "tupleop", "builtinop", "comp", "io", "setop"]
+        kinds = ["assign", "fassign", "augassign", "print", "listop", "strop", "dictop", "tupleop", "builtinop", "comp", "io", "setop"]
         if nest > 0 and not in_loop:
             kinds.append("if")
             kinds.append("try")
@@ -647,6 +647,8 @@ class Fuzzer:
             return [self.assign(env, scope)]
         if kind == "fassign":
             return [self.fassign(env, scope)]
+        if kind == "augassign":
+            return self.augassign(env, scope)
         if kind == "print":
             args = ", ".join(self.printable(env) for _ in range(r.randint(1, 3)))
             return [f"print({args})"]
@@ -725,6 +727,48 @@ class Fuzzer:
         if target in env.ints:
             env.ints.remove(target)
         return f"{target} = {value}"
+
+    def augassign(self, env: Env, scope: list[str] | None) -> list[str]:
+        """Render an augmented assignment with exact operand types.
+
+        ``x /= e`` always yields a float, so an int target migrates
+        from the int pool to the float pool; every other op preserves
+        its pool. Int ``//``/``%`` take nonzero int literals, bitops
+        take int literals or int names (never bools, so no bool
+        result), shifts take small literal counts (never negative),
+        and float ``/``/``//``/``%`` take nonzero float literals, so
+        neither side aborts and later reads stay sound.
+
+        Args:
+            env: Tracked names; int ``/=`` targets migrate to floats.
+            scope: Enclosing function slots, or None at top level.
+
+        Returns:
+            One augmented-assignment line.
+        """
+        r = self.rng
+        if env.ints and (not env.floats or r.random() < 0.6):
+            target = r.choice(env.ints)
+            op = r.choice(["/", "//", "%", "&", "|", "^", "<<", ">>"])
+            if op == "/":
+                value = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))
+                env.ints.remove(target)
+                env.floats.append(target)
+            elif op in ("//", "%"):
+                value = str(r.choice([d for d in range(INT_LO, INT_HI + 1) if d != 0]))
+            elif op in ("<<", ">>"):
+                value = str(r.randint(SHIFT_LO, SHIFT_HI))
+            elif env.ints and r.random() < 0.5:
+                value = r.choice(env.ints)
+            else:
+                value = str(r.randint(INT_LO, INT_HI))
+            return [f"{target} {op}= {value}"]
+        if env.floats:
+            target = r.choice(env.floats)
+            op = r.choice(["/", "//", "%"])
+            value = r.choice([f for f in FLOAT_LITERALS if float(f) != 0.0])
+            return [f"{target} {op}= {value}"]
+        return [self.assign(env, scope)]
 
     def snapshot(self, env: Env) -> tuple[list[str], list[str], dict[str, int], dict[str, int], dict[str, int], dict[str, tuple[int, set]], dict[str, set]]:
         """Copy the readable pool for branch-local restoration.
@@ -1767,7 +1811,8 @@ class Fuzzer:
         """Render a provably terminating counter loop.
 
         Bodies are straight-line only with the increment unconditionally
-        last, so the counter always reaches the bound.
+        last, so the counter always reaches the bound. Any body write
+        to the counter (plain or augmented) is dropped.
 
         Args:
             env: Tracked names; the counter is (re)defined as an int.
@@ -1788,7 +1833,7 @@ class Fuzzer:
         snap = self.snapshot(env)
         for _ in range(r.randint(0, 2)):
             for line in self.stmt(env, 0, True, scope):
-                if line.startswith(f"{ctr} ="):
+                if line.startswith(f"{ctr} "):
                     continue
                 lines.append(f"    {line}")
         self.restore(env, snap)
