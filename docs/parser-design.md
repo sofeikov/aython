@@ -312,6 +312,17 @@ shape admitted to match CPython exactly, while the frontend keeps
 the semantic wall (registered-class-or-`object` only, no overrides,
 inherited `__init__`) described in `docs/core-design.md`.
 
+## Exception bases (done)
+
+Builtin-exception bases need no parser change: `class E(ValueError):`
+is a plain `NAME` base, spelling `(class E (base (name ValueError))
+(block ...))` on both sides, so the existing header shape already
+round-trips every erased base (`Exception`, the raisable kinds, and
+`BaseException`). The frontend erases them at registration like
+`object` (see `docs/core-design.md`); `parse.s`, `sexpdump.py`, and
+`parser/emit.s` are byte-identical, with the sexp gate over the new
+`pass_exception_bases` corpus files as evidence.
+
 ## Try-else (done)
 
 `else` on a `try` with handlers parses in `parse.s` (`.Ptry_else`
