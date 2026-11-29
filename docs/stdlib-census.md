@@ -213,6 +213,20 @@ decorated def). The one known gap (undeclared stores on all-slots
 chains succeed where CPython raises `AttributeError`) is documented
 and tracked in issue #72.
 
+## 2026-11-30: multiple inheritance via C3 MRO (+0, floor holds 25)
+
+Any number of bases (registered user classes; `object` and builtin
+exceptions erase as before): C3 linearization over the user-class
+portion, with duplicate-base, base-cycle, and inconsistent-MRO
+refusals matching CPython's `TypeError`s. Method names stay unique
+program-wide so MRO order is unobservable for methods; values
+copy down MRO-order (subclass, then leftmost, wins) and construction
+takes the nearest defining `__init__` (own-init tracked separately
+in frontend and codegen twins). Accepted stays 25/637 (3.9%): the
+2-file multiple-inheritance wall dissolved to correct next walls
+(`transports.py` → duplicate method, `errors.py` → dunder
+`__init__`).
+
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
