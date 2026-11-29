@@ -126,6 +126,16 @@ walls (e.g. `collections/abc.py` for `types.py`); dotted parts after
 relative dots stay refused by design (2 files). Top walls are now
 missing C-extension modules (`_abc` 42), `class` bases (7), and the
 usual missing-`sys`/`_types`/`_io` tail.
+
+## 2026-11-29: try-else (+0, floor holds 25)
+
+`try`/`except`/`else` and `try`/`except`/`else`/`finally` run the
+`else` body only on the clean path (a caught exception or an early
+`return` skips it), after the pop and before the `finally` body;
+handler-less `else` stays refused (a CPython syntax error, reshaped
+into an `unsupported` refusal). Accepted stays 25/637 (3.9%): the
+1-file try-else wall (`_compat_pickle.py`) dissolved, now blocked on
+an unsupported except kind.
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
