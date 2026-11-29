@@ -798,6 +798,8 @@ s_handler:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(handler"  # handler head
 s_else:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(else"  # else head (the clean-path arm of a try)
+s_pass:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(pass)"  # whole pass spelling (a bare pass statement, class bodies only)
 s_raise:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(raise"  # raise head
 s_import:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -967,7 +969,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # ===== slice 3: recursive-descent parser plus canonical sexp printer =====
 .text  # back to executable code (the .bss block above is data)
 # Node layout (bump-allocated in the arena, 8-byte aligned):
-# +0  tag  : u64 node kind (1 BLOCK .. 50 CLASS, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
+# +0  tag  : u64 node kind (1 BLOCK .. 52 PASS, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
 #            low 32 = source line of the leading token
 # +16 nch  : u64 child count
 # +24 ch[] : u64 child pointers (nch entries); leaves carry text
@@ -1258,7 +1260,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov edx, 4  # four bytes
     call .Ptok_is  # rax = 1 for a pass
     test eax, eax  # "pass"?
-    jnz .Pstmt_unsup  # yes: recognized but refused
+    jnz .Ppass  # yes: parse the pass statement
     lea rsi, [rip + k_with]  # compare against "with"
     mov edx, 4  # four bytes
     call .Ptok_is  # rax = 1 for a with
@@ -5994,6 +5996,40 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back up the chain with 0 (rdx untouched)
+.Ppass:  # "pass" at rdi: a bare pass statement (class bodies only in the frontend)
+    cmp qword ptr [rip + simple_only], 0  # simple-only mode?
+    jne .Ppass_simple  # yes: same-line suites still parse it (the frontend refuses outside classes)
+    lea rbx, [rdi + 32]  # rbx = cursor past "pass"
+    cmp qword ptr [rbx], 5  # NEWLINE kind?
+    jne .Ppass_bad  # no: trailing junk after the statement
+    mov eax, [rdi + 8]  # eax = pass line (low half of info)
+    mov rsi, rax  # rsi = line for the PASS node
+    mov rdi, 52  # rdi = tag PASS
+    xor edx, edx  # rdx = aux 0
+    xor ecx, ecx  # rcx = no children
+    call .Palloc  # rax = PASS node (rbx survives: callee-saved)
+    add rbx, 32  # rbx = cursor past NEWLINE
+    mov rdx, rbx  # rdx = cursor past NEWLINE
+    ret  # back to the caller with the PASS node (no frame used)
+.Ppass_simple:  # "pass" inside a same-line simple statement at rdi
+    lea rbx, [rdi + 32]  # rbx = cursor past "pass"
+    cmp qword ptr [rbx], 5  # NEWLINE kind?
+    jne .Ppass_bad_simple  # no: trailing junk after the statement
+    mov eax, [rdi + 8]  # eax = pass line (low half of info)
+    mov rsi, rax  # rsi = line for the PASS node
+    mov rdi, 52  # rdi = tag PASS
+    xor edx, edx  # rdx = aux 0
+    xor ecx, ecx  # rcx = no children
+    call .Palloc  # rax = PASS node (rbx survives: callee-saved)
+    add rbx, 32  # rbx = cursor past NEWLINE
+    mov rdx, rbx  # rdx = cursor past NEWLINE
+    ret  # back to the suite with the PASS node
+.Ppass_bad:  # trailing junk at rbx (indented block entry, no frame yet)
+    mov rdx, rbx  # rdx = offending token
+    jmp .Pfail_bad  # refuse with "bad token"
+.Ppass_bad_simple:  # trailing junk at rbx (same-line entry, no frame yet)
+    mov rdx, rbx  # rdx = offending token
+    jmp .Pfail_bad  # refuse with "bad token"
 .Pdel:  # "del" at rdi: subscript deletion of one plain index
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
@@ -7712,7 +7748,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_class  # yes: a class definition
     cmp rax, 51  # ELSE tag?
     je .Ppr_else  # yes: a try-else arm
-    ud2  # unreachable: the parser only builds tags 1..51
+    cmp rax, 52  # PASS tag?
+    je .Ppr_pass  # yes: a bare pass statement
+    ud2  # unreachable: the parser only builds tags 1..52
 .Ppr_name:  # a NAME leaf: "(name TEXT)"
     lea rsi, [rip + s_name]  # "(name " with the trailing space
     call .Pemit_c  # write the head
@@ -7920,6 +7958,10 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Pemit_esc  # write the contents escaped
     lea rsi, [rip + s_str_end]  # quote plus closer
     call .Pemit_c  # write the tail
+    jmp .Pprint_out  # done with this node
+.Ppr_pass:  # a PASS leaf: "(pass)"
+    lea rsi, [rip + s_pass]  # "(pass)" whole spelling
+    call .Pemit_c  # write it
     jmp .Pprint_out  # done with this node
 .Ppr_if:  # "(if TEST THEN ELSE)"
     lea rsi, [rip + s_if]  # "(if" head
