@@ -263,6 +263,7 @@ RUNTIME_UNPACK_GETITEM = "unpack_getitem"
 RUNTIME_OBJ_SETITEM = "obj_setitem"
 RUNTIME_OBJ_SLICE = "obj_slice"
 RUNTIME_OBJ_SLICE_STEP = "obj_slice_step"
+RUNTIME_LIST_SLICE_STORE = "list_slice_store"
 RUNTIME_OBJ_LEN = "obj_len"
 RUNTIME_DICT_NEW = "dict_new"
 RUNTIME_STR_NEW = "str_new"
@@ -764,7 +765,8 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
     """Emit ``a[i] = value`` via the ``obj_setitem`` helper.
 
     Lists bounds-check, dicts hash and insert-or-replace; strings abort
-    ``TypeError`` (immutable, like CPython).
+    ``TypeError`` (immutable, like CPython). Slice targets (``a[lo:hi]``)
+    go through the slice-store path instead.
 
     Args:
         target: Validated store-context subscript with a ``Name`` or
@@ -777,6 +779,8 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
     Returns:
         Assembly lines performing the element store.
     """
+    if isinstance(target.slice, ast.Slice):
+        return _emit_assign_slice_store(target, value, node, frame, depth)
     base = target.value
     assert isinstance(base, (ast.Name, ast.Attribute))
     if isinstance(base, ast.Name):
@@ -804,6 +808,97 @@ def _emit_assign_subscript(target: ast.Subscript, value: ast.expr, node: ast.stm
         f"mov rdi, {t_val}  # release our reference to the stored value",
         f"call {RUNTIME_DECREF}  # the list still holds its own incref from the store",
     ]
+    return lines
+
+
+def _emit_slice_store_call(t_base: str, t_lo: str, t_hi: str, t_val: str) -> list[str]:
+    """Emit the ``list_slice_store`` call plus temp releases.
+
+    The helper borrows all four inputs and takes its own increfs of the
+    spliced elements, so every parked temp is released after the call;
+    the list itself lives on in its slot.
+
+    Args:
+        t_base: Temp slot holding the owned container.
+        t_lo: Temp slot holding the owned lower bound.
+        t_hi: Temp slot holding the owned upper bound.
+        t_val: Temp slot holding the owned right-hand-side value.
+
+    Returns:
+        Assembly lines performing the store and releasing the temps.
+    """
+    return [
+        f"mov rdi, {t_base}  # arg1 = container (helper borrows it)",
+        f"mov rsi, {t_lo}  # arg2 = lo (helper borrows it)",
+        f"mov rdx, {t_hi}  # arg3 = hi (helper borrows it)",
+        f"mov rcx, {t_val}  # arg4 = iterable (helper borrows it)",
+        f"call {RUNTIME_LIST_SLICE_STORE}  # splice it in; bounds clamped inside",
+        f"mov rdi, {t_base}  # release our reference to the container",
+        f"call {RUNTIME_DECREF}  # (list itself is untouched; only our temp ref dies)",
+        f"mov rdi, {t_lo}  # release our reference to the lo bound",
+        f"call {RUNTIME_DECREF}  # lo was single-use; usually freed here",
+        f"mov rdi, {t_hi}  # release our reference to the hi bound",
+        f"call {RUNTIME_DECREF}  # hi was single-use; usually freed here",
+        f"mov rdi, {t_val}  # release our reference to the stored value",
+        f"call {RUNTIME_DECREF}  # (the list still holds its own increfs from the store)",
+    ]
+
+
+def _emit_assign_slice_store(target: ast.Subscript, value: ast.expr, node: ast.stmt, frame: Frame, depth: int) -> list[str]:
+    """Emit ``a[lo:hi] = iterable`` via the ``list_slice_store`` helper.
+
+    Bounds clamp exactly like slice loads (negatives shift by the
+    length, out-of-range clamps, ``lo >= hi`` means a pure insertion);
+    the helper materializes any iterable (list, tuple, str, dict keys,
+    range, set) before splicing, so aliasing stores (``a[:] = a``) are
+    safe. Storing into a non-list aborts ``TypeError`` inside the
+    helper, like CPython. Stepped stores never reach here: the frontend
+    refuses them.
+
+    Args:
+        target: Validated store-context subscript with a ``Slice``
+            (step None) and a ``Name`` or attribute base.
+        value: Right-hand-side iterable expression, leaving rax owned.
+        node: Statement node for the debug comment line number.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for this statement (four slots: base, lo, hi, value).
+
+    Returns:
+        Assembly lines performing the slice store.
+    """
+    base = target.value
+    assert isinstance(base, (ast.Name, ast.Attribute))
+    bound = target.slice
+    assert isinstance(bound, ast.Slice) and bound.step is None
+    if isinstance(base, ast.Name):
+        base_desc = f"{base.id}[lo:hi]"
+    else:
+        base_desc = f"<recv>.{base.attr}[lo:hi]"
+    t_base, t_lo, t_hi, t_val = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2), _temp(frame, depth + 3)
+    sub = depth + OWN_SUBSCRIPT + 1
+    lines = [f"# line {_line_no(node)}: {base_desc} = <expr> (eval base, bounds, value, then splice)"]
+    lines += _emit_expr(base, frame, sub)
+    lines.append(f"mov {t_base}, rax  # park the borrowed-then-owned container pointer")
+    if bound.lower is not None:
+        lines += _emit_expr(bound.lower, frame, sub)
+    else:
+        lines += [
+            "# omitted lo means 0: box a fresh zero",
+            "movabs rdi, 0  # arg = raw 0 (not a pointer yet)",
+            f"call {RUNTIME_INT_NEW}  # rax = new owned int box",
+        ]
+    lines.append(f"mov {t_lo}, rax  # park the owned lo bound")
+    if bound.upper is not None:
+        lines += _emit_expr(bound.upper, frame, sub)
+    else:
+        lines += [
+            f"mov rdi, {t_base}  # arg = container (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = new owned length: omitted hi means len(a)",
+        ]
+    lines.append(f"mov {t_hi}, rax  # park the owned hi bound")
+    lines += _emit_expr(value, frame, sub)
+    lines.append(f"mov {t_val}, rax  # park the owned new iterable")
+    lines += _emit_slice_store_call(t_base, t_lo, t_hi, t_val)
     return lines
 
 
@@ -1005,22 +1100,27 @@ def _emit_annassign(node: ast.AnnAssign, frame: Frame, depth: int) -> list[str]:
 
 
 def _emit_delete(node: ast.Delete, frame: Frame, depth: int) -> list[str]:
-    """Emit ``del a[i]`` / ``del d[k]`` via the ``obj_delitem`` helper.
+    """Emit ``del a[i]`` / ``del d[k]`` via ``obj_delitem``.
 
     Lists bounds-check and shift the tail down, dicts hash and remove
     the entry (missing aborts ``KeyError``); anything else aborts
-    ``TypeError``, like CPython deleting from an immutable.
+    ``TypeError``, like CPython deleting from an immutable. Slice
+    deletion (``del a[lo:hi]``) lowers to a slice store of ``[]``,
+    clamping bounds like a slice load.
 
     Args:
         node: Validated ``Delete`` with a ``Name``- or attribute-based subscript.
         frame: Frame layout for slots and temps.
-        depth: Temp base for this statement (two slots: base, index).
+        depth: Temp base for this statement (two slots for a plain
+            index: base, index; four for a slice: base, lo, hi, empty).
 
     Returns:
         Assembly lines performing the element removal.
     """
     target = node.targets[0]
     assert isinstance(target, ast.Subscript)
+    if isinstance(target.slice, ast.Slice):
+        return _emit_delete_slice(target, node, frame, depth)
     base = target.value
     assert isinstance(base, (ast.Name, ast.Attribute))
     if isinstance(base, ast.Name):
@@ -1043,6 +1143,62 @@ def _emit_delete(node: ast.Delete, frame: Frame, depth: int) -> list[str]:
         f"mov rdi, {t_idx}  # release our reference to the index object",
         f"call {RUNTIME_DECREF}  # index was single-use; usually freed here",
     ]
+    return lines
+
+
+def _emit_delete_slice(target: ast.Subscript, node: ast.Delete, frame: Frame, depth: int) -> list[str]:
+    """Emit ``del a[lo:hi]`` as a slice store of an empty list.
+
+    The bounds clamp exactly like a slice load (negatives shift by the
+    length, out-of-range clamps), so deleting past the ends removes
+    whatever overlaps and never aborts. Stepped deletions never reach
+    here: the frontend refuses them like stepped stores.
+
+    Args:
+        target: Validated ``Delete`` target with a ``Slice`` (step None)
+            and a ``Name`` or attribute base.
+        node: Statement node for the debug comment line number.
+        frame: Frame layout for slots and temps.
+        depth: Temp base for this statement (four slots: base, lo, hi, empty).
+
+    Returns:
+        Assembly lines performing the slice removal.
+    """
+    base = target.value
+    assert isinstance(base, (ast.Name, ast.Attribute))
+    bound = target.slice
+    assert isinstance(bound, ast.Slice) and bound.step is None
+    if isinstance(base, ast.Name):
+        base_desc = f"{base.id}[lo:hi]"
+    else:
+        base_desc = f"<recv>.{base.attr}[lo:hi]"
+    t_base, t_lo, t_hi, t_val = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2), _temp(frame, depth + 3)
+    sub = depth + OWN_SUBSCRIPT + 1
+    lines = [f"# line {_line_no(node)}: del {base_desc} (eval base, bounds, then splice [])"]
+    lines += _emit_expr(base, frame, sub)
+    lines.append(f"mov {t_base}, rax  # park the borrowed-then-owned container pointer")
+    if bound.lower is not None:
+        lines += _emit_expr(bound.lower, frame, sub)
+    else:
+        lines += [
+            "# omitted lo means 0: box a fresh zero",
+            "movabs rdi, 0  # arg = raw 0 (not a pointer yet)",
+            f"call {RUNTIME_INT_NEW}  # rax = new owned int box",
+        ]
+    lines.append(f"mov {t_lo}, rax  # park the owned lo bound")
+    if bound.upper is not None:
+        lines += _emit_expr(bound.upper, frame, sub)
+    else:
+        lines += [
+            f"mov rdi, {t_base}  # arg = container (helper borrows it)",
+            f"call {RUNTIME_OBJ_LEN}  # rax = new owned length: omitted hi means len(a)",
+        ]
+    lines.append(f"mov {t_hi}, rax  # park the owned hi bound")
+    lines += [
+        f"call {RUNTIME_LIST_NEW}  # rax = new owned empty list: del splices []",
+        f"mov {t_val}, rax  # park the owned empty iterable",
+    ]
+    lines += _emit_slice_store_call(t_base, t_lo, t_hi, t_val)
     return lines
 
 

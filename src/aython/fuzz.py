@@ -155,6 +155,34 @@ STR_LITERALS = ["hi", "hey", "abc", "x", "yo!", "a b", "", "q"]
 TRY_KINDS = ["TypeError", "IndexError", "KeyError", "ValueError", "RuntimeError", "ZeroDivisionError", "OverflowError", "MemoryError", "RecursionError"]
 
 
+def _clamped_span(lo: int, hi: int, length: int) -> int:
+    """Compute the replaced span of ``a[lo:hi]`` under CPython clamping.
+
+    Negatives shift by the length, out-of-range values clamp into
+    ``[0, length]``, and an inverted span anchors at ``lo`` (pure
+    insertion, span zero) — the same rule the ``list_slice_store``
+    helper implements.
+
+    Args:
+        lo: Raw lower bound from the generated source.
+        hi: Raw upper bound from the generated source.
+        length: Exact current list length.
+
+    Returns:
+        The number of elements the assignment removes (zero for a
+        pure insertion).
+    """
+    if lo < 0:
+        lo += length
+    if hi < 0:
+        hi += length
+    lo = min(max(lo, 0), length)
+    hi = min(max(hi, 0), length)
+    if hi < lo:
+        hi = lo
+    return hi - lo
+
+
 class Fuzzer:
     """Seeded generator for terminating subset programs.
 
@@ -819,12 +847,15 @@ class Fuzzer:
         env.sets.update({k: set(vs) for k, vs in sets.items()})
 
     def listop(self, env: Env, scope: list[str] | None) -> list[str]:
-        """Render a list display, append, store, load, pop, remove, extend, del, or length print.
+        """Render a list display, append, store, slice store, load, pop, remove, extend, del, or length print.
 
         Lengths are tracked exactly (no aliasing generated), so every
         index is in range. ``remove`` always targets a present element
         via ``a[0]``; ``extend`` only uses iterables of known length so
-        the new length stays exact.
+        the new length stays exact. Slice stores and slice deletions
+        clamp like CPython (negatives shift by the length,
+        out-of-range clamps, an inverted span anchors at ``lo``), so
+        the new length is exact: ``len - span + rhs_len``.
 
         Args:
             env: Tracked names with exact list lengths; updated in place.
@@ -841,9 +872,53 @@ class Fuzzer:
             if scope is not None:
                 scope.append(name)
             elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
-            return [f"{name} = [{elts}]"]
+            lines = [f"{name} = [{elts}]"]
+            if r.random() < 0.3:
+                # Fresh lists have exact known lengths, so an immediate
+                # splice stays exactly tracked while giving the new
+                # paths volume (existing-list calls are rare: programs
+                # are short and split across twelve statement kinds).
+                lo = r.randint(-2, n + 1)
+                hi = r.randint(-2, n + 1)
+                span = _clamped_span(lo, hi, n)
+                if r.random() < 0.5:
+                    rhs, rhs_len = self._slicestore_rhs(env, name)
+                    env.lists[name] = n - span + rhs_len
+                    lines.append(f"{name}[{lo}:{hi}] = {rhs}")
+                else:
+                    env.lists[name] = n - span
+                    lines.append(f"del {name}[{lo}:{hi}]")
+            return lines
         name = r.choice(sorted(env.lists))
-        op = r.choice(["append", "store", "load", "len", "pop", "remove", "extend", "del"])
+        if r.random() < 0.3:
+            # Dedicated slice-op share: programs are short and split
+            # across twelve statement kinds, so a plain op-table slot
+            # would starve the new splice paths of coverage.
+            length = env.lists[name]
+            lo = r.randint(-2, length + 1)
+            hi = r.randint(-2, length + 1)
+            span = _clamped_span(lo, hi, length)
+            if r.random() < 0.5:
+                rhs, rhs_len = self._slicestore_rhs(env, name)
+                env.lists[name] = length - span + rhs_len
+                return [f"{name}[{lo}:{hi}] = {rhs}"]
+            env.lists[name] = length - span
+            return [f"del {name}[{lo}:{hi}]"]
+        op = r.choice(["append", "store", "slicestore", "slicedel", "load", "len", "pop", "remove", "extend", "del"])
+        if op == "slicestore":
+            length = env.lists[name]
+            lo = r.randint(-2, length + 1)
+            hi = r.randint(-2, length + 1)
+            span = _clamped_span(lo, hi, length)
+            rhs, rhs_len = self._slicestore_rhs(env, name)
+            env.lists[name] = length - span + rhs_len
+            return [f"{name}[{lo}:{hi}] = {rhs}"]
+        if op == "slicedel":
+            length = env.lists[name]
+            lo = r.randint(-2, length + 1)
+            hi = r.randint(-2, length + 1)
+            env.lists[name] = length - _clamped_span(lo, hi, length)
+            return [f"del {name}[{lo}:{hi}]"]
         if op == "append":
             env.lists[name] += 1
             return [f"{name}.append({self.int_expr(env, 1)})"]
@@ -899,6 +974,51 @@ class Fuzzer:
             env.lists[name] -= 1
             return [f"del {name}[{idx}]"]
         return [f"print(len({name}))"]
+
+    def _slicestore_rhs(self, env: Env, name: str) -> tuple[str, int]:
+        """Render a slice-store right-hand side of exactly known length.
+
+        Candidates mirror the ``list_extend`` iterable kinds: a fresh
+        int display, another tracked list (or the target itself, which
+        exercises the helper's snapshot-then-splice aliasing path),
+        a tracked tuple, a tracked string (chars), a small range, a
+        tracked dict (keys), or a tracked int set (table order matches
+        CPython for non-string members, as the set corpus pins). The
+        environment is never modified: displays are fresh and every
+        named iterable keeps its tracked shape.
+
+        Args:
+            env: Names available for operands.
+            name: Slice-store target (may appear as its own RHS).
+
+        Returns:
+            Source text of the iterable plus its exact length.
+        """
+        r = self.rng
+        pools: list[tuple[str, int]] = []
+        pools.append(("display", 0))
+        for other, length in sorted(env.lists.items()):
+            pools.append((f"list:{other}", length))
+        for other, length in sorted(env.tuples.items()):
+            pools.append((f"tuple:{other}", length))
+        for other, length in sorted(env.strs.items()):
+            pools.append((f"str:{other}", length))
+        for other, (length, _keys) in sorted(env.dicts.items()):
+            pools.append((f"dict:{other}", length))
+        for other, contents in sorted(env.sets.items()):
+            pools.append((f"set:{other}", len(contents)))
+        pools.append(("range", 0))
+        kind, known = r.choice(pools)
+        if kind == "display":
+            n = r.randint(0, MAX_LIST_LEN)
+            elts = ", ".join(self.int_expr(env, 1) for _ in range(n))
+            return f"[{elts}]", n
+        if kind == "range":
+            lo = r.randint(0, 5)
+            hi = lo + r.randint(0, MAX_LIST_LEN)
+            return f"range({lo}, {hi})", hi - lo
+        other = kind.split(":", 1)[1]
+        return other, known
 
     def strop(self, env: Env, scope: list[str] | None) -> list[str]:
         """Render a str display, concat, repeat, index, slice, compare, or method probe.

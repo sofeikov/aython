@@ -4841,6 +4841,249 @@ concat_ret:  # rax holds the new owned list either way
     pop rbp  # restore caller frame pointer
     ret  # return new owned list in rax
 
+# ---- list_slice_store: a[lo:hi] = iterable -------------------------------------
+# Inputs: rdi = borrowed list, rsi = borrowed lo int, rdx = borrowed hi int,
+# rcx = borrowed iterable. All borrowed; returns void.
+# Bounds clamp into [0, len] exactly like list_substr (negatives shift by
+# len, out-of-range clamps, lo >= hi means an empty span). The iterable
+# materializes first into a fresh temp list via list_extend (any list_extend
+# kind: list/tuple/str/dict/range/set; anything else aborts TypeError there,
+# like CPython refusing a non-iterable), so self-stores (a[:] = a) splice
+# from an owned snapshot instead of a shifting buffer. The buffer then grows
+# by doubling until the new length fits (old buffers leak by design, like
+# append), the tail shifts to its final slot (backwards when growing,
+# forwards when shrinking), the span fills with incref-new before
+# decref-old (self-assign safe), leftover span slots release, and the temp
+# list releases. Storing into a non-list aborts TypeError, like CPython.
+.p2align 4  # align code to 16 bytes for fast fetch
+.globl list_slice_store  # export for generated code
+.type list_slice_store, @function  # mark symbol as a function
+list_slice_store:  # rdi = list, rsi = lo, rdx = hi, rcx = iterable (all borrowed)
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    sub rsp, 56  # scratch: [rsp] = tmp list, +8 = temp base, +16 = i/spill, +24 = veteran spill, +32 = newlen, +40 = overlap, +48 = hi
+    mov rbx, rdi  # rbx keeps borrowed list
+    mov r15, rcx  # r15 keeps borrowed iterable (no calls before materialization)
+    mov rax, [rbx + 8]  # rax = container tag at offset 8
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # compare tag against list
+    jne abort_type  # storing a slice into anything else is a TypeError, like CPython
+    mov rax, [rsi + 8]  # rax = lo tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare lo tag against int
+    je sstore_lo_ok  # plain int bound, read its value below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare lo tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+sstore_lo_ok:  # lo is int-like
+    mov r12, [rsi + 16]  # r12 = raw lo value
+    mov rax, [rdx + 8]  # rax = hi tag at offset 8
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare hi tag against int
+    je sstore_hi_ok  # plain int bound, read its value below
+    lea rcx, [rip + type_bool]  # True/False count as 1/0, like CPython
+    cmp rax, rcx  # compare hi tag against bool
+    jne abort_type  # non-int bounds are a TypeError, like CPython
+sstore_hi_ok:  # hi is int-like
+    mov r13, [rdx + 16]  # r13 = raw hi value
+    mov rax, [rbx + 16]  # rax = list length for clamping
+    test r12, r12  # negative lo counts from the end, like CPython
+    jns sstore_lo_shifted  # non-negative lo needs no shift
+    add r12, rax  # lo += len
+sstore_lo_shifted:  # r12 shifted, possibly still negative
+    test r13, r13  # negative hi counts from the end, like CPython
+    jns sstore_hi_shifted  # non-negative hi needs no shift
+    add r13, rax  # hi += len
+sstore_hi_shifted:  # r12/r13 shifted, now clamp both into [0, len]
+    test r12, r12  # lo below zero?
+    jns sstore_lo_clamped  # non-negative lo is already in range
+    xor r12d, r12d  # lo clamps to 0
+sstore_lo_clamped:  # lo in [0, ...], now cap it at len
+    cmp r12, rax  # compare lo against length
+    cmova r12, rax  # lo above len clamps to len
+    test r13, r13  # hi below zero?
+    jns sstore_hi_clamped  # non-negative hi is already in range
+    xor r13d, r13d  # hi clamps to 0
+sstore_hi_clamped:  # hi in [0, ...], now cap it at len
+    cmp r13, rax  # compare hi against length
+    cmova r13, rax  # hi above len clamps to len
+    cmp r12, r13  # inverted when lo > hi: CPython anchors the span at lo
+    jbe sstore_span_ok  # no: ordered bounds, span is hi - lo
+    mov r13, r12  # hi = lo: empty span at lo (pure insertion there)
+sstore_span_ok:  # r12 = lo, r13 = hi with lo <= hi
+    mov r14, r13  # r14 = hi for the span math
+    sub r14, r12  # r14 = span = hi - lo (0 when lo == hi)
+    jmp sstore_span_done  # span in r14, join the materialization
+sstore_span_done:  # r12 = lo, r13 = hi, r14 = span
+    mov [rsp + 8], r12  # park lo (regs needed below)
+    mov [rsp + 16], r13  # park hi
+    mov [rsp + 24], r14  # park span
+    mov [rsp + 48], r13  # park a second copy of hi (the middle fill reuses r13)
+    call list_new  # rax = new owned empty temp list
+    mov [rsp], rax  # park the temp (survives the calls below)
+    mov rdi, rax  # arg1 = temp list (helper borrows it)
+    mov rsi, r15  # arg2 = borrowed iterable
+    call list_extend  # temp owns one incref per element (aborts TypeError when unsized)
+    mov rax, [rsp]  # rax reloads the temp list
+    mov r15, [rax + 16]  # r15 = rhs length n
+    mov rax, [rbx + 16]  # rax = list length
+    sub rax, [rsp + 24]  # rax = len - span (span <= len, no underflow)
+    add rax, r15  # rax = newlen = len - span + n
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov [rsp + 32], rax  # park newlen
+    mov r12, [rbx + 24]  # r12 = cap for the growth loop
+    test r12, r12  # empty capacity?
+    jnz sstore_grow_test  # no: test the fit below
+    mov r12, 8  # cap 0 never happens, but start at 8 like list_new
+    mov [rbx + 24], r12  # publish the defensive cap
+sstore_grow_test:  # loop while cap < newlen
+    cmp r12, [rsp + 32]  # compare cap against newlen
+    jae sstore_grow_done  # room for the splice, skip the grow path
+    shl r12, 1  # double the cap, like append
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    mov [rbx + 24], r12  # publish new cap into the header
+    mov rdi, r12  # rdi = newcap for byte-size math
+    shl rdi, 3  # rdi = newcap times 8 bytes
+    jo abort_overflow  # absurd sizes overflow instead of wrapping
+    call alloc_raw  # rax = fresh bigger buffer (or aborts MemoryError)
+    mov r10, rax  # r10 keeps the new buffer (no calls before publish)
+    mov r11, [rbx + 32]  # r11 keeps the old buffer pointer
+    mov rsi, r11  # copy source: the old buffer
+    mov rdi, r10  # copy destination: the new buffer
+    mov rcx, [rbx + 16]  # copy the live length (len is untouched by growth)
+    cld  # copy moves forward
+    rep movsq  # copy every live slot into the new buffer
+    mov [rbx + 32], r10  # publish new buffer, old buffer leaks by design
+    jmp sstore_grow_test  # test the doubled cap again
+sstore_grow_done:  # buffer fits newlen: shift the tail into place
+    mov r12, [rsp + 8]  # r12 = clamped lo
+    mov r13, [rsp + 16]  # r13 = clamped hi
+    mov r14, [rsp + 24]  # r14 = span
+    mov rax, [rsp]  # rax reloads the temp list
+    mov rax, [rax + 32]  # rax = temp items base
+    mov [rsp + 8], rax  # repurpose the lo slot: temp items base (lo dead from here)
+    cmp r15, r14  # compare rhs length n against span
+    ja sstore_shift_right  # more newcomers than veterans: tail slides up first
+    jmp sstore_mid  # fewer or equal: fill the middle before moving the tail
+sstore_shift_right:  # more newcomers: tail slides up toward lo+n
+    mov r10, [rbx + 32]  # r10 = main items base (stable: no calls in the shift)
+    lea rsi, [r10 + r13*8]  # rsi = tail source: &items[hi]
+    lea rdi, [r10 + r12*8]  # rdi = &items[lo] for the destination math
+    lea rdi, [rdi + r15*8]  # rdi = tail destination: &items[lo+n]
+    mov rcx, [rbx + 16]  # rcx = list length for the tail math
+    sub rcx, r13  # rcx = tail count = len - hi
+    jz sstore_mid  # no tail to move, join the fill path
+sstore_shr_loop:  # one pointer copy per tail slot, back to front
+    dec rcx  # j = tail - 1 first, down to 0
+    mov r11, [rsi + rcx*8]  # r11 = tail element at hi+j
+    mov [rdi + rcx*8], r11  # items[lo+n+j] takes it (no refcount move)
+    test rcx, rcx  # last slot moved?
+    jnz sstore_shr_loop  # move the next slot down
+    jmp sstore_mid  # tail placed, join the fill path
+sstore_mid:  # tail placed (or still in place): fill the middle with the temp's elements
+    mov rax, [rsp]  # rax reloads the temp list
+    mov r13, [rax + 32]  # r13 = temp items base (hi dead: reuse r13)
+    mov [rsp + 8], r13  # repark it where the calls below cannot clobber it
+    mov rcx, r14  # rcx = span for the overlap math
+    cmp rcx, r15  # compare span against n
+    cmova rcx, r15  # rcx = overlap = min(span, n)
+    mov [rsp + 40], rcx  # park the overlap (rcx dies in the calls below)
+    mov qword ptr [rsp + 16], 0  # i = 0 in the repurposed hi slot
+    jmp sstore_mid_test  # enter the overlap fill
+sstore_mid_loop:  # one incref-new/decref-old swap per overlap slot
+    mov r10, [rbx + 32]  # r10 reloads the main base (calls clobber r10)
+    mov rax, [rsp + 16]  # rax = i
+    mov r13, [rsp + 8]  # r13 reloads the temp base (calls clobber r13)
+    mov r11, [r13 + rax*8]  # r11 = newcomer = temp[i]
+    lea r10, [r10 + r12*8]  # r10 = &items[lo] for the slot math
+    mov rdi, [r10 + rax*8]  # rdi = veteran = items[lo+i]
+    mov [rsp + 24], rdi  # spill the veteran (span slot now free)
+    mov [r10 + rax*8], r11  # items[lo+i] holds the newcomer first
+    mov rdi, r11  # arg = newcomer for ownership
+    call aython_incref  # incref newcomer first, keeps self-assign safe
+    mov rdi, [rsp + 24]  # arg = veteran to release
+    call aython_decref  # decref veteran, frees it if last owner
+    inc qword ptr [rsp + 16]  # next overlap slot
+sstore_mid_test:  # loop while i < overlap
+    mov rax, [rsp + 16]  # rax = i
+    cmp rax, [rsp + 40]  # compare i against the parked overlap
+    jb sstore_mid_loop  # fill the next slot
+    cmp r14, r15  # compare span against n
+    jbe sstore_extra_new  # span <= n: no veterans left to drop
+    mov rax, r15  # extra veterans start where the newcomers end
+    mov [rsp + 16], rax  # i = n in the repurposed hi slot
+    jmp sstore_eo_test  # enter the veteran release
+sstore_eo_loop:  # one decref per leftover span slot
+    mov r10, [rbx + 32]  # r10 reloads the main base (calls clobber r10)
+    mov rax, [rsp + 16]  # rax = i
+    lea r10, [r10 + r12*8]  # r10 = &items[lo] for the slot math
+    mov rdi, [r10 + rax*8]  # rdi = leftover veteran at items[lo+i]
+    call aython_decref  # the list drops its reference
+    inc qword ptr [rsp + 16]  # next leftover slot
+sstore_eo_test:  # loop while i < span
+    mov rax, [rsp + 16]  # rax = i
+    cmp rax, r14  # compare i against span
+    jb sstore_eo_loop  # release the next slot
+    cmp r15, r14  # compare n against span: is the tail still in place?
+    jb sstore_shift_left  # shrink: move the tail down only after the veterans die
+    jmp sstore_len  # equal: nothing left to move, join the exit
+sstore_shift_left:  # fewer newcomers: tail slides down toward lo+n
+    mov r13, [rsp + 48]  # r13 = clamped hi (the middle fill reused r13)
+    mov r10, [rbx + 32]  # r10 = main items base (stable: no calls in the shift)
+    lea rsi, [r10 + r13*8]  # rsi = tail source: &items[hi]
+    lea rdi, [r10 + r12*8]  # rdi = &items[lo] for the destination math
+    lea rdi, [rdi + r15*8]  # rdi = tail destination: &items[lo+n]
+    mov rcx, [rbx + 16]  # rcx = list length for the tail math
+    sub rcx, r13  # rcx = tail count = len - hi
+    xor eax, eax  # rax = j = 0, first tail slot
+    jmp sstore_shl_test  # enter the forward copy
+sstore_shl_loop:  # one pointer copy per tail slot, front to back
+    mov r11, [rsi + rax*8]  # r11 = tail element at hi+j
+    mov [rdi + rax*8], r11  # items[lo+n+j] takes it (no refcount move)
+    inc rax  # advance to the next tail slot
+sstore_shl_test:  # loop while j < tail
+    cmp rax, rcx  # compare j against the tail count
+    jb sstore_shl_loop  # move the next slot up
+    jmp sstore_len  # tail placed, join the exit
+sstore_extra_new:  # span <= n: leftover newcomers start where veterans end
+    cmp r15, r14  # compare n against span
+    jbe sstore_len  # equal: nothing left to place
+    mov rax, r14  # extra newcomers start where the veterans end
+    mov [rsp + 16], rax  # i = span in the repurposed hi slot
+    jmp sstore_en_test  # enter the newcomer placement
+sstore_en_loop:  # one incref per leftover temp slot
+    mov r13, [rsp + 8]  # r13 reloads the temp base (calls clobber r13)
+    mov rax, [rsp + 16]  # rax = i
+    mov r11, [r13 + rax*8]  # r11 = newcomer = temp[i]
+    mov r10, [rbx + 32]  # r10 reloads the main base
+    lea r10, [r10 + r12*8]  # r10 = &items[lo] for the slot math
+    mov [r10 + rax*8], r11  # items[lo+i] takes it (slot held a dead tail dup)
+    mov rdi, r11  # arg = newcomer for ownership
+    call aython_incref  # the list owns one reference per placed slot
+    inc qword ptr [rsp + 16]  # next leftover slot
+sstore_en_test:  # loop while i < n
+    mov rax, [rsp + 16]  # rax = i
+    cmp rax, r15  # compare i against n
+    jb sstore_en_loop  # place the next slot
+sstore_len:  # splice complete: publish the length and release the temp
+    mov rax, [rsp + 32]  # rax = newlen
+    mov [rbx + 16], rax  # len grows or shrinks to newlen
+    mov rdi, [rsp]  # arg = temp list to release
+    call aython_decref  # release the temp (frees its elements, recycles the header)
+    add rsp, 56  # drop the scratch slots
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return to caller (void)
+
 # ---- tuple_repeat / tuple_concat (helpers for + and *) ----------------------
 # Tuple semantics match CPython: (1,2)*3 repeats, (1,)+(2,) concatenates.
 # tuple_repeat takes (tuple, count-object) in (rdi, rsi); the count must be

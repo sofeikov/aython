@@ -845,16 +845,19 @@ class _Dumper:
         return f"(from {level} {' '.join(parts)})"
 
     def _delete(self, node: ast.Delete) -> str:
-        """Render ``del d[k]`` (single index only).
+        """Render ``del d[k]`` / ``del a[i]`` / ``del a[lo:hi]``.
 
         Args:
             node: The ``Delete`` node holding exactly one subscript.
 
         Returns:
-            The ``(del ...)`` sexp.
+            The ``(del ...)`` sexp, with a ``(slice ...)`` child for
+            slice deletion (stepped slices included: the syntactic
+            layer admits them and the frontend refuses stepped stores
+            later).
 
         Raises:
-            SexpError: On multiple targets, non-subscripts, slices,
+            SexpError: On multiple targets, non-subscripts,
                 multi-indices, or non-name bases.
         """
         line = node.lineno
@@ -863,15 +866,14 @@ class _Dumper:
         target = node.targets[0]
         if not isinstance(target, ast.Subscript):
             raise _unsupported(line)
-        if isinstance(target.slice, ast.Slice):
-            raise _unsupported(line)
         if isinstance(target.slice, ast.Tuple):
             raise _unsupported(line)
         if not isinstance(target.value, ast.Name):
             raise _unsupported(line)
         base = self.expr(target.value)
-        index = self.expr(target.slice)
-        return f"(del {base} {index})"
+        if isinstance(target.slice, ast.Slice):
+            return f"(del {base} {self._subscript(target, store=True)})"
+        return f"(del {base} {self.expr(target.slice)})"
 
     def _try(self, node: ast.Try, depth: int, in_class: bool = False) -> str:
         """Render a ``try``/``except`` block with an optional ``else`` arm.
@@ -1133,20 +1135,21 @@ class _Dumper:
 
         Args:
             node: The ``Subscript`` node.
-            store: True for an assignment target (slices refused).
+            store: True for an assignment target (slices spell the same
+                ``(slice ...)`` shape as loads; stepped slices included:
+                the syntactic layer admits them and the frontend refuses
+                stepped stores later).
 
         Returns:
             The ``(index ...)`` or ``(slice ...)`` sexp.
 
         Raises:
-            SexpError: On slices in store position.
+            SexpError: Never for slices; only on shapes outside the
+                syntactic subset.
         """
-        line = node.lineno
         base = self.expr(node.value)
         index = node.slice
         if isinstance(index, ast.Slice):
-            if store:
-                raise _unsupported(line)
             return f"(slice {base} {self._bound(index.lower)} {self._bound(index.upper)} {self._bound(index.step)})"
         if isinstance(index, ast.Tuple):
             if store:
