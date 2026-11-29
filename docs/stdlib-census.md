@@ -257,6 +257,21 @@ do attribute callees and exception-derived constructions (a user
 class can never be constructed into a raisable value, so no admitted
 program diverges). Accepted rises 27 → **28/637 (4.4%)**.
 
+## 2026-11-30: scalar builtins chr/ord/isinstance (+1, floor 28 -> 29)
+
+`chr` (0-127 exact; `ValueError` outside 0-0x10FFFF like CPython),
+`ord` (exact on single-char strs, `TypeError` otherwise), and
+`isinstance` over `int`/`bool`/`float`/`str`/`list`/`tuple`/`set` or a
+flat tuple thereof (CPython-exact over the admitted set, including the
+bool/int asymmetry and empty tuples; `dict` is not admitted since
+class instances share the dict tag — a subset boundary, not a
+divergence). The one documented divergence is `chr` of 128-0x10FFFF
+aborting `OverflowError` where CPython returns a char the ASCII-only
+model cannot name (tracked in issue #81, pinned by an ELF-only
+abort probe). Accepted rises 28 → **29/637 (4.6%)**:
+`this.py` (chained constant assignments over `chr`) accepts outright;
+`curses/ascii.py` moves to the chained-comparison wall.
+
 The ordering is the roadmap: docstring skipping and annotation
 
 The ordering is the roadmap: docstring skipping and annotation
@@ -268,5 +283,5 @@ updates this page and bumps the CI floor.
 ## CI
 
 `.github/workflows/ci.yml` runs the census with the current floor
-(`--min-accepted 28`). The floor moves up with the slices above; the
+(`--min-accepted 29`). The floor moves up with the slices above; the
 report itself is regenerated, never committed.
