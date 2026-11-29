@@ -33,6 +33,8 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
 ``except``)::
 
     (assign <target> <expr>)      target: (name x) | (index b i) | (tuple ...)
+    (assign (name a) (name b) <expr>)   multi-target chain: two or more
+        plain names sharing one value, bound left to right
     (augassign <op> (name x) <expr>)   op: one of + - * / // % & | ^ << >> **
     (expr <call>)
     (doc "<escaped>")             a bare str literal (docstring), skipped by codegen
@@ -438,21 +440,39 @@ class _Dumper:
     def _assign(self, node: ast.Assign) -> str:
         """Render a plain assignment.
 
+        A single target renders as before; a multi-target chain
+        (``a = b = value``) renders every target in order before the
+        one shared value. Only plain names chain: subscript,
+        attribute, tuple, and starred targets anywhere in a chain are
+        refused, as is a repeated name.
+
         Args:
-            node: The ``Assign`` node; must hold exactly one target.
+            node: The ``Assign`` node; one target of any admitted
+                shape, or two-plus plain names.
 
         Returns:
             The ``(assign ...)`` sexp.
 
         Raises:
-            SexpError: On multiple targets or unsupported target kinds.
+            SexpError: On a one-target shape outside the subset, or on
+                any non-name (or repeated) target in a chain.
         """
         line = node.lineno
-        if len(node.targets) != 1:
-            raise _unsupported(line)
-        target = self._target(node.targets[0])
+        if len(node.targets) == 1:
+            target = self._target(node.targets[0])
+            value = self.expr(node.value)
+            return f"(assign {target} {value})"
+        seen: set[str] = set()
+        targets: list[str] = []
+        for target_node in node.targets:
+            if not isinstance(target_node, ast.Name):
+                raise _unsupported(line)
+            if target_node.id in seen:
+                raise _unsupported(line)
+            seen.add(target_node.id)
+            targets.append(f"(name {target_node.id})")
         value = self.expr(node.value)
-        return f"(assign {target} {value})"
+        return f"(assign {' '.join(targets)} {value})"
 
     def _target(self, node: ast.expr) -> str:
         """Render an assignment target.

@@ -1356,13 +1356,13 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pae_exprstmt  # anything else: only a bare call or string can follow
 .Pae_assign:  # plain "=" at r14: rbx must be a valid target
     cmp qword ptr [rbx], 14  # NAME tag?
-    je .Pae_target_ok  # yes: a plain name target
+    je .Pae_chain  # yes: a plain name target (chain or single)
     cmp qword ptr [rbx], 31  # INDEX tag?
-    je .Pae_target_ok  # yes: a subscript target
+    je .Pae_chain  # yes: a subscript target (single only: links refuse it)
     cmp qword ptr [rbx], 32  # SLICE tag?
-    je .Pae_target_ok  # yes: a slice-store target (bounds checked by the frontend)
+    je .Pae_chain  # yes: a slice-store target (single only, like subscript)
     cmp qword ptr [rbx], 25  # ATTR tag?
-    je .Pae_target_ok  # yes: an instance-attribute target
+    je .Pae_chain  # yes: an instance-attribute target (single only)
     cmp qword ptr [rbx], 28  # TUPLE tag?
     jne .Pae_unsup  # no: calls, literals cannot be assigned
     cmp qword ptr [rbx + 16], 0  # empty tuple target?
@@ -1370,12 +1370,112 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     xor r15d, r15d  # r15d = element index for the name check
 .Pae_tupcheck:  # every tuple element must be a NAME leaf
     cmp r15, [rbx + 16]  # index past the elements?
-    jae .Pae_target_ok  # no: every element is a name
+    jae .Pae_chain  # no: every element is a name
     mov rax, [rbx + 24 + r15*8]  # rax = element node
     cmp qword ptr [rax], 14  # NAME tag?
     jne .Pae_unsup  # no: only flat names unpack
     inc r15  # next element
     jmp .Pae_tupcheck  # check it
+.Pae_chain:  # rbx = first target, r14 at "=": one value or an "=" chain
+    call .Ptmp_mark  # rax = temp depth for the parked targets
+    mov r13, rax  # r13 = mark (r13 is free in this function)
+    mov rdi, rbx  # rdi = first target
+    call .Ptmp_push  # stash it (leaf: the rdx cursor survives)
+    lea rdi, [r14 + 32]  # rdi = cursor past "="
+.Pae_chain_value:  # rdi = cursor for the next value
+    call .Pexpr_tuple  # rax = value (tuples allowed), rdx = cursor
+    test rax, rax  # value refused?
+    jz .Pae_fail  # yes: unwind with 0 (rdx already the offender)
+    mov r15, rax  # r15 keeps the value node
+    mov r14, rdx  # r14 = cursor after the value
+    cmp qword ptr [r14], 5  # NEWLINE kind?
+    je .Pae_chain_build  # yes: every target parked, build the node
+    cmp qword ptr [r14], 4  # OP kind?
+    jne .Pae_bad  # no: trailing junk after the statement
+    cmp qword ptr [r14 + 16], 1  # single-byte operator?
+    jne .Pae_bad  # no: trailing junk after the statement
+    mov rax, [r14 + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" assign?
+    jne .Pae_bad  # no: trailing junk after the statement
+    cmp qword ptr [rbx], 14  # first target a plain name?
+    jne .Pae_unsup  # no: only names chain (subscript/attr/tuple stay single)
+    cmp qword ptr [r15], 14  # latest value a plain name (the next target)?
+    jne .Pae_unsup  # no: only names chain
+    mov r10, [r15 + 24]  # r10 = new target text pointer
+    mov r11, [r15 + 32]  # r11 = new target text length
+    xor r8d, r8d  # r8 = parked index for the repeat scan
+.Pae_chain_cmp:  # one parked target per pass
+    mov rax, [rip + tmp_off]  # rax = depth now
+    sub rax, r13  # rax = parked count
+    cmp r8, rax  # index past the parked targets?
+    jae .Pae_chain_push  # no: the text is fresh, park it
+    mov rdi, r13  # rdi = mark
+    mov rsi, r8  # rsi = index
+    call .Ptmp_get  # rax = parked target (leaf: regs survive)
+    cmp r11, [rax + 32]  # lengths match?
+    jne .Pae_chain_next  # no: a different name
+    mov rsi, [rax + 24]  # rsi = parked text pointer
+    mov rdx, r10  # rdx = new target text pointer
+    mov rcx, r11  # rcx = byte count
+.Pae_chain_bytes:  # one byte per pass
+    test rcx, rcx  # bytes left?
+    jz .Pae_unsup  # no: every byte matched, a repeated target
+    mov al, [rsi]  # al = parked byte
+    cmp al, [rdx]  # same as the new byte?
+    jne .Pae_chain_next  # no: a different name
+    inc rsi  # past the parked byte
+    inc rdx  # past the new byte
+    dec rcx  # one fewer to check
+    jmp .Pae_chain_bytes  # check the next byte
+.Pae_chain_next:  # a different name: keep scanning
+    inc r8  # next parked target
+    jmp .Pae_chain_cmp  # check it
+.Pae_chain_push:  # the text is fresh: park the new target, parse on
+    mov rdi, r15  # rdi = new target
+    call .Ptmp_push  # stash it above the mark
+    lea rdi, [r14 + 32]  # rdi = cursor past "="
+    jmp .Pae_chain_value  # parse the next value
+.Pae_chain_build:  # r15 = shared value, r14 at NEWLINE, targets above r13
+    push r14  # save the NEWLINE cursor (r14 becomes the fill index)
+    mov rdi, r13  # rdi = mark
+    xor esi, esi  # rsi = index 0
+    call .Ptmp_get  # rax = first target (leaf: regs survive)
+    mov esi, [rax + 8]  # esi = first-target line (low half of info)
+    mov rax, [rip + tmp_off]  # rax = depth now
+    sub rax, r13  # rax = target count
+    mov rcx, rax  # rcx = target count
+    inc rcx  # rcx = targets plus the shared value
+    mov rdi, 2  # rdi = tag ASSIGN
+    xor edx, edx  # rdx = aux 0
+    call .Palloc  # rax = ASSIGN node (clobbers rdi/rsi/rdx/rcx only)
+    mov rbx, rax  # rbx = node (the first target lives on in the temp stack)
+    mov rax, [rip + tmp_off]  # rax = depth now
+    sub rax, r13  # rax = target count again
+    mov [rbx + 24 + rax*8], r15  # child[k] = the shared value
+    xor r14d, r14d  # r14 = fill index
+.Pae_chain_fill:  # copy one target per pass
+    mov rax, [rip + tmp_off]  # rax = depth now
+    sub rax, r13  # rax = target count (still parked)
+    cmp r14, rax  # index past the targets?
+    jae .Pae_chain_done  # no: every target stored
+    mov rdi, r13  # rdi = mark
+    mov rsi, r14  # rsi = index
+    call .Ptmp_get  # rax = target node (leaf: regs survive)
+    mov [rbx + 24 + r14*8], rax  # child[index] = target
+    inc r14  # next slot
+    jmp .Pae_chain_fill  # fill it
+.Pae_chain_done:  # every child stored
+    mov rdi, r13  # rdi = mark
+    call .Ptmp_reset  # forget the temp pointers
+    mov rax, rbx  # rax = ASSIGN node
+    pop r14  # r14 = NEWLINE cursor (drop the index)
+    lea rdx, [r14 + 32]  # rdx = cursor past NEWLINE
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the program loop with the ASSIGN node
 .Pae_target_ok:  # rbx is a valid target: parse the value
     lea rdi, [r14 + 32]  # rdi = cursor past "="
     call .Pexpr_tuple  # rax = value (tuples allowed), rdx = cursor

@@ -712,7 +712,14 @@ class Fuzzer:
 
         The value is generated before the target is registered, so a
         fresh name can never read itself (``v = v`` is a NameError in
-        CPython and a refusal here).
+        CPython and a refusal here). With a small probability the line
+        is a multi-target chain (``a = b = <int>``): the value stays
+        an int expression, so the sharing is unobservable (ints have
+        value semantics — no aliasing the tracker must model, unlike a
+        list RHS where a later mutation through one name would show
+        through the other) while still exercising the once-only
+        evaluation and the per-target incref path. Mutable aliasing
+        stays in the corpus (``pass_assign_multi.py``) instead.
 
         Args:
             env: Tracked names; the target is recorded as an int.
@@ -731,6 +738,22 @@ class Fuzzer:
             env.ints.append(target)
             if scope is not None:
                 scope.append(target)
+        if r.random() < 0.2:
+            extra = self.fresh() if not env.ints or r.random() < 0.5 else r.choice(env.ints)
+            if extra == target:
+                extra = self.fresh()
+            if extra not in env.ints:
+                env.ints.append(extra)
+                if scope is not None:
+                    scope.append(extra)
+            targets = [target, extra]
+            if r.random() < 0.3:
+                third = self.fresh()
+                env.ints.append(third)
+                if scope is not None:
+                    scope.append(third)
+                targets.append(third)
+            return f"{' = '.join(targets)} = {value}"
         return f"{target} = {value}"
 
     def fassign(self, env: Env, scope: list[str] | None) -> str:
