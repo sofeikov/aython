@@ -12489,6 +12489,166 @@ sorted_outer_test:  # loop while i < count
     pop rbp  # restore caller frame pointer
     ret  # return new owned sorted list in rax
 
+# ---- chr_new / ord_of / isinstance_of ---------------------------------------
+# Scalar builtins over single values. chr_new boxes one ASCII code point
+# as a 1-char str; ord_of reads one back; isinstance_of tests a
+# compiler-built mask with one bit per admitted type name (bits twin the
+# frontend/codegen tables: int 1, bool 2, float 4, str 8, list 16,
+# tuple 32, set 64; dict is not testable — instances share its tag — so
+# the compiler never sets it and the dict tag falls through to false).
+# All three borrow their inputs and return new owned references, reusing
+# the abort paths above (no new messages).
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl chr_new  # export for generated code
+.type chr_new, @function  # mark symbol as a function
+chr_new:  # rdi = borrowed int/bool -> new owned 1-char str
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed code point
+    call check_intlike_rbx  # non-int args abort TypeError, like CPython
+    mov rax, [rbx + 16]  # rax = raw code point (True is 1, False is 0)
+    cmp rax, 0  # below the Unicode range?
+    jl abort_value  # negatives abort ValueError, like CPython
+    cmp rax, 0x10FFFF  # above the Unicode range?
+    jg abort_value  # that end aborts ValueError too, like CPython
+    cmp rax, 127  # above ASCII?
+    jg abort_overflow  # 128..0x10FFFF have no bytes==chars spelling (issue #81)
+    mov r12, rax  # r12 keeps the code point across the alloc call
+    mov rdi, 1  # arg = one byte for the single character
+    call alloc_raw  # rax = fresh byte buffer (or aborts MemoryError)
+    mov byte ptr [rax], r12b  # store the character byte (0..127 fits)
+    mov rdi, rax  # arg1 = filled buffer (adopted below)
+    mov rsi, 1  # arg2 = length 1
+    call str_from_buf  # rax = new owned str wrapping the buffer
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned 1-char str in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl ord_of  # export for generated code
+.type ord_of, @function  # mark symbol as a function
+ord_of:  # rdi = borrowed str -> new owned int code point
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed string
+    mov rax, [rbx + 8]  # rax = ob_type at offset 8
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare tag against str
+    jne abort_type  # non-str args abort TypeError, like CPython
+    cmp qword ptr [rbx + 16], 1  # exactly one character?
+    jne abort_type  # empty and multi-char strs abort TypeError too, like CPython
+    mov rax, [rbx + 24]  # rax = data pointer at offset 24
+    movzx edi, byte ptr [rax]  # edi = the single byte (ASCII-only by construction)
+    call int_new  # rax = new owned int box
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned code point in rax
+
+.p2align 4  # align helper to 16 bytes for fast fetch
+.globl isinstance_of  # export for generated code
+.type isinstance_of, @function  # mark symbol as a function
+isinstance_of:  # rdi = borrowed value, rsi = borrowed int mask -> new owned bool
+    push rbp  # save caller frame pointer
+    mov rbp, rsp  # start our stack frame anchor
+    push rbx  # save callee-saved rbx
+    push r12  # save callee-saved r12
+    push r13  # save callee-saved r13
+    push r14  # save callee-saved r14
+    push r15  # save callee-saved r15
+    mov rbx, rdi  # rbx keeps borrowed value
+    mov r12, rsi  # r12 keeps borrowed mask
+    mov rax, [r12 + 8]  # rax = mask tag at offset 8
+    lea rcx, [rip + type_int]  # the compiler always passes an int mask
+    cmp rax, rcx  # compare mask tag against int
+    jne abort_type  # anything else aborts TypeError, defensively
+    mov r13, [r12 + 16]  # r13 = raw mask bits (callee-saved across incref below)
+    mov rax, [rbx + 8]  # rax = value tag at offset 8
+    lea rcx, [rip + type_bool]  # bool tag?
+    cmp rax, rcx  # compare value tag against bool
+    je isinstance_bool  # True/False match the int bit too (bool subclasses int)
+    lea rcx, [rip + type_int]  # int tag?
+    cmp rax, rcx  # compare value tag against int
+    je isinstance_int  # plain ints match only the int bit (1 is not a bool)
+    lea rcx, [rip + type_float]  # float tag?
+    cmp rax, rcx  # compare value tag against float
+    je isinstance_float  # floats match only the float bit
+    lea rcx, [rip + type_str]  # str tag?
+    cmp rax, rcx  # compare value tag against str
+    je isinstance_str  # strings match only the str bit
+    lea rcx, [rip + type_list]  # list tag?
+    cmp rax, rcx  # compare value tag against list
+    je isinstance_list  # lists match only the list bit
+    lea rcx, [rip + type_tuple]  # tuple tag?
+    cmp rax, rcx  # compare value tag against tuple
+    je isinstance_tuple  # tuples match only the tuple bit
+    lea rcx, [rip + type_set]  # set tag?
+    cmp rax, rcx  # compare value tag against set
+    je isinstance_set  # sets match only the set bit
+    jmp isinstance_false  # None, dicts (real or class instances: the tag
+                          # cannot separate them, so dict is not admitted),
+                          # ranges, and anything else never match
+isinstance_bool:  # bool value: the int bit or the bool bit matches
+    test r13, 3  # int 1 plus bool 2
+    jnz isinstance_true  # either bit set: True
+    jmp isinstance_false  # neither bit: False
+isinstance_int:  # int value: only the int bit matches
+    test r13, 1  # int 1
+    jnz isinstance_true  # bit set: True
+    jmp isinstance_false  # bit clear: False
+isinstance_float:  # float value: only the float bit matches
+    test r13, 4  # float 4
+    jnz isinstance_true  # bit set: True
+    jmp isinstance_false  # bit clear: False
+isinstance_str:  # str value: only the str bit matches
+    test r13, 8  # str 8
+    jnz isinstance_true  # bit set: True
+    jmp isinstance_false  # bit clear: False
+isinstance_list:  # list value: only the list bit matches
+    test r13, 16  # list 16
+    jnz isinstance_true  # bit set: True
+    jmp isinstance_false  # bit clear: False
+isinstance_tuple:  # tuple value: only the tuple bit matches
+    test r13, 32  # tuple 32
+    jnz isinstance_true  # bit set: True
+    jmp isinstance_false  # bit clear: False
+isinstance_set:  # set value: only the set bit matches
+    test r13, 64  # set 64
+    jnz isinstance_true  # bit set: True
+    jmp isinstance_false  # bit clear: False
+isinstance_true:  # value matches: return the True singleton
+    lea rdi, [rip + aython_true]  # rdi points at immortal True singleton
+    call aython_incref  # take a new owned ref (no-op inside, rax = True)
+    jmp isinstance_ret  # join the exit
+isinstance_false:  # value misses: return the False singleton
+    lea rdi, [rip + aython_false]  # rdi points at immortal False singleton
+    call aython_incref  # take a new owned ref (no-op inside, rax = False)
+isinstance_ret:  # rax holds the new owned bool
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop r12  # restore r12
+    pop rbx  # restore rbx
+    pop rbp  # restore caller frame pointer
+    ret  # return new owned bool in rax
+
 .p2align 4  # align helper to 16 bytes for fast fetch
 .globl enumerate_new
 .type enumerate_new, @function

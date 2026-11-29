@@ -1,0 +1,26 @@
+# mvp: pass
+print(chr(65))
+print(chr(97))
+print(chr(48))
+print(chr(127))
+print(ord("A"))
+print(ord("z"))
+print(ord(chr(65)))
+print(chr(ord("Q")))
+print(chr(48 + 5))
+print(chr(90) + "!")
+print(ord("0") + 1)
+s = chr(72) + chr(105)
+print(s)
+print(len(chr(66)))
+print(ord(chr(0)))
+print(isinstance(chr(65), str))
+print(isinstance(ord("A"), int))
+d = {}
+for c in (65, 97):
+    for i in range(26):
+        d[chr(i + c)] = chr((i + 13) % 26 + c)
+print(d["A"])
+print(d["N"])
+print(d["a"])
+print(d["n"])
