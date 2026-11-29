@@ -155,6 +155,13 @@ STR_LITERALS = ["hi", "hey", "abc", "x", "yo!", "a b", "", "q"]
 # kinds except ``FileNotFoundError`` (file helpers abort it, but no
 # generated ``raise`` names it, as before this slice).
 TRY_KINDS = ["TypeError", "IndexError", "KeyError", "ValueError", "RuntimeError", "ZeroDivisionError", "OverflowError", "MemoryError", "RecursionError", "NotImplementedError"]
+# Chance a generated ``try``-body ``raise`` spells a bound plain value
+# (``raise x``) instead of a kind: the operand evaluates and aborts
+# ``TypeError`` on both sides, caught or propagated identically.
+RAISE_EXPR_CHANCE = 0.15
+# Chance a generated program ends in an uncaught ``raise`` of a bound
+# int: both sides abort ``TypeError`` (the ``both-abort`` bucket).
+RAISE_UNCAUGHT_CHANCE = 0.08
 
 
 def _clamped_span(lo: int, hi: int, length: int) -> int:
@@ -2136,7 +2143,7 @@ class Fuzzer:
         snap = self.snapshot(env)
         for _ in range(r.randint(1, 3)):
             if r.random() < 0.15:
-                lines.append(f"    raise {r.choice(TRY_KINDS)}")
+                lines.append(f"    {self.try_raise(env)}")
             else:
                 for line in self.stmt(env, sub, False, scope):
                     lines.append(f"    {line}")
@@ -2157,6 +2164,31 @@ class Fuzzer:
                     lines.append(f"    {line}")
             self.restore(env, snap)
         return lines
+
+    def try_raise(self, env: Env) -> str:
+        """Render one ``raise`` line for a ``try`` body.
+
+        Usually a supported kind; sometimes a bound plain value
+        (``raise x`` over an int/str/list name). The value form
+        evaluates first and aborts ``TypeError`` on both sides —
+        caught by a ``TypeError``/bare/``Exception`` handler or
+        propagated identically, since handler dispatch keys on the
+        same kind id. Instance names from :meth:`classop` are tracked
+        nowhere, so an exception-subclass instance can never be
+        picked here.
+
+        Args:
+            env: Tracked names shared by the body and handlers.
+
+        Returns:
+            One unindented ``raise ...`` source line.
+        """
+        r = self.rng
+        if r.random() < RAISE_EXPR_CHANCE:
+            candidates = list(env.ints) + list(env.strs) + list(env.lists)
+            if candidates:
+                return f"raise {r.choice(candidates)}"
+        return f"raise {r.choice(TRY_KINDS)}"
 
     def _handler_line(self, kind: str) -> str:
         """Render one ``except`` header, sometimes as a kind tuple.
@@ -2620,8 +2652,9 @@ class Fuzzer:
         with calls only to already-defined functions. An ``# mvp-argv:``
         header is emitted when this program reads ``argv`` (extras are
         chosen first so indexed loads stay in range), and a bare
-        ``exit()``/``exit(0)`` may close the program as the final
-        top-level statement.
+        ``exit()``/``exit(0)`` — or, rarely, an uncaught ``raise`` of a
+        bound int (both sides abort ``TypeError``) — may close the
+        program as the final top-level statement.
 
         Returns:
             Full source text ending in a newline.
@@ -2648,7 +2681,9 @@ class Fuzzer:
             lines.append(f"# mvp-argv: {' '.join(self.current_argv)}")
         if body:
             lines.append(body)
-        if r.random() < 0.15:
+        if env.ints and r.random() < RAISE_UNCAUGHT_CHANCE:
+            lines.append(f"raise {r.choice(env.ints)}")
+        elif r.random() < 0.15:
             lines.append(r.choice(["exit()", "exit(0)"]))
         return "\n".join(lines) + "\n"
 
