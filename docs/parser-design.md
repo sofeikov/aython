@@ -283,6 +283,35 @@ spells its own `(class ...)`), while module flattening and
 `m__`-prefixed method names live entirely in the host frontend —
 the sexp gate stays at zero mismatch with both sides unchanged.
 
+## Single-inheritance bases (done)
+
+`.Pclass` admits one base in the header: `class D(B):` builds a NAME
+leaf for the base, and dotted chains (`m.B`, `a.b.C`) extend it into
+nested `ATTR` nodes reusing the `.Ppost_attr` layout (receiver plus
+name leaf), so `m.B` spells `(attr (name m) B)` on both sides. The
+CLASS node carries three children (name, base, body) and prints as
+`(class D (base (name B)) (block ...))`; baseless headers keep the
+old two-child shape, so every pre-base sexp is byte-identical. Two
+or more bases (including a trailing second name: only `(B,)` keeps
+the CPython trailing-comma shape), keyword bases (`metaclass=...`),
+star-unpacked bases, and non-name bases (`5`, `B + C`, `f(x).B`)
+refuse `unsupported` at the offending token on the assembly side and
+in `sexpdump._class_base` on the reference side — exit-code parity
+holds either way, and every admitted shape spells byte-identical.
+`class D():`, `class D(object):` (a plain `(name object)` leaf: the
+no-op is a frontend rule, not a sexp one), and spaced dots (`m . B`,
+like every other attribute read) all spell the same on both sides.
+`parser/emit.s` is unaffected: it refuses `(class ...)` at the head
+without descending, so a based node refuses exactly like a baseless
+one and `emitdiff.sh` still passes unmodified.
+
+What changed in the building: the plan said only `()` is admitted,
+never bases; the single-inheritance slice needed the base, so the
+header now parses one `NAME` or dotted chain with the trailing-comma
+shape admitted to match CPython exactly, while the frontend keeps
+the semantic wall (registered-class-or-`object` only, no overrides,
+inherited `__init__`) described in `docs/core-design.md`.
+
 ## Try-else (done)
 
 `else` on a `try` with handlers parses in `parse.s` (`.Ptry_else`
