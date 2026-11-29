@@ -247,6 +247,18 @@ even `x = x = v` binds twice, like CPython). Accepted rises
 26 → **27/637 (4.2%)**: `tkinter/constants.py` (chained constant
 assignments) accepts outright.
 
+## 2026-11-30: raise Name / Name(...) as evaluate-then-abort TypeError (+1, floor 27 -> 28)
+
+A `raise` operand that is a plain `Name` or a call through a plain
+`Name` (exactly the shapes the self-hosted parser spells) evaluates
+and unwinds `TypeError`: `xml/sax/handler.py` (`raise exception`)
+accepts outright. Bare `raise Exception` stays refused as before, as
+do attribute callees and exception-derived constructions (a user
+class can never be constructed into a raisable value, so no admitted
+program diverges). Accepted rises 27 → **28/637 (4.4%)**.
+
+The ordering is the roadmap: docstring skipping and annotation
+
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
@@ -256,5 +268,5 @@ updates this page and bumps the CI floor.
 ## CI
 
 `.github/workflows/ci.yml` runs the census with the current floor
-(`--min-accepted 26`). The floor moves up with the slices above; the
+(`--min-accepted 28`). The floor moves up with the slices above; the
 report itself is regenerated, never committed.
