@@ -112,6 +112,20 @@ locals, while defs would nest (refused as nested `def`) and bare
 globals). Accepted stays 25/637 (3.9%): the 9-file in-function wall
 dissolved, leaving missing C-extension modules, dotted imports (7),
 and `class` bases (7) on top.
+
+## 2026-11-29: dotted imports (+0, floor holds 25)
+
+`import a.b` compiles `a/b.py` with an `a__b__` prefix
+(`import a.b as c` binds the leaf), `from a.b import f` binds like the
+absolute form, `from a import b` falls back to the `a/b.py` submodule
+file, and chained `a.b.X` reads resolve to the leaf — all with no new
+heap object kind, and absolute imports resolving against the entry
+directory (the CPython script-directory rule). Accepted stays 25/637
+(3.9%): the 7-file dotted blocker dissolved into missing-module
+walls (e.g. `collections/abc.py` for `types.py`); dotted parts after
+relative dots stay refused by design (2 files). Top walls are now
+missing C-extension modules (`_abc` 42), `class` bases (7), and the
+usual missing-`sys`/`_types`/`_io` tail.
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
