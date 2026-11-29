@@ -261,6 +261,9 @@ RUNTIME_ABS = "int_abs"
 RUNTIME_ENUMERATE = "enumerate_new"
 RUNTIME_ZIP = "zip_new"
 RUNTIME_REVERSED = "reversed_new"
+RUNTIME_CHR = "chr_new"
+RUNTIME_ORD = "ord_of"
+RUNTIME_ISINSTANCE = "isinstance_of"
 RUNTIME_STR_OF_VALUE = "str_of_value"
 RUNTIME_OBJ_DELITEM = "obj_delitem"
 RUNTIME_OBJ_GETITEM = "obj_getitem"
@@ -4865,7 +4868,61 @@ def _emit_call_expr(node: ast.Call, frame: Frame, depth: int) -> list[str]:
         if not node.args:
             return _emit_method_value(RUNTIME_SET_NEW, [], frame, depth)
         return _emit_set_ctor(node.args[0], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "chr":
+        return _emit_method_value(RUNTIME_CHR, [node.args[0]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "ord":
+        return _emit_method_value(RUNTIME_ORD, [node.args[0]], frame, depth)
+    if isinstance(func, ast.Name) and func.id == "isinstance":
+        return _emit_method_value(RUNTIME_ISINSTANCE, [node.args[0], _owned_int_lines(_isinstance_mask(node.args[1]))], frame, depth)
     raise CodegenError("unexpected call in codegen")
+
+
+# Admitted isinstance type names to mask bits (twin of
+# frontend.ISINSTANCE_BITS: the frontend validates the spelling, the code
+# below synthesizes the same integer, and the runtime helper tests it, so
+# all three sides must change together). ``dict`` is absent on purpose:
+# class instances share the dict tag, so no test could separate them.
+ISINSTANCE_BITS: dict[str, int] = {
+    "int": 1,
+    "bool": 2,
+    "float": 4,
+    "str": 8,
+    "list": 16,
+    "tuple": 32,
+    "set": 64,
+}
+
+
+def _isinstance_mask(node: ast.expr) -> int:
+    """Compute the admitted-type bitmask for an ``isinstance`` second argument.
+
+    The frontend already validated the shape (a bare admitted ``Name`` or
+    a flat tuple thereof, empty admitted), so each name ors in its bit and
+    the runtime helper tests one int instead of walking a tuple object. An
+    empty tuple yields zero, which never matches, like CPython.
+
+    Args:
+        node: Validated second argument of an ``isinstance`` call.
+
+    Returns:
+        Bitmask with one bit per named type.
+
+    Raises:
+        CodegenError: On any shape the frontend should have refused.
+    """
+    if isinstance(node, ast.Name):
+        try:
+            return ISINSTANCE_BITS[node.id]
+        except KeyError:
+            raise CodegenError(f"unexpected isinstance type {node.id!r}") from None
+    if isinstance(node, ast.Tuple):
+        mask = 0
+        for element in node.elts:
+            if not isinstance(element, ast.Name) or element.id not in ISINSTANCE_BITS:
+                raise CodegenError("unexpected isinstance tuple element")
+            mask |= ISINSTANCE_BITS[element.id]
+        return mask
+    raise CodegenError(f"unexpected isinstance type {type(node).__name__}")
 
 
 def _emit_set_ctor(arg: ast.expr, frame: Frame, depth: int) -> list[str]:

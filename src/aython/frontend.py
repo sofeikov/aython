@@ -82,7 +82,10 @@ single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``; set ordering is the subset test), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
 ``write_file``/``append_file``/``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
-``zip``/``reversed``, a class constructor ``C(...)`` (instances are
+``zip``/``reversed``/``chr``/``ord``/``isinstance`` (``chr``/``ord`` move
+between single ASCII characters and code points; ``isinstance`` tests one
+value against a bare builtin type name or a flat tuple thereof), a class
+constructor ``C(...)`` (instances are
 plain dicts; see below), ``set`` (no argument for an empty set, one iterable
 like CPython ``set([1, 2])``), methods
 (``str``: ``split``/``join``/``find``/``replace``/``strip``/``lstrip``/
@@ -1075,6 +1078,12 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
         for argument in node.args:
             check_expr(argument, variables, funcs, scope)
         return
+    if isinstance(func, ast.Name) and func.id == "isinstance":
+        if len(node.args) != 2:
+            raise _unsupported("isinstance arity (exactly 2 arguments)")
+        check_expr(node.args[0], variables, funcs, scope)
+        _check_isinstance_types(node.args[1])
+        return
     if isinstance(func, ast.Name) and func.id in BUILTIN_ARITIES:
         low, high = BUILTIN_ARITIES[func.id]
         if not low <= len(node.args) <= high:
@@ -1095,11 +1104,14 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
 
 
 # Everyday builtins with their admitted positional-argument counts, as
-# (minimum, maximum) pairs. sorted/min/max/abs/reversed take exactly one
-# iterable; sum/enumerate take an optional second (start); zip takes
+# (minimum, maximum) pairs. sorted/min/max/abs/reversed/chr/ord take exactly
+# one argument; sum/enumerate take an optional second (start); zip takes
 # exactly two iterables (multi-arg min/max, sorted key/reverse, zip 0/1/3+
 # and enumerate/reversed extra args are refused, documented). ``set``
 # takes no argument (empty set) or one iterable, like CPython.
+# ``isinstance`` takes exactly two arguments but validates separately in
+# ``_check_call`` (its second argument is a type name, not a value), so it
+# stays out of this table.
 BUILTIN_ARITIES: dict[str, tuple[int, int]] = {
     "set": (0, 1),
     "sorted": (1, 1),
@@ -1110,7 +1122,68 @@ BUILTIN_ARITIES: dict[str, tuple[int, int]] = {
     "enumerate": (1, 2),
     "zip": (2, 2),
     "reversed": (1, 1),
+    "chr": (1, 1),
+    "ord": (1, 1),
 }
+
+
+# Admitted ``isinstance`` type names to mask bits, in bit order. Each
+# spells as a bare ``Name`` or as a leaf of a flat ``Tuple`` of bare
+# ``Name`` leaves (the empty tuple is admitted: it never matches, like
+# CPython). ``dict`` is deliberately absent: class instances are plain
+# dicts sharing the dict tag, so no runtime test could separate them from
+# real dicts without a new heap tag — ``isinstance(x, dict)`` refuses at
+# compile time instead of diverging. The order here fixes the mask bits
+# shared with codegen and the runtime helper, so every side must change
+# together.
+# Twin of the codegen table: the frontend validates the spelling,
+# codegen synthesizes the same integer, the runtime tests it.
+ISINSTANCE_BITS: dict[str, int] = {
+    "int": 1,
+    "bool": 2,
+    "float": 4,
+    "str": 8,
+    "list": 16,
+    "tuple": 32,
+    "set": 64,
+}
+
+
+def _check_isinstance_types(node: ast.expr) -> None:
+    """Validate an ``isinstance`` second argument (a type name or flat tuple).
+
+    Type names are compile-time keywords, not values: an admitted ``Name``
+    sets one mask bit and a flat ``Tuple`` of admitted ``Name`` leaves ors
+    them (an empty tuple is admitted and never matches, like CPython).
+    User class names refuse (classes carry no runtime tag: instances are
+    plain dicts), unknown names refuse, and non-name shapes refuse with a
+    message naming the shape. ``None`` has no type name in the subset, so
+    ``isinstance(x, None)`` refuses, as does ``isinstance(x, type(None))``
+    (a call, never a bare name).
+
+    Args:
+        node: The second positional argument of the ``isinstance`` call.
+
+    Raises:
+        FrontendError: On class names, unknown names, or non-name shapes.
+    """
+    if isinstance(node, ast.Name):
+        if node.id in _classes:
+            raise _unsupported(f"isinstance class {node.id!r} (classes are not values: only builtin type names or a flat tuple thereof)")
+        if node.id in ISINSTANCE_BITS:
+            return
+        raise _unsupported(f"isinstance type name {node.id!r} (only int, bool, float, str, list, tuple, set, or a flat tuple thereof)")
+    if isinstance(node, ast.Tuple):
+        for element in node.elts:
+            if isinstance(element, ast.Name) and element.id in _classes:
+                raise _unsupported(f"isinstance class {element.id!r} (classes are not values: only builtin type names or a flat tuple thereof)")
+            if not isinstance(element, ast.Name) or element.id not in ISINSTANCE_BITS:
+                bad = element.id if isinstance(element, ast.Name) else type(element).__name__
+                raise _unsupported(f"isinstance type tuple (flat tuple of admitted Names only; got {bad!r})")
+        return
+    if isinstance(node, ast.Constant) and node.value is None:
+        raise _unsupported("isinstance type None (no NoneType name in the subset: only int, bool, float, str, list, tuple, set, or a flat tuple thereof)")
+    raise _unsupported(f"isinstance type (bare Name or flat tuple of Names only; got {type(node).__name__})")
 
 
 # Method names with their admitted positional-argument counts, as
@@ -1975,7 +2048,7 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
         raise _unsupported(f"duplicate def {node.name}")
     if node.name in _classes:
         raise _unsupported(f"duplicate def {node.name} (name taken by class)")
-    if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed"):
+    if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed", "chr", "ord", "isinstance"):
         raise _unsupported(f"def {node.name} (builtin name)")
     slots: list[str] = [arg.arg for arg in node.args.args]
     if node.args.vararg is not None:
@@ -2414,10 +2487,10 @@ MAX_RELATIVE_LEVEL = 2
 # calls (``m.f(...)``) rewrite before this check, and methods ride on
 # ``Attribute`` callees, so only plain names need listing here: the
 # print/len/range/file/argv/exit builtins plus every ``BUILTIN_ARITIES``
-# entry. Any other bare callee in a helper module is a cross-module
-# reference (CPython raises ``NameError`` for those: module globals are
-# per-module), so the transformer prefixes it into an unresolvable name
-# and validation refuses it like any other unassigned name.
+# entry and the separately-validated ``isinstance`` (its callee must also
+# survive helper-module prefixing; the second argument never does — type
+# names are compile-time keywords, like ``except`` kinds, so the
+# transformer leaves them as written).
 BUILTIN_CALLABLES = frozenset(
     {
         "print",
@@ -2437,6 +2510,9 @@ BUILTIN_CALLABLES = frozenset(
         "enumerate",
         "zip",
         "reversed",
+        "chr",
+        "ord",
+        "isinstance",
     }
 )
 
@@ -3457,6 +3533,11 @@ class _ImportScope:
     def transform_expr(self, node: ast.expr, call_func: bool = False) -> ast.expr:
         """Rewrite module attributes, aliases, and ``__name__`` in one expression.
 
+        An ``isinstance`` second argument is left as written: type names
+        are compile-time keywords, not values (like ``except`` kinds,
+        whose handler names this transformer likewise never visits), so
+        prefixing them would only manufacture an unassigned name.
+
         Args:
             node: Expression to rewrite in place.
             call_func: True when ``node`` is a call's function position
@@ -3474,6 +3555,12 @@ class _ImportScope:
             return self.transform_attribute(node)
         if isinstance(node, ast.Call):
             node.func = self.transform_expr(node.func, call_func=True)
+            if isinstance(node.func, ast.Name) and node.func.id == "isinstance" and len(node.args) >= 2:
+                node.args[0] = self.transform_expr(node.args[0])
+                node.args[2:] = [self.transform_expr(argument) for argument in node.args[2:]]
+                for keyword in node.keywords:
+                    keyword.value = self.transform_expr(keyword.value)
+                return node
             node.args = [self.transform_expr(argument) for argument in node.args]
             for keyword in node.keywords:
                 keyword.value = self.transform_expr(keyword.value)

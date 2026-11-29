@@ -151,6 +151,18 @@ class Env:
 
 # ASCII-only pool for generated literals (non-ASCII is refused outright).
 STR_LITERALS = ["hi", "hey", "abc", "x", "yo!", "a b", "", "q"]
+# One-character literals for ``ord`` probes (tracked length-1 strings join
+# in when available). All ASCII, so ``ord`` is exact on both sides.
+ONE_CHAR_LITERALS = ["a", "Z", "0", " ", "!", "~", "9"]
+# ``chr`` agreement region: 0-127 boxes an ASCII char exactly on both
+# sides. 128+ diverges by design (documented ``OverflowError``), so the
+# fuzzer never generates it.
+CHR_LO = 0
+CHR_HI = 127
+# Admitted ``isinstance`` type names for probes (twin of the
+# frontend/codegen tables: ``dict`` is excluded because class instances
+# share its tag, so it refuses at compile time).
+ISINSTANCE_NAMES = ["int", "bool", "float", "str", "list", "tuple", "set"]
 # Exception kinds the fuzzer may raise or catch: the raisable runtime
 # kinds except ``FileNotFoundError`` (file helpers abort it, but no
 # generated ``raise`` names it, as before this slice).
@@ -1646,6 +1658,12 @@ class Fuzzer:
         an int/float; empty ``min``/``max`` (both abort ``ValueError``)
         appear rarely. ``enumerate``/``zip``/``reversed`` never print
         directly (that diverges) — they only feed ``for`` loops.
+        ``chr`` takes an int in the 0-127 agreement region only (128+
+        diverges by design and is never generated); ``ord`` takes a
+        single-character str (a fresh literal or a tracked length-1
+        string); ``isinstance`` takes any tracked value (plus
+        ``True``/``False``/``None``) with an admitted type name, a flat
+        tuple thereof, or the empty tuple — all exact on both sides.
 
         Args:
             env: Names available for operands.
@@ -1654,7 +1672,13 @@ class Fuzzer:
             One source line printing the builtin result.
         """
         r = self.rng
-        op = r.choice(["sorted", "min", "max", "sum", "abs"])
+        op = r.choice(["sorted", "min", "max", "sum", "abs", "chr", "ord", "isinstance"])
+        if op == "chr":
+            return [f"print(chr({r.randint(CHR_LO, CHR_HI)}))"]
+        if op == "ord":
+            return [f"print(ord({self.one_char_str(env)}))"]
+        if op == "isinstance":
+            return [f"print(isinstance({self.isinstance_value(env)}, {self.isinstance_types()}))"]
         if op == "abs":
             pool: list[str] = list(env.ints) + list(env.floats)
             if pool and r.random() < 0.7:
@@ -1706,6 +1730,78 @@ class Fuzzer:
         if op in ("min", "max") and arg == "[]" and r.random() < 0.7:
             arg = f"[{self.int_expr(env, 1)}]"
         return [f"print({op}({arg}))"]
+
+    def one_char_str(self, env: Env) -> str:
+        """Render one single-character str expression for ``ord``.
+
+        Tracked length-1 strings read directly when one exists (``for``
+        targets over one-char iterables land here with length 1);
+        otherwise a fresh one-character literal spells inline. Both are
+        ASCII by construction, so ``ord`` is exact on both sides.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of a length-1 str (a tracked name or a literal).
+        """
+        ones = [name for name, length in env.strs.items() if length == 1]
+        if ones and self.rng.random() < 0.5:
+            return self.rng.choice(sorted(ones))
+        return repr(self.rng.choice(ONE_CHAR_LITERALS))
+
+    def isinstance_value(self, env: Env) -> str:
+        """Render one value expression for an ``isinstance`` probe.
+
+        Any tracked value qualifies (the helper never aborts: every
+        tag tests its bits and misses read ``False``), plus the
+        ``True``/``False``/``None`` singletons for the bool/int
+        asymmetry and the none-matches rows. Fresh literals cover the
+        empty-program case with no tracked names yet.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of the tested value.
+        """
+        pool: list[str] = (
+            list(env.ints)
+            + list(env.floats)
+            + sorted(env.lists)
+            + sorted(env.tuples)
+            + sorted(env.strs)
+            + sorted(env.dicts)
+            + sorted(env.sets)
+            + ["True", "False", "None"]
+        )
+        if pool and self.rng.random() < 0.8:
+            return self.rng.choice(pool)
+        return self.rng.choice(["1", "'a'", "[1]", "(1,)", "{1}", "2.5"])
+
+    def isinstance_types(self) -> str:
+        """Render one admitted ``isinstance`` second argument.
+
+        A bare admitted name most of the time, a flat tuple of one to
+        three distinct admitted names next (singleton tuples keep the
+        trailing comma half the time), and the empty tuple — never
+        matching, like CPython — rarely. ``dict`` never appears (it
+        refuses at compile time: instances share its tag).
+
+        Returns:
+            Source text of the type name or tuple.
+        """
+        r = self.rng
+        roll = r.random()
+        if roll < 0.10:
+            return "()"
+        if roll < 0.45:
+            return r.choice(ISINSTANCE_NAMES)
+        chosen = r.sample(ISINSTANCE_NAMES, r.randint(1, 3))
+        inner = ", ".join(chosen)
+        if len(chosen) == 1 and r.random() < 0.5:
+            inner += ","
+        return f"({inner})"
 
     def _comp_filter(self, target: str, elem_kind: str) -> str:
         """Render one optional ``if`` filter fragment for a target.
