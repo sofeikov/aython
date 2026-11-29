@@ -4,8 +4,9 @@ Generates straight-line-plus-branches programs (assign, int/float
 arithmetic with promotion, lists, tuples, ``print``/``len``/``append``,
 str/dict/set methods, everyday builtins, comprehensions, ``in``/``is``,
 ``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``,
-non-recursive user functions, and single-inheritance class pairs with
-constant values), builds each with the judge pipeline, and
+non-recursive user functions, and class hierarchies with constant
+values (single-inheritance pairs, or two-base subclasses exercising
+C3 MRO value/``__init__`` resolution)), builds each with the judge pipeline, and
 compares ELF vs CPython exactly like ``judge.check_file`` does — but
 without needing a ``# mvp:`` marker, since the generator only emits
 in-subset constructs.
@@ -651,7 +652,8 @@ class Fuzzer:
         Loop bodies skip ``if`` (the increment must stay unconditional)
         and function bodies are validated against their own scope.
         Classes are emitted only by :meth:`classop` (one base/subclass
-        pair per program, top level): no ``class`` statement,
+        pair — or one two-base triple — per program, top level): no
+        ``class`` statement,
         instantiation, or attribute access is ever emitted here (only
         builtin method calls on plain containers).
 
@@ -2359,25 +2361,28 @@ class Fuzzer:
     def classop(self, env: Env) -> list[str]:
         """Render one base/subclass pair plus construction and calls.
 
-        The base defines ``__init__`` (an int field with a small int
-        default) plus two int methods and one or two class-value
-        constants (``K1``, ``K2``: int/float/str/bool/None/tuple only,
-        so copy-down is sharing-safe); the subclass adds two fresh
-        methods (never an override, so program-wide short-name
-        resolution stays sound) that call the inherited ones, overrides
-        one value (subclass wins by copy-down, unlike method overrides
-        which stay refused) and adds a fresh one, with either an
-        inherited ``__init__`` (construction with zero or one argument,
-        exercising the chain) or its own two-field ``__init__``. One
-        base in four instead subclasses an erased builtin exception
-        (``ValueError`` and friends, which vanish at compile time like
-        ``object``), exercising the exception-base slice with the same
-        methods and construction. Every printed value is an int or an
-        immutable constant (method results, attribute loads, and class
-        values): instances themselves never print (that spells the
-        namespace here and an object address in CPython). The instance
-        binds a fresh name tracked nowhere, so later statements cannot
-        mistake it for a pool value.
+        Three in ten programs instead render a two-base triple via
+        :meth:`multiclassop` (disjoint bases, C3 value/``__init__``
+        resolution). Otherwise the base defines ``__init__`` (an int
+        field with a small int default) plus two int methods and one or
+        two class-value constants (``K1``, ``K2``:
+        int/float/str/bool/None/tuple only, so copy-down is
+        sharing-safe); the subclass adds two fresh methods (never an
+        override, so program-wide short-name resolution stays sound)
+        that call the inherited ones, overrides one value (subclass
+        wins by copy-down, unlike method overrides which stay refused)
+        and adds a fresh one, with either an inherited ``__init__``
+        (construction with zero or one argument, exercising the chain)
+        or its own two-field ``__init__``. One base in four instead
+        subclasses an erased builtin exception (``ValueError`` and
+        friends, which vanish at compile time like ``object``),
+        exercising the exception-base slice with the same methods and
+        construction. Every printed value is an int or an immutable
+        constant (method results, attribute loads, and class values):
+        instances themselves never print (that spells the namespace
+        here and an object address in CPython). The instance binds a
+        fresh name tracked nowhere, so later statements cannot mistake
+        it for a pool value.
 
         Args:
             env: Top-level tracked names; untouched (the instance and
@@ -2388,6 +2393,8 @@ class Fuzzer:
             construction, and several inherited-call prints.
         """
         r = self.rng
+        if r.random() < 0.30:
+            return self.multiclassop(env)
         base = self.fresh("B")
         sub = self.fresh("D")
         get = self.fresh("g")
@@ -2457,6 +2464,127 @@ class Fuzzer:
         else:
             lines.append(f"print({inst}.n)")
         lines.append(f"print({inst}.K1)")
+        lines.append(f"print({inst}.K3)")
+        return lines
+
+    def multiclassop(self, env: Env) -> list[str]:
+        """Render two disjoint bases plus a two-base subclass and calls.
+
+        Both bases define disjoint int methods over one int field plus
+        disjoint class-value constants; the subclass inherits all four
+        methods (never an override, so program-wide short-name
+        resolution stays sound), overrides one value (subclass wins by
+        copy-down) and adds a fresh one, and leaves one conflicting
+        value name (``KC``) alone so the print pins left-first C3
+        resolution. Each base defines ``__init__`` (an int field with
+        a small int default) most of the time: the subclass then
+        inherits the first base's (nearest in MRO order), while a base
+        without one exercises the walk past it — and when neither base
+        defines one the instance is constructed with zero arguments
+        (anything passed would refuse at compile time on both sides).
+        Every printed value is an int or an immutable constant, as in
+        :meth:`classop`.
+
+        Args:
+            env: Top-level tracked names; untouched (the instance and
+                its fields live outside every pool).
+
+        Returns:
+            Source lines for the three class statements, one
+            construction, and several inherited-call prints.
+        """
+        r = self.rng
+        left = self.fresh("B")
+        right = self.fresh("C")
+        sub = self.fresh("D")
+        get_l = self.fresh("g")
+        add_l = self.fresh("h")
+        get_r = self.fresh("i")
+        add_r = self.fresh("j")
+        new = self.fresh("k")
+        extra = self.fresh("w")
+        left_init = r.random() < 0.7
+        right_init = r.random() < 0.7
+        default_l = r.randint(0, 9)
+        default_r = r.randint(0, 9)
+        add_default_l = r.randint(0, 9)
+        add_default_r = r.randint(0, 9)
+        extra_default = r.randint(0, 9)
+        k1 = self.class_const_text()
+        kc_l = self.class_const_text()
+        k2 = self.class_const_text()
+        kc_r = self.class_const_text()
+        sub_k1 = self.class_const_text()
+        sub_k3 = self.class_const_text()
+        lines = [f"class {left}:"]
+        if left_init:
+            lines += [
+                f"    K1 = {k1}",
+                f"    KC = {kc_l}",
+                f"    def __init__(self, a={default_l}):",
+                "        self.n = a",
+            ]
+        else:
+            lines += [
+                f"    K1 = {k1}",
+                f"    KC = {kc_l}",
+            ]
+        lines += [
+            f"    def {get_l}(self):",
+            "        return self.n",
+            f"    def {add_l}(self, k={add_default_l}):",
+            "        self.n = self.n + k",
+            "        return self.n",
+        ]
+        lines += [f"class {right}:"]
+        if right_init:
+            lines += [
+                f"    K2 = {k2}",
+                f"    KC = {kc_r}",
+                f"    def __init__(self, a={default_r}):",
+                "        self.n = a",
+            ]
+        else:
+            lines += [
+                f"    K2 = {k2}",
+                f"    KC = {kc_r}",
+            ]
+        lines += [
+            f"    def {get_r}(self):",
+            "        return self.n + 1",
+            f"    def {add_r}(self, k={add_default_r}):",
+            "        self.n = self.n + k",
+            "        return self.n",
+        ]
+        lines += [
+            f"class {sub}({left}, {right}):",
+            f"    K1 = {sub_k1}",
+            f"    K3 = {sub_k3}",
+            f"    def {new}(self):",
+            f"        return self.{get_l}() + self.{get_r}()",
+            f"    def {extra}(self, k={extra_default}):",
+            f"        return self.{add_l}(k) + self.{add_r}(k)",
+        ]
+        inst = self.fresh("i")
+        if left_init or right_init:
+            if r.random() < 0.5:
+                lines.append(f"{inst} = {sub}()")
+            else:
+                lines.append(f"{inst} = {sub}({r.randint(0, 9)})")
+            lines.append(f"print({inst}.{get_l}())")
+            lines.append(f"print({inst}.{new}())")
+            if r.random() < 0.5:
+                lines.append(f"print({inst}.{extra}())")
+            else:
+                lines.append(f"print({inst}.{extra}({r.randint(0, 9)}))")
+            lines.append(f"print({inst}.n)")
+        else:
+            # No ``__init__`` anywhere: the bare dict has no ``n`` and
+            # any attribute read would abort KeyError here but raise
+            # AttributeError under CPython, so only class values print.
+            lines.append(f"{inst} = {sub}()")
+        lines.append(f"print({inst}.K1)")
+        lines.append(f"print({inst}.KC)")
         lines.append(f"print({inst}.K3)")
         return lines
 

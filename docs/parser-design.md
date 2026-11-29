@@ -311,12 +311,13 @@ nested `ATTR` nodes reusing the `.Ppost_attr` layout (receiver plus
 name leaf), so `m.B` spells `(attr (name m) B)` on both sides. The
 CLASS node carries three children (name, base, body) and prints as
 `(class D (base (name B)) (block ...))`; baseless headers keep the
-old two-child shape, so every pre-base sexp is byte-identical. Two
-or more bases (including a trailing second name: only `(B,)` keeps
-the CPython trailing-comma shape), keyword bases (`metaclass=...`),
-star-unpacked bases, and non-name bases (`5`, `B + C`, `f(x).B`)
-refuse `unsupported` at the offending token on the assembly side and
-in `sexpdump._class_base` on the reference side — exit-code parity
+old two-child shape, so every pre-base sexp is byte-identical.
+Exactly one base keeps this shape; two or more move to the base-list
+shape below (`(B,)` keeps the CPython trailing-comma shape in both).
+Keyword bases (`metaclass=...`), star-unpacked bases, and non-name
+bases (`5`, `B + C`, `f(x).B`) refuse `unsupported` at the offending
+token on the assembly side and in `sexpdump._class_bases` on the
+reference side — exit-code parity
 holds either way, and every admitted shape spells byte-identical.
 `class D():`, `class D(object):` (a plain `(name object)` leaf: the
 no-op is a frontend rule, not a sexp one), and spaced dots (`m . B`,
@@ -331,6 +332,41 @@ header now parses one `NAME` or dotted chain with the trailing-comma
 shape admitted to match CPython exactly, while the frontend keeps
 the semantic wall (registered-class-or-`object` only, no overrides,
 inherited `__init__`) described in `docs/core-design.md`.
+
+## Multiple bases (done)
+
+`.Pclass` collects any number of bases on the temp stack (one `NAME`
+or dotted `ATTR` build per base, same shapes as the single-base
+path), then builds the CLASS node with one child per base plus name
+and body. One base keeps the old three-child `(class D (base B)
+...)` shape byte-identical; two or more spell `(class D (bases B C
+...) ...)` — a new head, so no old sexp changes meaning — and
+baseless headers keep the two-child shape, so the gate holds on every
+pre-existing corpus file. Commas continue the list (`D(A, B)`),
+a trailing comma closes it (`D(A, B,)` and the single-base `(B,)`
+both admitted, matching CPython); anything else after a base (a
+second `=`, a star, a number) refuses `unsupported` at the offending
+token, and the reference (`sexpdump._class_bases`, one entry per
+base) mirrors each rule, so exit-code parity holds on every refusal.
+The node layout comment tracks the three shapes (two, three, or
+four-plus children); the multi-base print loop reuses the `.Ppr_kids`
+idiom with the body read as the last child. `parser/emit.s` is
+unaffected: it refuses `(class ...)` at the head without descending,
+so a `(bases ...)` node refuses exactly like a `(base ...)` one and
+`emitdiff.sh` still passes unmodified.
+
+What changed in the building: the plan said the merge machinery
+might complicate the header parse (registers versus the temp stack)
+and that single-base output must stay byte-identical. The header
+does use the temp stack after all — the mark rides on the machine
+stack, not in a register, because `r12` is the threaded token-array
+end and no scratch register survives `.Psuite_colon` — with the count
+dispatch (`0`/`1`/`N` bases) after the suite so one- and zero-base
+headers keep their exact old nodes (verified by the unchanged sexp
+gate over the whole corpus). A flag-clobber trap bit once during the
+building (`xor` between the count `sub` and its `je` made every
+header take the two-child path) and is recorded here so the next
+slice keeps flag-setting and flag-testing instructions adjacent.
 
 ## Exception bases (done)
 

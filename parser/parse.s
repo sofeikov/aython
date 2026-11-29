@@ -786,6 +786,8 @@ s_class:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(class "  # class head with the trailing space
 s_base:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(base"  # base head
+s_bases:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(bases"  # multi-base head (two or more bases)
 s_block:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(block"  # block head
 s_return:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -975,8 +977,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # +24 ch[] : u64 child pointers (nch entries); leaves carry text
 #            pointer/length as ch[0]/ch[1] instead. A zero child marks
 #            an absent part (slice `_`, bare-except `*`). CLASS carries
-#            two children (name, body), or three with a base (name,
-#            base, body: the base is a NAME leaf or a nested ATTR).
+#            two children (name, body), three with one base (name,
+#            base, body), or four-plus with N bases (name, base...,
+#            body: each base a NAME leaf or a nested ATTR).
 # Parser functions take the token cursor in rdi and the array end in
 # r12 (threaded through every call, never reloaded), return the node
 # in rax (0 = refused, rdx = offending token) and the new cursor in
@@ -5726,7 +5729,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back up the chain with 0 (rdx untouched)
-.Pclass:  # "class" at rdi: a minimal user-defined class (one base at most)
+.Pclass:  # "class" at rdi: a minimal user-defined class (any number of bases)
     cmp qword ptr [rip + simple_only], 0  # simple-only mode?
     jne .Pclass_simplebad  # yes: compounds never start a simple statement
     cmp qword ptr [rip + func_depth], 0  # already inside a function?
@@ -5736,9 +5739,11 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
     push rbx  # rbx keeps the cursor
-    push r13  # r13 keeps the base node (0 when the header spells none)
+    push r13  # r13 keeps the base node under construction
     push r14  # r14 keeps the name leaf
     push r15  # r15 keeps the body block
+    call .Ptmp_mark  # rax = temp depth for the base list
+    push rax  # mark on the machine stack (r12 is the array end here)
     xor r13d, r13d  # no base yet
     lea rbx, [rdi + 32]  # rbx = cursor past "class"
     cmp qword ptr [rbx], 1  # NAME kind?
@@ -5819,26 +5824,31 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov r13, rax  # r13 keeps the extended base
     add rbx, 64  # rbx = cursor past ".NAME"
     jmp .Pclass_dot  # another dotted part may follow
-.Pclass_base_end:  # base complete at rbx: ")" closes, "," admits a trailing one
+.Pclass_base_end:  # one base complete in r13: ")" closes, "," continues the list
     cmp qword ptr [rbx], 4  # OP kind?
     jne .Pclass_unsup_rbx  # no: junk after the base
     cmp qword ptr [rbx + 16], 1  # single-byte operator?
     jne .Pclass_unsup_rbx  # no: junk after the base
     mov rax, [rbx + 24]  # rax = operator text pointer
     cmp byte ptr [rax], 0x29  # ")" close paren?
-    je .Pclass_base_done  # yes: one base
+    je .Pclass_base_last  # yes: stash the final base and close
     cmp byte ptr [rax], 0x2c  # "," comma?
-    jne .Pclass_unsup_rbx  # no: only ")" or a trailing comma may follow
-    cmp qword ptr [rbx + 32], 4  # OP kind after the comma?
-    jne .Pclass_comma_unsup  # no: two bases are refused
-    cmp qword ptr [rbx + 32 + 16], 1  # single-byte operator?
-    jne .Pclass_comma_unsup  # no: two bases are refused
-    mov rax, [rbx + 32 + 24]  # rax = operator text pointer past the comma
+    jne .Pclass_unsup_rbx  # no: only ")" or "," may follow a base
+    mov rdi, r13  # rdi = finished base node
+    call .Ptmp_push  # stash it above the mark (leaf: regs survive)
+    add rbx, 32  # rbx = cursor past ","
+    cmp qword ptr [rbx], 4  # OP kind (maybe ")")?
+    jne .Pclass_base  # no: another base name must follow
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pclass_base  # no: another base name must follow (junk refuses there)
+    mov rax, [rbx + 24]  # rax = operator text pointer
     cmp byte ptr [rax], 0x29  # ")" close paren?
-    jne .Pclass_comma_unsup  # no: two bases are refused
-    add rbx, 64  # yes: trailing comma, rbx = cursor past ",)"
+    jne .Pclass_base  # no: another base name must follow (junk refuses there)
+    add rbx, 32  # yes: trailing comma, rbx = cursor past ")"
     jmp .Pclass_colon  # a colon must follow
-.Pclass_base_done:  # one base at r13, ")" at rbx
+.Pclass_base_last:  # ")" at rbx: stash the final base, close the list
+    mov rdi, r13  # rdi = finished base node
+    call .Ptmp_push  # stash it above the mark (leaf: regs survive)
     add rbx, 32  # rbx = cursor past ")"
     jmp .Pclass_colon  # a colon must follow
 .Pclass_colon:  # cursor at the colon: parse the body suite
@@ -5857,12 +5867,47 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jz .Pclass_fail  # yes: unwind with 0 (rdx already the offender)
     mov r15, rax  # r15 = body-block
     mov rbx, rdx  # rbx = cursor after the block
+    mov rax, [rip + tmp_off]  # rax = temp depth now
+    sub rax, [rsp]  # rax = base count above the mark
+    mov r10, rax  # r10 = count (mov preserves flags; the setup below clobbers them)
+    mov esi, [r14 + 8]  # esi = name line (low half of info)
+    mov rdi, 50  # rdi = tag CLASS
+    xor edx, edx  # rdx = aux 0
+    test r10, r10  # no bases?
+    jz .Pclass_alloc2  # yes: two children (name, body)
+    cmp r10, 1  # exactly one base?
+    je .Pclass_alloc1  # yes: the old three-child (base ...) shape
+    lea rcx, [r10 + 2]  # rcx = children (name + bases + body)
+    call .Palloc  # rax = CLASS node (r10/r14/r15 survive)
+    mov r13, rax  # r13 = CLASS node
+    mov [r13 + 24], r14  # child 0 = name
+    xor r11d, r11d  # r11 = base index
+.Pclass_mfill:  # copy one stashed base pointer per pass
+    cmp r11, r10  # index past the bases?
+    jae .Pclass_mfilled  # no: every base copied
+    mov rdi, [rsp]  # rdi = mark (machine-stack top)
+    mov rsi, r11  # rsi = index
+    call .Ptmp_get  # rax = base node (leaf: regs survive)
+    mov [r13 + 32 + r11*8], rax  # child[index+1] = base
+    inc r11  # next base
+    jmp .Pclass_mfill  # copy it
+.Pclass_mfilled:  # every base copied: the body closes the node
+    mov [r13 + 32 + r10*8], r15  # child[count+1] = body
+    mov rdi, [rsp]  # rdi = mark (machine-stack top)
+    call .Ptmp_reset  # forget the stashed base pointers
+    mov rax, r13  # rax = CLASS node
+    jmp .Pclass_alloc_done  # share the tail
+.Pclass_alloc1:  # exactly one base: the old three-child shape
+    mov rdi, [rsp]  # rdi = mark (machine-stack top)
+    xor esi, esi  # rsi = index 0
+    call .Ptmp_get  # rax = the base node (leaf: regs survive)
+    mov r13, rax  # r13 = base node
+    mov rdi, [rsp]  # rdi = mark (machine-stack top)
+    call .Ptmp_reset  # forget the stashed base pointer
     mov rax, r14  # rax = name leaf
     mov esi, [rax + 8]  # esi = name line (low half of info)
     mov rdi, 50  # rdi = tag CLASS
     xor edx, edx  # rdx = aux 0
-    test r13, r13  # a base?
-    jz .Pclass_alloc2  # no: two children (name, body)
     mov rcx, 3  # rcx = three children (name, base, body)
     call .Palloc  # rax = CLASS node (r13/r14/r15 survive: callee-saved)
     mov [rax + 24], r14  # child 0 = name
@@ -5876,6 +5921,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov [rax + 32], r15  # child 1 = body
 .Pclass_alloc_done:  # CLASS node in rax, cursor in rbx
     mov rdx, rbx  # rdx = cursor after the block
+    add rsp, 8  # drop the mark
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -5890,6 +5936,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pfail_bad  # refuse with "bad token"
 .Pclass_unsup_rbx:  # a refused "class" shape at rbx
     mov rdx, rbx  # rdx = offending token
+    add rsp, 8  # drop the mark
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -5898,14 +5945,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pfail_unsup  # refuse with "unsupported"
 .Pclass_dot_unsup:  # junk after a base dot at rbx+32
     lea rdx, [rbx + 32]  # rdx = offending token (not a name)
-    pop r15  # restore r15
-    pop r14  # restore r14
-    pop r13  # restore r13
-    pop rbx  # restore rbx
-    pop rbp  # restore rbp
-    jmp .Pfail_unsup  # refuse with "unsupported"
-.Pclass_comma_unsup:  # a second base after the comma at rbx+32
-    lea rdx, [rbx + 32]  # rdx = offending token (the second base)
+    add rsp, 8  # drop the mark
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -5914,6 +5954,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pfail_unsup  # refuse with "unsupported"
 .Pclass_bad:  # junk in the header at rbx
     mov rdx, rbx  # rdx = offending token
+    add rsp, 8  # drop the mark
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -5921,6 +5962,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbp  # restore rbp
     jmp .Pfail_bad  # refuse with "bad token"
 .Pclass_fail:  # a sub-parse refused: rax = 0, rdx = offending token
+    add rsp, 8  # drop the mark
     pop r15  # restore r15
     pop r14  # restore r14
     pop r13  # restore r13
@@ -8119,15 +8161,17 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Ppr_params  # print it
 .Ppr_params_out:  # every parameter printed
     ret  # back to the def block
-.Ppr_class:  # "(class NAME BODY)" or "(class NAME (base BASE) BODY)"
+.Ppr_class:  # "(class NAME BODY)", "(class NAME (base BASE) BODY)", or "(class NAME (bases B...) BODY)"
     lea rsi, [rip + s_class]  # "(class " head with the trailing space
     call .Pemit_c  # write the head
     mov rax, [rbx + 24]  # rax = name leaf
     mov rsi, [rax + 24]  # rsi = class-name text pointer
     mov rdx, [rax + 32]  # rdx = class-name text length
     call .Pemit  # write the class-name bytes
-    cmp qword ptr [rbx + 16], 3  # a base child?
-    jne .Ppr_class_nobase  # no: the body follows the name
+    cmp qword ptr [rbx + 16], 2  # no base child?
+    je .Ppr_class_nobase  # yes: the body follows the name
+    cmp qword ptr [rbx + 16], 3  # exactly one base child?
+    jne .Ppr_class_multi  # no: two or more bases spell (bases ...)
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_base]  # "(base" head
@@ -8141,6 +8185,34 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     mov rdi, [rbx + 40]  # rdi = body block
+    call .Pprint  # print the body (preserves rbx)
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_class_multi:  # four or more children: "(bases B...)" then the body
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_bases]  # "(bases" head
+    call .Pemit_c  # write the head
+    mov r14, [rbx + 16]  # r14 = child count
+    sub r14, 2  # r14 = base count (name and body excluded)
+    xor r13d, r13d  # r13 = base index
+.Ppr_class_mloop:  # print " <base>" for each base
+    cmp r13, r14  # index past the bases?
+    jae .Ppr_class_mdone  # no: every base printed
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    mov rdi, [rbx + 32 + r13*8]  # rdi = base[index] node
+    call .Pprint  # print the base (preserves rbx/r13/r14)
+    inc r13  # next base
+    jmp .Ppr_class_mloop  # print it
+.Ppr_class_mdone:  # every base printed: close, then the final child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    mov rax, [rbx + 16]  # rax = child count
+    mov rdi, [rbx + rax*8 + 16]  # rdi = body block (child[count-1])
     call .Pprint  # print the body (preserves rbx)
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
