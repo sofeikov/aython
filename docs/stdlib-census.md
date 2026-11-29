@@ -238,6 +238,15 @@ rises 25 → **26/637 (4.1%)**: `xml/dom/NodeFilter.py` accepts outright
 (constants, single raising method, no imports); `asyncio/exceptions.py`
 moves to its next wall (`TimeoutError` base).
 
+## 2026-11-30: multi-target assignment (+1, floor 26 -> 27)
+
+`x = y = v` (and longer chains) over plain `Name` targets: the RHS
+evaluates once into a parked slot that holds its own reference, each
+target takes a shared incref (so `x = y = []` aliases one list and
+even `x = x = v` binds twice, like CPython). Accepted rises
+26 → **27/637 (4.2%)**: `tkinter/constants.py` (chained constant
+assignments) accepts outright.
+
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
