@@ -178,7 +178,7 @@ eq_depth:  # nesting depth guard for equality (obj_eq, shared with in/subset pat
     .skip 8  # reserve 8 bytes for eq depth
 exc_depth:  # active try-handler count (0 means uncaught aborts exit)
     .skip 8  # reserve 8 bytes for handler depth
-exc_kind:  # kind id of the in-flight exception (1..10, see below)
+exc_kind:  # kind id of the in-flight exception (1..11, see below)
     .skip 8  # reserve 8 bytes for the propagated kind
 exc_stack_rbp:  # saved frame bases, one per active try (max 64)
     .skip 512  # reserve 64 qwords for saved rbp values
@@ -225,6 +225,9 @@ msg_recursion_end:  # marker for end of Recursion text
 msg_file:  # start of FileNotFoundError message
     .ascii "aython: FileNotFoundError\n"  # exact stderr line for a missing input file
 msg_file_end:  # marker for end of FileNotFoundError text
+msg_notimpl:  # start of NotImplementedError message
+    .ascii "aython: NotImplementedError\n"  # exact stderr line for an unimplemented path
+msg_notimpl_end:  # marker for end of NotImplementedError text
 word_none:  # start of word None for printing
     .ascii "None"  # spelling printed for the None singleton
 word_true:  # start of word True for printing
@@ -290,6 +293,8 @@ str_int64min:  # literal for most negative int64
 .type abort_recursion, @function
 .globl abort_file
 .type abort_file, @function
+.globl abort_notimpl
+.type abort_notimpl, @function
 abort_msg:  # shared abort entry point
     and rsp, -16  # noreturn: realign unconditionally (callers arrive
                   # via mixed call/jmp chains, so entry alignment is unknown)
@@ -330,12 +335,15 @@ abort_recursion:  # entry for RecursionError abort
 abort_file:  # entry for FileNotFoundError abort
     mov eax, 10  # kind 10 = FileNotFoundError
     jmp exc_check  # unwind to a handler if any, else exit below
+abort_notimpl:  # entry for NotImplementedError abort
+    mov eax, 11  # kind 11 = NotImplementedError
+    jmp exc_check  # unwind to a handler if any, else exit below
 
 # ---- try/except machinery: handler stack plus kind-tagged unwind ----------------
 # Exception kinds are small integers so generated dispatch is a compare:
 # 1 TypeError, 2 IndexError, 3 KeyError, 4 ValueError, 5 RuntimeError,
 # 6 ZeroDivisionError, 7 OverflowError, 8 MemoryError, 9 RecursionError,
-# 10 FileNotFoundError.
+# 10 FileNotFoundError, 11 NotImplementedError.
 # `except Exception` (or bare `except:`) matches every kind, like CPython.
 # Unwinding restores the try-entry rbp/rsp and jumps to its handler with
 # the kind in exc_kind. Locals and temporaries abandoned mid-expression
@@ -380,7 +388,7 @@ exc_pop_empty:  # unbalanced pop: abort without unwinding (no recursion)
     lea rdi, [rip + msg_runtime]  # rdi points to RuntimeError message
     mov rsi, msg_runtime_end - msg_runtime  # rsi gets RuntimeError message length
     jmp abort_msg  # exit directly; routing via exc_check would recurse
-exc_raise:  # rdi = kind id 1..10: explicit raise from generated code
+exc_raise:  # rdi = kind id 1..11: explicit raise from generated code
     mov rax, rdi  # rax = kind for the shared check below
     jmp exc_check  # same unwind-or-exit as the abort_* entries
 exc_check:  # rax = kind id: unwind to a handler, or exit when none
@@ -423,6 +431,8 @@ exc_abort_uncaught:  # rax = kind id with no handler: spell it and exit
     je exc_abort_recursion  # RecursionError message
     cmp rax, 10  # kind 10?
     je exc_abort_file  # FileNotFoundError message
+    cmp rax, 11  # kind 11?
+    je exc_abort_notimpl  # NotImplementedError message
     lea rdi, [rip + msg_runtime]  # unknown kind: blame RuntimeError
     mov rsi, msg_runtime_end - msg_runtime  # rsi gets message length
     jmp abort_msg  # exit with the fallback message
@@ -466,6 +476,10 @@ exc_abort_file:  # uncaught kind 10
     lea rdi, [rip + msg_file]  # rdi points to FileNotFoundError message
     mov rsi, msg_file_end - msg_file  # rsi gets FileNotFoundError message length
     jmp abort_msg  # exit with FileNotFoundError
+exc_abort_notimpl:  # uncaught kind 11
+    lea rdi, [rip + msg_notimpl]  # rdi points to NotImplementedError message
+    mov rsi, msg_notimpl_end - msg_notimpl  # rsi gets NotImplementedError message length
+    jmp abort_msg  # exit with NotImplementedError
 # ---- shared int-or-bool operand check --------------------------------------
 # CPython treats True/False as 1/0 in arithmetic, and their payload layout
 # matches int boxes (+16 holds the value), so every arithmetic helper

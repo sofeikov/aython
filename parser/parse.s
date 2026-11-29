@@ -748,6 +748,8 @@ k_RecursionError:  # handler kinds the unwinder accepts
     .ascii "RecursionError"  # fourteen bytes, no terminator
 k_FileNotFoundError:  # handler kinds the unwinder accepts
     .ascii "FileNotFoundError"  # seventeen bytes, no terminator
+k_NotImplementedError:  # handler kinds the unwinder accepts
+    .ascii "NotImplementedError"  # nineteen bytes, no terminator
 s_name:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(name "  # name head with the trailing space
 s_num:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -6438,6 +6440,12 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov edx, 17  # seventeen bytes
     call .Ptok_is  # rax = 1 for "FileNotFoundError"
     test eax, eax  # "FileNotFoundError"?
+    jnz .Pkind_yes  # yes: a supported kind
+    mov rdi, rbx  # rdi = candidate token
+    lea rsi, [rip + k_NotImplementedError]  # compare against "NotImplementedError"
+    mov edx, 19  # nineteen bytes
+    call .Ptok_is  # rax = 1 for "NotImplementedError"
+    test eax, eax  # "NotImplementedError"?
     jnz .Pkind_yes  # yes: a supported kind
     xor eax, eax  # rax = 0: no supported kind matched
     ret  # back to the handler check (rbx survives: only read)

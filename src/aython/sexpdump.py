@@ -169,6 +169,7 @@ EXC_KINDS = {
     "MemoryError",
     "RecursionError",
     "FileNotFoundError",
+    "NotImplementedError",
 }
 # String escapes that may decode outside ASCII; both sides refuse
 # literals containing a backslash followed by one of these.
