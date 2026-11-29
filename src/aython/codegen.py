@@ -370,10 +370,23 @@ _CMP_IMM_HELPERS = {
     ast.Gt: RUNTIME_CMP_GT_IMM,
     ast.GtE: RUNTIME_CMP_GE_IMM,
 }
+# Augmented-assignment helpers: each ``x OP= e`` emits exactly
+# ``x = x OP e`` through the same runtime helper as the matching
+# binop, so value and error-kind semantics (floor division, truediv
+# promotion, bitop set paths, shift ValueError/OverflowError) are
+# identical to the ``x = x OP e`` form by construction.
 _AUG_HELPERS = {
     ast.Add: RUNTIME_INT_ADD,
     ast.Sub: RUNTIME_INT_SUB,
     ast.Mult: RUNTIME_INT_MUL,
+    ast.Div: RUNTIME_FLOAT_DIV,
+    ast.FloorDiv: RUNTIME_INT_FLOORDIV,
+    ast.Mod: RUNTIME_INT_MOD,
+    ast.BitOr: RUNTIME_INT_OR,
+    ast.BitXor: RUNTIME_INT_XOR,
+    ast.BitAnd: RUNTIME_INT_AND,
+    ast.LShift: RUNTIME_INT_SHL,
+    ast.RShift: RUNTIME_INT_SHR,
     ast.Pow: RUNTIME_INT_POW,
 }
 
@@ -1033,7 +1046,7 @@ def _emit_delete(node: ast.Delete, frame: Frame, depth: int) -> list[str]:
 
 
 def _emit_augassign(node: ast.AugAssign, frame: Frame, depth: int) -> list[str]:
-    """Emit ``x +=/-=/*= e`` as ``x = x OP e``.
+    """Emit ``x OP= e`` as ``x = x OP e``.
 
     Args:
         node: Validated ``AugAssign`` with a ``Name`` target.

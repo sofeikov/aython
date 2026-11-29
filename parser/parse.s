@@ -977,7 +977,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # rdx. Refusals set err_ptr/err_len, then return 0 up the chain.
 # Aux op ids: binop 1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 10** 11<< 12>>;
 # unary 1- 2not 3~; boolop 1and
-# 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; aug 1+= 2-= 3*= 4**=.
+# 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; aug 1+= 2-= 3*= 4**= 5/= 6//= 7%= 8|= 9^= 10&= 11<<= 12>>=.
 # from: aux is the leading-dot count (0 for absolute imports, 1 for
 # "from .", 2 for "from .."); a missing module ("from . import m")
 # spells an empty NAME leaf, so the module slot stays in place.
@@ -1300,7 +1300,23 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp byte ptr [rax], 0x3a  # ":" annotation?
     je .Pae_annot  # yes: AnnAssign (or a bare no-op)
     cmp byte ptr [rax], 0x2a  # "*" star (maybe "**=" power-assign)?
-    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    je .Pae_starpow  # yes: check the "**=" adjacency below
+    cmp byte ptr [rax], 0x2f  # "/" slash (maybe "/=" divide-assign)?
+    je .Pae_augdiv  # yes: check for an adjacent "="
+    cmp byte ptr [rax], 0x25  # "%" percent (maybe "%=" modulo-assign)?
+    je .Pae_augmod  # yes: check for an adjacent "="
+    cmp byte ptr [rax], 0x26  # "&" ampersand (maybe "&=" and-assign)?
+    je .Pae_augand  # yes: check for an adjacent "="
+    cmp byte ptr [rax], 0x7c  # "|" pipe (maybe "|=" or-assign)?
+    je .Pae_augor  # yes: check for an adjacent "="
+    cmp byte ptr [rax], 0x5e  # "^" caret (maybe "^=" xor-assign)?
+    je .Pae_augxor  # yes: check for an adjacent "="
+    cmp byte ptr [rax], 0x3c  # "<" less (maybe "<<=" shift-assign)?
+    je .Pae_augshl1  # yes: check for an adjacent "<="
+    cmp byte ptr [rax], 0x3e  # ">" greater (maybe ">>=" shift-assign)?
+    je .Pae_augshr1  # yes: check for an adjacent ">="
+    jmp .Pae_exprstmt  # no: only a bare call or string can follow
+.Pae_starpow:  # "*" at r14: the power-assign check
     cmp qword ptr [r14 + 32], 4  # next token an OP too?
     jne .Pae_exprstmt  # no: only a bare call or string can follow
     cmp qword ptr [r14 + 32 + 16], 2  # next a two-byte operator ("*=")?
@@ -1324,6 +1340,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Pae_augminus  # yes: augmented subtract
     cmp ax, 0x3d2a  # "*=" times-assign?
     je .Pae_augtimes  # yes: augmented multiply
+    cmp ax, 0x2f2f  # "//" floor-divide (maybe "//=" floor-assign)?
+    je .Pae_augfloordiv  # yes: check for an adjacent "="
     jmp .Pae_exprstmt  # anything else: only a bare call or string can follow
 .Pae_assign:  # plain "=" at r14: rbx must be a valid target
     cmp qword ptr [rbx], 14  # NAME tag?
@@ -1409,6 +1427,72 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov r15d, 4  # r15d = aux id for **=
     lea r14, [r14 + 32]  # step past the first star (.Pae_aug skips one more)
     jmp .Pae_aug  # share the augassign path
+.Pae_augdiv:  # "/" at r14: maybe "/="
+    mov r15d, 5  # r15d = aux id for /=
+    jmp .Pae_augeq  # check for an adjacent "="
+.Pae_augmod:  # "%" at r14: maybe "%="
+    mov r15d, 7  # r15d = aux id for %=
+    jmp .Pae_augeq  # check for an adjacent "="
+.Pae_augand:  # "&" at r14: maybe "&="
+    mov r15d, 10  # r15d = aux id for &=
+    jmp .Pae_augeq  # check for an adjacent "="
+.Pae_augor:  # "|" at r14: maybe "|="
+    mov r15d, 8  # r15d = aux id for |=
+    jmp .Pae_augeq  # check for an adjacent "="
+.Pae_augxor:  # "^" at r14: maybe "^="
+    mov r15d, 9  # r15d = aux id for ^=
+    jmp .Pae_augeq  # check for an adjacent "="
+.Pae_augeq:  # r15d holds the aux id: the next token must be an adjacent "="
+    cmp qword ptr [r14 + 32], 4  # next token an OP too?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    cmp qword ptr [r14 + 32 + 16], 1  # next single-byte ("=")?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    mov rax, [r14 + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" equals?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    mov rax, [r14 + 24]  # rax = first operator text pointer
+    inc rax  # rax = where "=" must start (adjacency: "x / = 2" is not "/=")
+    cmp qword ptr [r14 + 32 + 24], rax  # adjacent?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    lea r14, [r14 + 32]  # step past the first op (.Pae_aug skips one more)
+    jmp .Pae_aug  # share the augassign path
+.Pae_augfloordiv:  # "//" at r14: maybe "//="
+    mov r15d, 6  # r15d = aux id for //=
+    cmp qword ptr [r14 + 32], 4  # next token an OP too?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    cmp qword ptr [r14 + 32 + 16], 1  # next single-byte ("=")?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    mov rax, [r14 + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" equals?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    mov rax, [r14 + 24]  # rax = floor-divide text pointer
+    add rax, 2  # rax = where "=" must start (adjacency: "x // = 2" is not "//=")
+    cmp qword ptr [r14 + 32 + 24], rax  # adjacent?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    lea r14, [r14 + 32]  # step past "//" (.Pae_aug skips the "=")
+    jmp .Pae_aug  # r14 now at "="; share the augassign path
+.Pae_augshl1:  # "<" at r14: maybe "<<="
+    mov r15d, 11  # r15d = aux id for <<=
+    mov eax, 0x3d3c  # eax = "<=" tail bytes (the tokenizer fuses "<" + "=")
+    jmp .Pae_augshift  # check for the adjacent tail
+.Pae_augshr1:  # ">" at r14: maybe ">>="
+    mov r15d, 12  # r15d = aux id for >>=
+    mov eax, 0x3d3e  # eax = ">=" tail bytes (the tokenizer fuses ">" + "=")
+    jmp .Pae_augshift  # check for the adjacent tail
+.Pae_augshift:  # r15d holds the aux id, eax the fused tail bytes
+    cmp qword ptr [r14 + 32], 4  # next token an OP too?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    cmp qword ptr [r14 + 32 + 16], 2  # next the two-byte tail ("<=" / ">=")?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    mov rcx, [r14 + 32 + 24]  # rcx = tail text pointer
+    cmp word ptr [rcx], ax  # tail spells "<=" / ">=" (first byte low)?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    mov rdx, [r14 + 24]  # rdx = first operator text pointer
+    inc rdx  # rdx = where the tail must start (adjacency: "x < <= 2" is not "<<=")
+    cmp rcx, rdx  # adjacent?
+    jne .Pae_exprstmt  # no: only a bare call or string can follow
+    lea r14, [r14 + 32]  # step past "<" / ">" (.Pae_aug skips the tail)
+    jmp .Pae_aug  # share the augassign path
 .Pae_aug:  # r15d holds the aux id, r14 the operator, rbx the target
     cmp qword ptr [rbx], 14  # NAME tag?
     jne .Pae_unsup  # no: only names augment
@@ -1424,7 +1508,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov eax, [rbx + 8]  # eax = target line (low half of info)
     mov rsi, rax  # rsi = line for the AUG node
     mov rdi, 3  # rdi = tag AUG
-    mov edx, r13d  # rdx = aux id for += -= *=
+    mov edx, r13d  # rdx = aux id for the twelve aug ops
     mov rcx, 2  # rcx = two children
     call .Palloc  # rax = AUG node (clobbers rdi/rsi/rdx/rcx only)
     mov [rax + 24], rbx  # child 0 = target name
@@ -1933,6 +2017,11 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp rax, -1  # bad token?
     je .Pcmp_bad  # yes: refuse with "bad token"
     mov r13d, eax  # r13d = operator id
+    cmp r13d, 1  # "<" (maybe the head of "<<=")?
+    je .Pcmp_ckshl  # yes: rule out the fused shift-assign tail
+    cmp r13d, 5  # ">" (maybe the head of ">>=")?
+    je .Pcmp_ckshr  # yes: rule out the fused shift-assign tail
+.Pcmp_conop:  # a genuine comparison operator: consume it
     add rbx, rdx  # rbx = cursor past the operator
     mov rdi, rbx  # rdi = cursor for the right side
     call .Pbor  # rax = right, rdx = cursor past it
@@ -1958,6 +2047,25 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     ret  # back to the caller with the CMP node
+.Pcmp_ckshl:  # "<" at rbx: decline when an adjacent "<=" tail means "<<="
+    mov eax, 0x3d3c  # eax = "<=" tail bytes (the tokenizer fuses "<" + "=")
+    jmp .Pcmp_ckshift  # check the tail
+.Pcmp_ckshr:  # ">" at rbx: decline when an adjacent ">=" tail means ">>="
+    mov eax, 0x3d3e  # eax = ">=" tail bytes (the tokenizer fuses ">" + "=")
+    jmp .Pcmp_ckshift  # check the tail
+.Pcmp_ckshift:  # eax holds the fused tail bytes (rdx still the op advance)
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pcmp_conop  # no: a genuine comparison
+    cmp qword ptr [rbx + 32 + 16], 2  # next the two-byte tail ("<=" / ">=")?
+    jne .Pcmp_conop  # no: a genuine comparison
+    mov rcx, [rbx + 32 + 24]  # rcx = tail text pointer
+    cmp word ptr [rcx], ax  # tail spells "<=" / ">=" (first byte low)?
+    jne .Pcmp_conop  # no: a genuine comparison
+    mov rax, [rbx + 24]  # rax = head text pointer
+    inc rax  # rax = where the tail must start
+    cmp rcx, rax  # adjacent (the source fused them)?
+    jne .Pcmp_conop  # no: a genuine comparison, spaced apart
+    jmp .Pcmp_single  # yes: "<<=" / ">>=" — no comparison here
 .Pcmp_single:  # no comparison: r14 holds the side, rbx the cursor
     mov rax, r14  # rax = the left side
     mov rdx, rbx  # rdx = cursor (unchanged)
@@ -2071,6 +2179,18 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp al, 0x7c  # "|" ?
     jne .Pbor_done  # no: the chain ends here
     mov r13d, 7  # r13d = aux id 7 for |
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pbor_term  # no: a genuine or
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte ("=")?
+    jne .Pbor_term  # no: a genuine or
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" equals?
+    jne .Pbor_term  # no: a genuine or
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    inc rax  # rax = where "=" must start (adjacency: "x | = 2" is not "|=")
+    cmp qword ptr [rbx + 32 + 24], rax  # adjacent?
+    jne .Pbor_term  # no: spaced — genuine or, fails below like CPython
+    jmp .Pbor_done  # yes: stop the chain, the statement folds "|="
 .Pbor_term:  # r13d holds the aux id: parse the next term
     lea rdi, [rbx + 32]  # rdi = cursor past the operator
     call .Pbxor  # rax = right, rdx = cursor past it
@@ -2125,6 +2245,18 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp al, 0x5e  # "^"?
     jne .Pbxor_done  # no: the chain ends here
     mov r13d, 8  # r13d = aux id 8 for ^
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pbxor_term  # no: a genuine xor
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte ("=")?
+    jne .Pbxor_term  # no: a genuine xor
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" equals?
+    jne .Pbxor_term  # no: a genuine xor
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    inc rax  # rax = where "=" must start (adjacency: "x ^ = 2" is not "^=")
+    cmp qword ptr [rbx + 32 + 24], rax  # adjacent?
+    jne .Pbxor_term  # no: spaced — genuine xor, fails below like CPython
+    jmp .Pbxor_done  # yes: stop the chain, the statement folds "^="
 .Pbxor_term:  # r13d holds the aux id: parse the next term
     lea rdi, [rbx + 32]  # rdi = cursor past the operator
     call .Pband  # rax = right, rdx = cursor past it
@@ -2179,6 +2311,18 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp al, 0x26  # "&"?
     jne .Pband_done  # no: the chain ends here
     mov r13d, 9  # r13d = aux id 9 for &
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pband_term  # no: a genuine and
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte ("=")?
+    jne .Pband_term  # no: a genuine and
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" equals?
+    jne .Pband_term  # no: a genuine and
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    inc rax  # rax = where "=" must start (adjacency: "x & = 2" is not "&=")
+    cmp qword ptr [rbx + 32 + 24], rax  # adjacent?
+    jne .Pband_term  # no: spaced — genuine and, fails below like CPython
+    jmp .Pband_done  # yes: stop the chain, the statement folds "&="
 .Pband_term:  # r13d holds the aux id: parse the next term
     lea rdi, [rbx + 32]  # rdi = cursor past the operator
     call .Pshift  # slice-shifts: rax = right, rdx = cursor past it
@@ -2381,7 +2525,7 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     cmp word ptr [rax], 0x2f2f  # "//" floor-divide?
     jne .Pmul_done  # no: the chain ends here
     mov r13d, 5  # r13d = aux id 5 for //
-    jmp .Pmul_factor  # share the factor path
+    jmp .Pmul_ckdiv  # rule out a fused "//=" before consuming
 .Pmul_len1:  # single-byte operator at rbx
     mov rax, [rbx + 24]  # rax = operator text pointer
     mov al, [rax]  # al = the operator byte
@@ -2399,13 +2543,39 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jmp .Pmul_factor  # share the factor path
 .Pmul_div:  # check "/" and "%"
     cmp al, 0x2f  # "/"?
-    je .Pmul_slash  # yes: true divide
+    je .Pmul_slash  # yes: true divide (rules out "/=" first)
     cmp al, 0x25  # "%"?
     jne .Pmul_done  # no: the chain ends here
     mov r13d, 6  # r13d = aux id 6 for %
-    jmp .Pmul_factor  # share the factor path
-.Pmul_slash:  # "/" at rbx
+    jmp .Pmul_ckeq  # rule out "%=" before consuming
+.Pmul_slash:  # "/" at rbx: rule out "/=" before consuming
     mov r13d, 4  # r13d = aux id 4 for /
+.Pmul_ckeq:  # r13d holds the aux id: stop the chain for an adjacent "="
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pmul_factor  # no: a genuine "/" or "%"
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte ("=")?
+    jne .Pmul_factor  # no: a genuine "/" or "%"
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" equals?
+    jne .Pmul_factor  # no: a genuine "/" or "%"
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    inc rax  # rax = where "=" must start (adjacency: "x / = 2" is not "/=")
+    cmp qword ptr [rbx + 32 + 24], rax  # adjacent?
+    jne .Pmul_factor  # no: spaced — genuine op, fails below like CPython
+    jmp .Pmul_done  # yes: stop the chain, the statement folds "/=" / "%="
+.Pmul_ckdiv:  # "//" at rbx: stop the chain for an adjacent "//="
+    cmp qword ptr [rbx + 32], 4  # next token an OP too?
+    jne .Pmul_factor  # no: a genuine floor-divide
+    cmp qword ptr [rbx + 32 + 16], 1  # next single-byte ("=")?
+    jne .Pmul_factor  # no: a genuine floor-divide
+    mov rax, [rbx + 32 + 24]  # rax = next operator text pointer
+    cmp byte ptr [rax], 0x3d  # "=" equals?
+    jne .Pmul_factor  # no: a genuine floor-divide
+    mov rax, [rbx + 24]  # rax = floor-divide text pointer
+    add rax, 2  # rax = where "=" must start (adjacency: "x // = 2" is not "//=")
+    cmp qword ptr [rbx + 32 + 24], rax  # adjacent?
+    jne .Pmul_factor  # no: spaced — genuine op, fails below like CPython
+    jmp .Pmul_done  # yes: stop the chain, the statement folds "//="
 .Pmul_factor:  # r13d holds the aux id: parse the next factor
     lea rdi, [rbx + 32]  # rdi = cursor past the operator
     call .Punary  # rax = right, rdx = cursor past it
@@ -7379,14 +7549,32 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_augassign]  # "(augassign" head
     call .Pemit_c  # write the head
     mov rax, [rbx + 8]  # rax = info word
-    shr rax, 32  # rax = aux id (1 +=, 2 -=, 3 *=, 4 **=)
+    shr rax, 32  # rax = aux id (1 +=, 2 -=, 3 *=, 4 **=, 5 /=, 6 //=, 7 %=, 8 |=, 9 ^=, 10 &=, 11 <<=, 12 >>=)
     cmp rax, 1  # "+="?
     je .Ppr_aplus  # yes: spell " +"
     cmp rax, 2  # "-="?
     je .Ppr_aminus  # yes: spell " -"
     cmp rax, 3  # "*="?
     je .Ppr_astar  # yes: spell " *"
-    jmp .Ppr_apow  # otherwise: spell " **" (parser builds 1..4 only)
+    cmp rax, 4  # "**="?
+    je .Ppr_apow  # yes: spell " **"
+    cmp rax, 5  # "/="?
+    je .Ppr_aslash  # yes: spell " /"
+    cmp rax, 6  # "//="?
+    je .Ppr_afloordiv  # yes: spell " //"
+    cmp rax, 7  # "%="?
+    je .Ppr_apct  # yes: spell " %"
+    cmp rax, 8  # "|="?
+    je .Ppr_apipe  # yes: spell " |"
+    cmp rax, 9  # "^="?
+    je .Ppr_acaret  # yes: spell " ^"
+    cmp rax, 10  # "&="?
+    je .Ppr_aamp  # yes: spell " &"
+    cmp rax, 11  # "<<="?
+    je .Ppr_ashl  # yes: spell " <<"
+    cmp rax, 12  # ">>="?
+    je .Ppr_ashr  # yes: spell " >>"
+    jmp .Ppr_ashr  # otherwise: spell " >>" (unreachable: parser builds 1..12 only)
 .Ppr_aplus:  # spell " +"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
@@ -7409,6 +7597,54 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_pow]  # "**" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_aslash:  # spell " /"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_slash]  # "/" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_afloordiv:  # spell " //"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_floordiv]  # "//" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_apct:  # spell " %"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_pct]  # "%" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_apipe:  # spell " |"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_pipe]  # "|" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_acaret:  # spell " ^"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_caret]  # "^" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_aamp:  # spell " &"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_amp]  # "&" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_ashl:  # spell " <<"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_shl]  # "<<" spelling
+    call .Pemit_c  # write it
+    jmp .Ppr_aug_kids  # share the children path
+.Ppr_ashr:  # spell " >>"
+    lea rsi, [rip + s_space]  # " " separator
+    call .Pemit_c  # write the separator
+    lea rsi, [rip + s_shr]  # ">>" spelling
     call .Pemit_c  # write it
     jmp .Ppr_aug_kids  # share the children path
 .Ppr_aug_kids:  # target and value follow the operator

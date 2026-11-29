@@ -528,7 +528,7 @@ def _check_while(node: ast.While, variables: list[str], funcs: dict[str, list[st
 
 
 def _check_augassign(node: ast.AugAssign, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate an augmented assignment (``+=``/``-=``/``*=``/``**=``).
+    """Validate an augmented assignment (``+=``/``-=``/``*=``/``/=``/``//=``/``%=``/``&=``/``|=``/``^=``/``<<=``/``>>=``/``**=``).
 
     Args:
         node: The ``AugAssign`` node; target must be a ``Name``.
@@ -539,7 +539,23 @@ def _check_augassign(node: ast.AugAssign, variables: list[str], funcs: dict[str,
     Raises:
         FrontendError: On other operators or non-name targets.
     """
-    if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Pow)):
+    if not isinstance(
+        node.op,
+        (
+            ast.Add,
+            ast.Sub,
+            ast.Mult,
+            ast.Div,
+            ast.FloorDiv,
+            ast.Mod,
+            ast.BitAnd,
+            ast.BitOr,
+            ast.BitXor,
+            ast.LShift,
+            ast.RShift,
+            ast.Pow,
+        ),
+    ):
         raise _unsupported(f"augmented assignment {type(node.op).__name__}")
     if not isinstance(node.target, ast.Name):
         raise _unsupported("augmented assignment to non-name")

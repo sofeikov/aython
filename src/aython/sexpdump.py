@@ -33,7 +33,7 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
 ``except``)::
 
     (assign <target> <expr>)      target: (name x) | (index b i) | (tuple ...)
-    (augassign <op> (name x) <expr>)   op: one of + - * **
+    (augassign <op> (name x) <expr>)   op: one of + - * / // % & | ^ << >> **
     (expr <call>)
     (doc "<escaped>")             a bare str literal (docstring), skipped by codegen
     (class <name> (block ...))    methods spell as plain (def ...) inside
@@ -133,8 +133,23 @@ CMP_SPELLING = {
     ast.In: "in",
     ast.NotIn: "not-in",
 }
-# Augmented-assignment operators admitted, with sexp spellings.
-AUG_SPELLING = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Pow: "**"}
+# Augmented-assignment operators admitted, with sexp spellings. The
+# order mirrors the binop table (``/`` after ``*``); ``**`` stays last
+# to match the historical aux ids in ``parser/parse.s``.
+AUG_SPELLING = {
+    ast.Add: "+",
+    ast.Sub: "-",
+    ast.Mult: "*",
+    ast.Div: "/",
+    ast.FloorDiv: "//",
+    ast.Mod: "%",
+    ast.BitOr: "|",
+    ast.BitXor: "^",
+    ast.BitAnd: "&",
+    ast.LShift: "<<",
+    ast.RShift: ">>",
+    ast.Pow: "**",
+}
 # Exception handler kinds the runtime can unwind (bare ``*`` included).
 EXC_KINDS = {
     "Exception",
