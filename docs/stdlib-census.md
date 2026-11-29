@@ -201,6 +201,18 @@ stays 25/637 (3.9%): the 4-file `class body` wall dissolved to its
 correct remainders (`NodeFilter` → raise-kind, `keymap` → globals,
 `textwrap` stays on computed values, `ann_module8` stays on nested
 classes).
+## 2026-11-30: `__slots__` as ignored no-ops (+0, floor holds 25)
+
+Class bodies admit `__slots__ = (...)` of `str` constants (plus
+valued/bare annotated forms) as pure skips — never stored, never
+emitted, instances stay plain dicts; other shapes refuse naming
+`__slots__`. Accepted stays 25/637 (3.9%): the 3-file slots wall
+dissolved to correct next walls (`protocols.py` → duplicate method,
+`transports.py` → multiple inheritance, `_crossinterp.py` →
+decorated def). The one known gap (undeclared stores on all-slots
+chains succeed where CPython raises `AttributeError`) is documented
+and tracked in issue #72.
+
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
