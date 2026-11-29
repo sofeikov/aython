@@ -1468,6 +1468,74 @@ def _is_class_const(node: ast.expr) -> bool:
     return False
 
 
+# The one dunder name admittable as a class-body declaration:
+# ``__slots__ = (...)`` is skipped (never stored, never emitted).
+SLOTS_NAME = "__slots__"
+
+
+def _is_slots_decl(node: ast.expr) -> bool:
+    """Decide whether an expression is an admittable ``__slots__`` value.
+
+    The admitted shape is a tuple of string-constant elements, including
+    the empty tuple. Strings must be ASCII-only, like every other string
+    literal in the subset. Anything else (a non-tuple, a non-string
+    element, a call, a bare name, a list) is refused by
+    :func:`_check_slots_decl` with a message naming ``__slots__``.
+
+    Args:
+        node: The value expression to test.
+
+    Returns:
+        True when the value is a skippable ``__slots__`` declaration.
+    """
+    if not isinstance(node, ast.Tuple):
+        return False
+    for elt in node.elts:
+        if not isinstance(elt, ast.Constant):
+            return False
+        if not isinstance(elt.value, str):
+            return False
+        if not elt.value.isascii():
+            return False
+    return True
+
+
+def _check_slots_decl(targets: list[ast.expr], value: ast.expr) -> None:
+    """Skip an admitted ``__slots__`` declaration or refuse a bad one.
+
+    The declaration is purely skipped: admitted shapes return without
+    storing anything (no class value, no emission, no instance key), so
+    instances stay plain dicts with no layout change. Every other shape
+    with a ``__slots__`` target refuses with a message naming it.
+
+    Args:
+        targets: The assignment targets; exactly one plain
+            ``__slots__`` name is admitted.
+        value: The assigned value, which must satisfy
+            :func:`_is_slots_decl`.
+
+    Raises:
+        FrontendError: On any non-admitted ``__slots__`` shape.
+    """
+    if len(targets) != 1 or not _is_slots_decl(value):
+        raise _unsupported(f"dunder attribute {SLOTS_NAME!r} (only {SLOTS_NAME} = (...) of str constants, skipped)")
+
+
+def _is_slots_target(targets: list[ast.expr]) -> bool:
+    """Decide whether any assignment target names ``__slots__``.
+
+    Args:
+        targets: The assignment targets to scan.
+
+    Returns:
+        True when any target is a plain ``__slots__`` name.
+    """
+    for target in targets:
+        if isinstance(target, ast.Name) and target.id == SLOTS_NAME:
+            return True
+    return False
+
+
 def _register_class_value(
     cls: str, name: str, value: ast.expr, direct: set[str], direct_values: dict[str, ast.expr]
 ) -> None:
@@ -1522,7 +1590,10 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     first parameter is the instance, an ordinary adopted argument);
     the class itself binds no slot and gains no runtime object. Only
     direct ``def`` children register: anything else in the body is
-    refused later by :func:`_check_class`. At most one base is
+    refused later by :func:`_check_class`. A ``__slots__`` declaration
+    (``__slots__ = (...)`` or valued ``__slots__: T = (...)`` holding a
+    tuple of ``str`` constants) is skipped here too — never stored —
+    while any other ``__slots__`` shape refuses naming it. At most one base is
     admitted: a registered user class (same or imported module,
     already flattened), the bare name ``object`` (a no-op, like
     CPython's implicit ``object``), or a builtin exception kind (every
@@ -1578,6 +1649,9 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
         if isinstance(stmt, ast.Pass):
             continue
         if isinstance(stmt, ast.Assign):
+            if _is_slots_target(stmt.targets):
+                _check_slots_decl(stmt.targets, stmt.value)
+                continue
             if len(stmt.targets) != 1:
                 raise _unsupported("class value (single Name target only)")
             target = stmt.targets[0]
@@ -1589,6 +1663,9 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
             if stmt.value is None:
                 if not isinstance(stmt.target, ast.Name):
                     raise _unsupported("class body annotated target (plain name only)")
+                continue
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == SLOTS_NAME:
+                _check_slots_decl([stmt.target], stmt.value)
                 continue
             if not isinstance(stmt.target, ast.Name):
                 raise _unsupported(f"class body {type(stmt.target).__name__} (methods, pass, docstrings, and NAME = const only)")
@@ -1767,7 +1844,12 @@ def _check_class(node: ast.ClassDef, variables: list[str], funcs: dict[str, list
     :func:`_register_class`; construction copies them into the fresh
     instance dict base-first before ``__init__``), docstrings (skipped
     silently, like elsewhere), and bare annotations (no-ops, like
-    elsewhere). Value targets stay unprefixed (the class namespace,
+    elsewhere). A ``__slots__`` declaration (``__slots__ = (...)`` or
+    valued ``__slots__: T = (...)`` holding a tuple of ``str``
+    constants, plus bare ``__slots__: T`` as a no-op) is skipped
+    silently — never stored, never copied — while any other
+    ``__slots__`` shape refuses naming it (see
+    :func:`_check_slots_decl`). Value targets stay unprefixed (the class namespace,
     not module slots); their constant expressions validate against the
     outer scope like method defaults (trivially true for constants).
 
@@ -1793,6 +1875,9 @@ def _check_class(node: ast.ClassDef, variables: list[str], funcs: dict[str, list
         elif isinstance(stmt, ast.Pass):
             pass
         elif isinstance(stmt, ast.Assign):
+            if _is_slots_target(stmt.targets):
+                _check_slots_decl(stmt.targets, stmt.value)
+                continue
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                 raise _unsupported(f"class body {type(stmt.targets[0]).__name__ if stmt.targets else 'missing'} (methods, pass, docstrings, and NAME = const only)")
             check_expr(stmt.value, variables, funcs, None)
@@ -1802,6 +1887,9 @@ def _check_class(node: ast.ClassDef, variables: list[str], funcs: dict[str, list
             if stmt.value is None:
                 if not isinstance(stmt.target, ast.Name):
                     raise _unsupported("class body annotated target (plain name only)")
+                continue
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == SLOTS_NAME:
+                _check_slots_decl([stmt.target], stmt.value)
                 continue
             if not isinstance(stmt.target, ast.Name):
                 raise _unsupported(f"class body {type(stmt.target).__name__} (methods, pass, docstrings, and NAME = const only)")
@@ -1951,7 +2039,8 @@ _in_handler_depth = 0
 # class to its own non-dunder method shorts for the override walk;
 # ``_class_values`` maps each class to its own direct value map
 # (name to constant expression; subclass overrides win by copy-down,
-# unlike method overrides which refuse).
+# unlike method overrides which refuse). ``__slots__`` declarations
+# never reach this map: admitted shapes are skipped, never stored.
 _classes: dict[str, str | None] = {}
 _method_owner: dict[str, str] = {}
 _class_base: dict[str, str | None] = {}

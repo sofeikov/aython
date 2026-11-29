@@ -1502,7 +1502,9 @@ def _class_tables(
     int/float/str/bool/None or tuples thereof) collect per class and
     resolve base-first with the subclass winning, like ``__init__``
     but by copy-down (no dispatch involved, so value overrides stay
-    allowed where method overrides refuse).
+    allowed where method overrides refuse). ``__slots__`` declarations
+    are skipped here (never collected), matching the frontend: no
+    instance key is ever copied for them.
 
     Args:
         tree: Validated module to walk.
@@ -1528,10 +1530,18 @@ def _class_tables(
                 for sub in stmt.body:
                     if isinstance(sub, ast.Assign):
                         if len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                            # ``__slots__`` declarations are skipped, never
+                            # stored: the frontend admits only tuples of str
+                            # constants and ignores them, so no instance key
+                            # is ever copied (instances stay plain dicts).
+                            if sub.targets[0].id == "__slots__":
+                                continue
                             own_vals[sub.targets[0].id] = sub.value
                         continue
                     if isinstance(sub, ast.AnnAssign):
                         if sub.value is not None and isinstance(sub.target, ast.Name):
+                            if sub.target.id == "__slots__":
+                                continue
                             own_vals[sub.target.id] = sub.value
                         continue
                     if not isinstance(sub, ast.FunctionDef):
