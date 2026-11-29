@@ -46,10 +46,13 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
               | (kwdefault (name <id>) <expr>) | (kwarg (name <id>))
     (return)  (return <expr>)
     (del <base> <index>)
-    (try (block ...) (handler <kind|*> (block ...)) ...)
+    (try (block ...) (handler <kind|*> (block ...)) ... [(else (block ...))])
 
     A tuple handler spells its kinds as a ``(tuple ...)`` of ``(name
     ...)`` leaves (``(tuple)`` when empty), mirroring expression tuples.
+    The ``else`` arm appears last and only when the source has one;
+    ``finally`` is still refused (``unsupported``), so the sexp never
+    spells it.
     (raise <Kind>)  (raise <Kind> <args>)
     (import <alias> ...)         alias: (name <mod>) | (as <mod> <local>)
     (from <level> (<mod>) <alias> ...)   level: leading-dot count (0 for
@@ -89,6 +92,13 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+# Message CPython raises when ``else`` follows a handler-less ``try``
+# (a ``try``/``finally`` takes no ``else``): reshaped into an
+# ``unsupported`` refusal at the ``else`` line so the assembly side
+# (which refuses the same token) agrees exactly. Matching is on the
+# message plus the offending line starting with ``else`` so a bare
+# ``try`` (same message, different line) keeps its ``bad token`` path.
+TRY_FINALLY_ELSE_MSG = "expected 'except' or 'finally' block"
 # Bounds of the boxed signed 64-bit integer model from core-design.md.
 INT64_MIN = -(2**63)
 INT64_MAX = 2**63 - 1
@@ -253,6 +263,9 @@ def dump_source(source: str, filename: str) -> list[str]:
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError as exc:
+        offender = exc.text or ""
+        if TRY_FINALLY_ELSE_MSG in (exc.msg or "") and offender.strip().startswith("else"):
+            raise _unsupported(exc.lineno or 1) from exc
         raise _bad_token(exc.lineno or 1) from exc
     lines = source.splitlines()
     dumper = _Dumper(lines)
@@ -776,24 +789,25 @@ class _Dumper:
         return f"(del {base} {index})"
 
     def _try(self, node: ast.Try, depth: int, in_class: bool = False) -> str:
-        """Render a ``try``/``except`` block.
+        """Render a ``try``/``except`` block with an optional ``else`` arm.
 
         Args:
-            node: The ``Try`` node with body and handler list.
+            node: The ``Try`` node with body, handler list, and an
+                optional else body.
             depth: Function-nesting depth for the bodies.
             in_class: True while rendering a class body.
 
         Returns:
-            The ``(try ...)`` sexp.
+            The ``(try ...)`` sexp, with a trailing ``(else ...)`` arm
+            when the source has one (``finally`` is still refused).
 
         Raises:
-            SexpError: On ``else``/``finally``, ``as`` bindings, or
-                handler kinds outside the supported set (each tuple
-                element must be a supported Name).
+            SexpError: On ``finally``, on a handler-less ``try``, on
+                ``as`` bindings, or on handler kinds outside the
+                supported set (each tuple element must be a supported
+                Name).
         """
         line = node.lineno
-        if node.orelse:
-            raise _unsupported(self._clause_line("else", node.orelse[0].lineno))
         if node.finalbody:
             raise _unsupported(self._clause_line("finally", node.finalbody[0].lineno))
         if not node.handlers:
@@ -818,7 +832,8 @@ class _Dumper:
             else:
                 raise _unsupported(handler.lineno or line)
             handlers.append(f"(handler {kind} {self._block(handler.body, depth, in_class)})")
-        return f"(try {body} {' '.join(handlers)})"
+        tail = f" (else {self._block(node.orelse, depth, in_class)})" if node.orelse else ""
+        return f"(try {body} {' '.join(handlers)}{tail})"
 
     def _raise(self, node: ast.Raise) -> str:
         """Render an explicit ``raise`` of a supported kind.

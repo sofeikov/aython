@@ -267,6 +267,25 @@ spells its own `(class ...)`), while module flattening and
 `m__`-prefixed method names live entirely in the host frontend —
 the sexp gate stays at zero mismatch with both sides unchanged.
 
+## Try-else (done)
+
+`else` on a `try` with handlers parses in `parse.s` (`.Ptry_else`
+after `.Ptry_nohandler`, new node tag 51 `ELSE` with one child) and
+prints as a trailing `(else (block ...))` arm, so a guarded block
+spells `(try <body> <handlers> [(else <block>)])`. The reference
+(`sexpdump._try`) renders the same arm in the same position, and both
+sides keep refusing `finally` (`unsupported` at its keyword), so every
+pre-else sexp is byte-identical and the gate holds on the new
+`pass_try_else` / `rej_try_else_finally` corpus files. A handler-less
+`else` never reaches either `_try`: `ast` rejects it first (a
+`try`/`finally` takes no `else`), and both the frontend
+(`parse_source`) and the reference reshape that one syntax error into
+an `unsupported` refusal at the `else` line, matching the assembly
+side, which refuses the same token. The bare-`try` shape (same CPython
+message, different line) keeps its syntax-error path on both sides.
+`parser/emit.s` is unaffected: it refuses `(try ...)` at the head
+without descending, so `emitdiff.sh` still passes unmodified.
+
 ## Conventions (track-wide)
 
 - Same assembly standards as `runtime.s`: `.intel_syntax noprefix`,

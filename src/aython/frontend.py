@@ -48,8 +48,9 @@ plain dicts), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
-tuple-of-names unpacked per element), ``try``/``except``/``finally`` (no
-``else``, no ``as`` bindings; handlers name one kind, a tuple of kinds,
+tuple-of-names unpacked per element), ``try``/``except``/``else``/``finally``
+(``else`` needs ``except`` and runs only when the body completes
+cleanly; no ``as`` bindings; handlers name one kind, a tuple of kinds,
 or nothing; bare ``raise`` only re-raising inside an
 ``except`` body), ``raise <Kind>`` (or ``Kind(...)``),
 ``del d[k]`` / ``del a[i]`` (single index only), top-level ``def``
@@ -111,6 +112,16 @@ class FrontendError(Exception):
     """Raised when a program uses anything outside the MVP subset."""
 
 
+# Message CPython raises when ``else`` follows a handler-less ``try``.
+# A ``try``/``finally`` takes no ``else`` (and neither does a bare
+# ``try``): ``ast`` is ground truth here, so this one shape is
+# reshaped into a subset refusal naming the clause, pinnable with a
+# ``reject:`` corpus marker like every other refusal. Matching is on
+# the message plus the offending line starting with ``else`` so a bare
+# ``try`` (same message, different line) keeps its syntax-error path.
+TRY_FINALLY_ELSE_MSG = "expected 'except' or 'finally' block"
+
+
 def _unsupported(feature: str) -> FrontendError:
     """Build a refusal error naming the offending feature.
 
@@ -134,11 +145,16 @@ def parse_source(source: str, filename: str) -> ast.Module:
         The parsed ``ast.Module``.
 
     Raises:
-        FrontendError: If the text does not parse as Python.
+        FrontendError: If the text does not parse as Python, except
+            that ``else`` on a handler-less ``try`` is reshaped into
+            an ``unsupported`` refusal naming the clause.
     """
     try:
         return ast.parse(source, filename=filename)
     except SyntaxError as exc:
+        offender = exc.text or ""
+        if TRY_FINALLY_ELSE_MSG in (exc.msg or "") and offender.strip().startswith("else"):
+            raise _unsupported("try-else clause (else needs except)") from exc
         raise FrontendError(f"aython: syntax error: {exc}") from exc
 
 
@@ -239,6 +255,8 @@ def _register_top_defs(node: ast.stmt, funcs: dict[str, list[str]]) -> None:
         for handler in node.handlers:
             for stmt in handler.body:
                 _register_top_defs(stmt, funcs)
+        for stmt in node.orelse:
+            _register_top_defs(stmt, funcs)
         for stmt in node.finalbody:
             _register_top_defs(stmt, funcs)
 
@@ -1670,33 +1688,40 @@ _method_owner: dict[str, str] = {}
 
 
 def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
-    """Validate a ``try``/``except``/``finally`` block without ``else``.
+    """Validate a ``try``/``except``/``else``/``finally`` block.
 
     Each handler catches one named kind, a tuple of named kinds (an
     empty tuple never matches, like CPython), or everything for a bare
     ``except:`` or ``except Exception:``; ``as`` bindings are refused
-    because the runtime carries only a kind id, never an object. Bodies
-    may use every supported statement, including nested ``try``. A
-    ``finally`` body runs on normal completion and on every unwind path
-    (then the exception continues), and after each handler body.
+    because the runtime carries only a kind id, never an object. An
+    ``else`` clause needs at least one handler (a bare
+    ``try``/``finally`` takes no ``else``, like CPython, where it is a
+    syntax error) and runs only when the body completes without
+    unwinding — a caught exception, a ``return`` out of the body, or a
+    re-raise all skip it. Bodies may use every supported statement,
+    including nested ``try``. Like every other body, the ``else`` body
+    admits docstrings as silent no-ops and refuses ``pass`` (``pass``
+    alone is not a statement anywhere in the subset). A ``finally``
+    body runs on normal completion and on every unwind path (then the
+    exception continues), and after each handler body.
 
     Args:
-        node: The ``Try`` node with body, handler list, and optional
-            finally body. At least one handler or a finally body is
-            required.
+        node: The ``Try`` node with body, handler list, an optional
+            else body, and an optional finally body. At least one
+            handler or a finally body is required.
         variables: Ordered accumulator of variable names.
         funcs: Function table for validating nested expressions.
         scope: Enclosing function slots, or None at module top level.
 
     Raises:
-        FrontendError: On ``else``, on ``as`` bindings, on handler kinds
-            outside the supported set (a tuple element that is not a
-            supported Name names it), or on a bare ``try`` with neither
-            ``except`` nor ``finally``.
+        FrontendError: On ``else`` without ``except``, on ``as``
+            bindings, on handler kinds outside the supported set (a
+            tuple element that is not a supported Name names it), or on
+            a bare ``try`` with neither ``except`` nor ``finally``.
     """
     global _in_handler_depth
-    if node.orelse:
-        raise _unsupported("try-else clause")
+    if node.orelse and not node.handlers:
+        raise _unsupported("try-else clause (else needs except)")
     if not node.handlers and not node.finalbody:
         raise _unsupported("try without except or finally")
     for handler in node.handlers:
@@ -1722,6 +1747,8 @@ def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]],
                 check_statement(stmt, variables, funcs, scope)
         finally:
             _in_handler_depth -= 1
+    for stmt in node.orelse:
+        check_statement(stmt, variables, funcs, scope)
     for stmt in node.finalbody:
         check_statement(stmt, variables, funcs, scope)
 
