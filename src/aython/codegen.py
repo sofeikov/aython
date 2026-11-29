@@ -1355,6 +1355,7 @@ def _class_tables(tree: ast.Module) -> tuple[dict[str, str | None], dict[str, st
                 _walk(stmt.body)
                 for handler in stmt.handlers:
                     _walk(handler.body)
+                _walk(stmt.orelse)
                 _walk(stmt.finalbody)
 
     _walk(tree.body)
@@ -1403,6 +1404,9 @@ def _find_def(tree: ast.Module, name: str) -> ast.FunctionDef | None:
                     found = _scan(handler.body)
                     if found is not None:
                         return found
+                found = _scan(stmt.orelse)
+                if found is not None:
+                    return found
                 found = _scan(stmt.finalbody)
                 if found is not None:
                     return found
@@ -1709,19 +1713,20 @@ def _handler_kinds(handler: ast.ExceptHandler) -> list[str] | None:
 
 
 def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
-    """Emit ``try``/``except``/``finally`` with kind-tagged unwinding.
+    """Emit ``try``/``except``/``else``/``finally`` with kind-tagged unwinding.
 
     The entry pushes the handler address (plus current ``rbp``/``rsp``)
     onto the runtime handler stack; the normal path pops it, runs the
-    ``finally`` body when present, and skips the handlers. An abort
-    anywhere inside (including inside a callee) restores the entry's
-    ``rbp``/``rsp`` and lands on the handler label with the kind id in
-    ``exc_kind``. The handler entry first spills that kind to a reserved
-    frame slot (so nested trys cannot overwrite it), then dispatches:
-    each handler compares in order — a bare handler, ``except
-    Exception``, or a tuple containing ``Exception`` matches everything;
-    a tuple otherwise matches when the in-flight kind id equals any
-    listed kind (``except (RuntimeError, ...)`` also matches
+    ``else`` body when present and the body completed cleanly, then
+    runs the ``finally`` body when present, and skips the handlers. An
+    abort anywhere inside (including inside a callee) restores the
+    entry's ``rbp``/``rsp`` and lands on the handler label with the
+    kind id in ``exc_kind``. The handler entry first spills that kind
+    to a reserved frame slot (so nested trys cannot overwrite it),
+    then dispatches: each handler compares in order — a bare handler,
+    ``except Exception``, or a tuple containing ``Exception`` matches
+    everything; a tuple otherwise matches when the in-flight kind id
+    equals any listed kind (``except (RuntimeError, ...)`` also matches
     ``RecursionError``, mirroring CPython's subclass rule — the
     only such pair among supported kinds); an empty tuple never
     matches, falling through to the miss path like CPython. With
@@ -1734,8 +1739,18 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
     mid-expression on the throw path leak by design (the frame is
     discarded whole).
 
+    The ``else`` body runs only on the clean path: body completed with
+    no unwind, so no handler ran and no ``return`` left the body early
+    (each of those skips it, like CPython). On that path it runs before
+    the ``finally`` body (``body``, ``else``, ``finally``). An abort,
+    ``raise``, or ``return`` inside the ``else`` body still runs the
+    ``finally`` cleanup when present: the else body is wrapped in a
+    synthetic finally-only guard exactly like each handler body, so the
+    normal-path ``finally`` below is skipped once the guard ran it.
+
     Args:
-        node: Validated ``Try`` with body, zero or more handlers, and an
+        node: Validated ``Try`` with body, zero or more handlers, an
+            optional else body (only with at least one handler), and an
             optional finally body. At least one handler or a finally
             body is present.
         frame: Frame layout for slots and temps.
@@ -1743,8 +1758,8 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
             push, so handlers share the statement base).
 
     Returns:
-        Assembly lines running the body, exactly one handler, and the
-        finally body on every path that needs it.
+        Assembly lines running the body, exactly one handler or the
+        else body, and the finally body on every path that needs it.
     """
     global _try_depth
     n = _next_label()
@@ -1763,7 +1778,27 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
         lines += _emit_stmt(stmt, frame, depth)
     _try_depth -= 1
     lines.append(f"call {RUNTIME_EXC_POP}  # body ran clean: forget the handler")
-    if has_finally:
+    has_else = bool(node.orelse)
+    if has_else and has_finally:
+        # The else body runs on the clean path only, but a raise, an
+        # abort, or a return inside it must still run the finally
+        # cleanup before propagating (it would otherwise skip the
+        # handler-after copies, which only cover fallthrough and
+        # handler paths). Wrap the else body in a synthetic
+        # finally-only try exactly like each handler body below: pop
+        # the current entry first so a return inside does not run the
+        # same finally twice (once as the synthetic cleanup, once as
+        # the still-stacked current). The guard runs the finally on
+        # its own normal path, so the plain copy below is skipped.
+        cur = _try_stack.pop()
+        synth = ast.Try(body=node.orelse, handlers=[], orelse=[], finalbody=node.finalbody)
+        synth.lineno = _line_no(node)
+        lines += _emit_try(synth, frame, depth)
+        _try_stack.append(cur)
+    elif has_else:
+        for stmt in node.orelse:
+            lines += _emit_stmt(stmt, frame, depth)
+    if has_finally and not has_else:
         cur = _try_stack.pop()
         for stmt in node.finalbody:
             lines += _emit_stmt(stmt, frame, depth)
@@ -2319,6 +2354,7 @@ def _defaults_bss_lines(tree: ast.Module) -> list[str]:
                 _scan(stmt.body, out)
                 for handler in stmt.handlers:
                     _scan(handler.body, out)
+                _scan(stmt.orelse, out)
                 _scan(stmt.finalbody, out)
 
     entries: list[str] = []

@@ -794,6 +794,8 @@ s_try:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(try"  # try head
 s_handler:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(handler"  # handler head
+s_else:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(else"  # else head (the clean-path arm of a try)
 s_raise:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(raise"  # raise head
 s_import:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -6100,14 +6102,46 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     sub rax, r13  # rax = entries (body plus handlers)
     cmp rax, 1  # body alone?
     je .Ptry_unsup  # yes: try without except is refused
-    cmp qword ptr [rbx], 1  # NAME kind (a stray else/finally)?
+    cmp qword ptr [rbx], 1  # NAME kind (a trailing else/finally)?
     jne .Ptry_build  # no: the statement ends here
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_else]  # compare against "else"
     mov edx, 4  # four bytes
     call .Ptok_is  # rax = 1 for "else" (rdi survives)
     test eax, eax  # "else"?
-    jnz .Ptry_unsup  # yes: try-else is refused
+    jnz .Ptry_else  # yes: parse the clean-path arm
+    mov rdi, rbx  # rdi = candidate token
+    lea rsi, [rip + k_finally]  # compare against "finally"
+    mov edx, 7  # seven bytes
+    call .Ptok_is  # rax = 1 for "finally" (rdi survives)
+    test eax, eax  # "finally"?
+    jnz .Ptry_unsup  # yes: try-finally is refused
+    jmp .Ptry_build  # anything else: the statement ends here
+.Ptry_else:  # "else" at rbx: the clean-path arm of a try with handlers
+    add rbx, 32  # rbx = cursor past "else"
+    cmp qword ptr [rbx], 4  # OP kind (a colon)?
+    jne .Ptry_unsup  # no: a colon must follow
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Ptry_unsup  # no: a colon must follow
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x3a  # ":" colon?
+    jne .Ptry_unsup  # no: a colon must follow
+    mov rdi, rbx  # rdi = cursor at the colon
+    call .Psuite_colon  # rax = else block, rdx = cursor past it
+    test rax, rax  # block refused?
+    jz .Ptry_fail  # yes: unwind with 0 (rdx already the offender)
+    mov r15, rax  # r15 keeps the else block
+    mov rbx, rdx  # rbx = cursor after the block
+    mov esi, [r15 + 8]  # esi = block line (low half of info)
+    mov rdi, 51  # rdi = tag ELSE
+    xor edx, edx  # rdx = aux 0
+    mov rcx, 1  # rcx = one child
+    call .Palloc  # rax = ELSE node (rbx/r13/r15 survive: callee-saved)
+    mov [rax + 24], r15  # child 0 = else block
+    mov rdi, rax  # rdi = ELSE node
+    call .Ptmp_push  # stash it above the mark (rbx cursor survives)
+    cmp qword ptr [rbx], 1  # NAME kind (a trailing finally)?
+    jne .Ptry_build  # no: the statement ends here
     mov rdi, rbx  # rdi = candidate token
     lea rsi, [rip + k_finally]  # compare against "finally"
     mov edx, 7  # seven bytes
@@ -7257,7 +7291,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_from  # yes: a from-import statement
     cmp rax, 50  # CLASS tag?
     je .Ppr_class  # yes: a class definition
-    ud2  # unreachable: the parser only builds tags 1..50
+    cmp rax, 51  # ELSE tag?
+    je .Ppr_else  # yes: a try-else arm
+    ud2  # unreachable: the parser only builds tags 1..51
 .Ppr_name:  # a NAME leaf: "(name TEXT)"
     lea rsi, [rip + s_name]  # "(name " with the trailing space
     call .Pemit_c  # write the head
@@ -7489,6 +7525,15 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Pemit_c  # write the separator
     mov rdi, [rbx + 32]  # rdi = block node
     call .Pprint  # print the block (preserves rbx)
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_else:  # "(else BLOCK)": the clean-path arm of a try
+    lea rsi, [rip + s_else]  # "(else" head
+    call .Pemit_c  # write the head
+    xor r13d, r13d  # r13 = first child index
+    mov r14, [rbx + 16]  # r14 = child count
+    call .Ppr_kids  # print " <child>" for each child
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
     jmp .Pprint_out  # done with this node

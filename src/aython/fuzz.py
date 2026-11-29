@@ -1922,8 +1922,12 @@ class Fuzzer:
         ``try`` still gets corpus coverage). Some handlers spell as
         tuples (pairs, trailing commas, singletons, rarely the empty
         tuple that never matches); every listed kind stays supported,
-        so both sides agree whether the handler fires. Names bound
-        inside are forgotten afterwards, exactly like ``if`` branches.
+        so both sides agree whether the handler fires. About half the
+        time an ``else`` arm is appended: it runs only when the body
+        completes cleanly, so its statements are plain (never
+        ``raise``) and anything they bind is forgotten afterwards,
+        exactly like handler bodies. Names bound inside are forgotten
+        afterwards, exactly like ``if`` branches.
 
         Args:
             env: Tracked names shared by the body and handlers.
@@ -1949,6 +1953,12 @@ class Fuzzer:
             kinds.append(r.choice(["", "Exception"]))
         for kind in kinds[:2]:
             lines.append(self._handler_line(kind))
+            for _ in range(r.randint(1, 2)):
+                for line in self.stmt(env, 0, False, scope):
+                    lines.append(f"    {line}")
+            self.restore(env, snap)
+        if r.random() < 0.5:
+            lines.append("else:")
             for _ in range(r.randint(1, 2)):
                 for line in self.stmt(env, 0, False, scope):
                     lines.append(f"    {line}")
