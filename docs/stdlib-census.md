@@ -168,6 +168,15 @@ stepped stores/deletions refuse at compile; non-list receivers abort
 slice objects, so CPython's identity-hashed slice key can't exist).
 Accepted stays 25/637 (3.9%): the 2-file `slices` wall dissolved
 (`pgo.py`, `tsan.py`, now blocked on the globals wall).
+
+## 2026-11-30: builtin-exception class bases (+0, floor holds 25)
+
+`class E(Exception)` (every raise kind plus `BaseException`, erased
+exactly like `object`) removes the last `use of unassigned name
+'Exception'` wall: 4 files move to their next correct walls
+(decorated defs, class bodies, dunder `__init__` uses, multiple
+inheritance). Instances stay plain dicts; user subclasses still can't
+be raised and `except` never consults inheritance, so nothing behaves differently at runtime. Accepted stays 25/637 (3.9%).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
