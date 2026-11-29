@@ -10,20 +10,29 @@ module-level statements execute at the import point in order),
 ``from m import f [as g]`` binds locals (a plain ``x = m__x`` copy for
 variables, so rebinding never touches ``m.x``; a call-site rewrite for
 functions, which are not first-class values), and ``mod.attr`` reads
-and calls resolve statically to the prefixed names. Relative imports reuse
+and calls resolve statically to the prefixed names. Dotted imports
+reuse the same machinery: ``import a.b`` compiles ``a/b.py`` once
+(names gain an ``a__b__`` prefix: dots become ``__``), ``from a.b
+import f`` binds like the absolute form, ``from a import b`` falls back
+to the submodule file ``a/b.py`` when ``b`` is not a value of ``a``
+(a missing ``a.py`` beside an ``a/`` directory is an empty package, so
+only submodule files provide names), and chained reads like ``a.b.X``
+resolve to the leaf's prefixed name. Relative imports reuse
 the same machinery: ``from . import m`` and ``from .m import f`` resolve
 against the importing file's own directory (``from ..m import f`` walks up
 one level; deeper levels are refused as above the top-level package), inline
-once per module, and bind exactly like the absolute forms. No new heap object
+once per module, and bind exactly like the absolute forms (dotted parts
+after relative dots stay refused). No new heap object
 kind exists: modules never materialize at runtime. ``__name__`` is a
 per-module compile-time constant (``"__main__"`` for the entry file,
-the resolved file's basename without extension for imports — dots are not
-package paths, so ``.m`` reads ``m``), so ``if __name__ == "__main__":`` guards
+the dotted module name for imports, e.g. ``"a.b"`` for ``a/b.py``), so ``if __name__ == "__main__":`` guards
 behave like CPython. Resolution is sibling-only (``m`` means ``m.py``
-beside the importing file, level 1; ``..`` means beside its parent, level 2);
-dotted modules (including dotted parts after relative dots), ``from m
+beside the importing file, ``a.b`` means ``a/b.py`` below it, level 1; ``..`` means beside its parent, level 2);
+dotted parts after relative dots, ``from m
 import *``, unknown from-names, and ``del
-mod.attr`` are refused. In-function ``import``/``from`` inline at the
+mod.attr`` are refused (a module whose flattened ``__``-joined prefix
+collides with another module's, e.g. ``a__b.py`` beside ``a/b.py``,
+is refused as a duplicate). In-function ``import``/``from`` inline at the
 import point inside the function body with no new machinery: defs would
 be nested (refused as nested ``def``), bare ``m.attr`` reads
 module-level flattened names invisible in functions (refused as
@@ -1828,6 +1837,28 @@ def _relative_base(importer_dir: str, level: int) -> str:
     return base
 
 
+def _flatten_attr_chain(node: ast.Attribute) -> tuple[str | None, list[str]]:
+    """Split one attribute chain into its base name and steps.
+
+    Args:
+        node: The outermost ``Attribute`` node (``a.b.X``).
+
+    Returns:
+        ``(base, [steps])`` with the base ``Name`` id and attributes
+        innermost-last (``("a", ["b", "X"])``), or ``(None, [])`` when
+        the chain bottoms out at something other than a plain name.
+    """
+    steps: list[str] = []
+    current: ast.expr = node
+    while isinstance(current, ast.Attribute):
+        steps.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        steps.reverse()
+        return current.id, steps
+    return None, []
+
+
 def _expand_imports(tree: ast.Module, filename: str) -> ast.Module:
     """Inline sibling-module imports into one merged module.
 
@@ -1850,8 +1881,8 @@ def _expand_imports(tree: ast.Module, filename: str) -> ast.Module:
 
     Raises:
         FrontendError: On missing modules, circular imports, dotted
-            modules, above-top-level relative imports, star imports,
-            unknown from-names, ``__name__``
+            parts after relative dots, above-top-level relative imports,
+            star imports, unknown from-names, ``__name__``
             stores, or ``del mod.attr``.
     """
     entry_dir = os.path.dirname(os.path.abspath(filename or ""))
@@ -1914,48 +1945,110 @@ class _ImportJob:
         self._defnames[modname] = defnames
         self._classnames[modname] = classnames
 
+    def resolvable(self, base_dir: str, modname: str) -> bool:
+        """Whether ``modname`` resolves to a file or package below ``base_dir``.
+
+        Args:
+            base_dir: Directory the dotted path resolves against.
+            modname: Canonical (possibly dotted) module name.
+
+        Returns:
+            True when ``<base>/<parts>.py`` is a file or
+            ``<base>/<parts>`` is a directory (an empty package).
+        """
+        relpath = os.path.join(*modname.split(".")) + MODULE_SUFFIX
+        if os.path.isfile(os.path.join(base_dir, relpath)):
+            return True
+        return os.path.isdir(os.path.join(base_dir, *modname.split(".")))
+
     def load_module(self, modname: str, importer_dir: str, importer_label: str) -> str:
         """Parse and register a sibling module, refusing bad shapes.
 
+        Dotted names resolve below the base directory (``a.b`` means
+        ``a/b.py``); the loaded module's own later imports resolve
+        against its own directory (``a/`` for ``a/b.py``) for relative
+        imports, while absolute imports always resolve against the entry
+        directory (the CPython script-directory rule). A directory
+        without a matching file registers as an empty package (only
+        submodule files provide names). Two different canonical names
+        flattening to the same prefix (``a__b`` beside ``a/b.py``) are
+        refused as duplicates.
+
         Args:
-            modname: Plain module name from the import statement.
-            importer_dir: Directory resolving ``modname`` (the importing
-                file's directory for absolute imports, the walked-up
-                base for relative ones); the loaded module's own later
-                imports resolve against this same directory.
+            modname: Canonical module name from the import statement
+                (dots allowed).
+            importer_dir: Base directory resolving ``modname`` (the
+                entry directory for absolute imports, the walked-up
+                base for relative ones).
             importer_label: Importing file basename for refusal messages.
 
         Returns:
             The module name, now registered for expansion.
 
         Raises:
-            FrontendError: On dotted names, missing files, or path
+            FrontendError: On missing files or directories, or path
                 collisions (one directory holds one module per name).
         """
-        if "." in modname:
-            raise _unsupported(f"import statement: dotted import {modname!r} (plain module names only)")
+        relpath = os.path.join(*modname.split(".")) + MODULE_SUFFIX
+        path = os.path.join(importer_dir, relpath)
+        if os.path.isfile(path):
+            own_dir = os.path.dirname(path)
+            label = relpath
+        elif os.path.isdir(os.path.join(importer_dir, *modname.split("."))):
+            own_dir = os.path.join(importer_dir, *modname.split("."))
+            label = relpath
+            tree = parse_source("", path)
+            if modname in self._trees:
+                if self._dirs[modname] != own_dir:
+                    raise _unsupported(
+                        f"import statement: duplicate module {modname!r} "
+                        f"(one directory holds one module per name)"
+                    )
+                return modname
+            self._check_prefix_collision(modname)
+            self.add_module(modname, tree, own_dir, label)
+            return modname
+        else:
+            raise _unsupported(
+                f"import statement: missing module {modname!r} (no {relpath} next to {importer_label})"
+            )
         if modname in self._trees:
-            if self._dirs[modname] != importer_dir:
+            if self._dirs[modname] != own_dir:
                 raise _unsupported(
                     f"import statement: duplicate module {modname!r} "
                     f"(one directory holds one module per name)"
                 )
             return modname
-        path = os.path.join(importer_dir, modname + MODULE_SUFFIX)
-        if not os.path.isfile(path):
-            raise _unsupported(
-                f"import statement: missing module {modname!r} (no {modname + MODULE_SUFFIX} next to {importer_label})"
-            )
         try:
             with open(path, encoding="utf-8") as handle:
                 text = handle.read()
         except OSError as exc:
             raise _unsupported(
-                f"import statement: missing module {modname!r} (no {modname + MODULE_SUFFIX} next to {importer_label})"
+                f"import statement: missing module {modname!r} (no {relpath} next to {importer_label})"
             ) from exc
         tree = parse_source(text, path)
-        self.add_module(modname, tree, importer_dir, modname + MODULE_SUFFIX)
+        self._check_prefix_collision(modname)
+        self.add_module(modname, tree, own_dir, label)
         return modname
+
+    def _check_prefix_collision(self, modname: str) -> None:
+        """Refuse a module flattening onto another module's prefix.
+
+        Args:
+            modname: Canonical name about to be registered.
+
+        Raises:
+            FrontendError: When another registered module (or the entry
+                file's own directory layout) mangles to the same
+                flattened prefix, e.g. ``a__b`` beside ``a/b.py``.
+        """
+        mangled = modname.replace(".", MODULE_PREFIX_SEP)
+        for other in self._trees:
+            if other != modname and other.replace(".", MODULE_PREFIX_SEP) == mangled:
+                raise _unsupported(
+                    f"import statement: duplicate module {modname!r} "
+                    f"(collides with {other!r} after flattening)"
+                )
 
     def expand_module(self, modname: str) -> list[ast.stmt]:
         """Inline one module's statements, once per compilation.
@@ -2024,15 +2117,19 @@ class _ImportJob:
     def prefix(self, modname: str) -> str:
         """Flattening prefix for a module's top-level names.
 
+        Dots become the separator, so ``a.b`` flattens with ``a__b__``
+        (a plain ``a__b`` module colliding with it is refused at load).
+
         Args:
             modname: Module whose names are being flattened.
 
         Returns:
-            ``""`` for the entry module, else ``"<mod>__"``.
+            ``""`` for the entry module, else ``"<mod>__"`` with dots
+            expanded to ``__``.
         """
         if modname == ENTRY_MODULE:
             return ""
-        return modname + MODULE_PREFIX_SEP
+        return modname.replace(".", MODULE_PREFIX_SEP) + MODULE_PREFIX_SEP
 
     def main_name(self, modname: str) -> str:
         """Compile-time ``__name__`` value for a module.
@@ -2102,6 +2199,21 @@ class _ImportJob:
             The importing file's basename.
         """
         return self._labels[modname]
+
+    def base_dir(self) -> str:
+        """Directory absolute imports resolve against.
+
+        Absolute imports (``import m``, ``import a.b``, ``from m import
+        f``) resolve against the entry file's directory, matching the
+        CPython oracle's script-directory rule; a helper in a
+        subdirectory importing ``a.b`` looks beside the entry, not
+        beside itself. Relative imports still walk up from the
+        importing file's own directory.
+
+        Returns:
+            The entry file's directory.
+        """
+        return self._entry_dir
 
     def submodule(self, modname: str, attr: str) -> str | None:
         """Resolve a submodule imported by another module.
@@ -2214,11 +2326,14 @@ class _ImportScope:
         return [self.transform_stmt(stmt)]
 
     def do_import(self, stmt: ast.Import) -> list[ast.stmt]:
-        """Inline ``import m [as n]`` at the import point.
+        """Inline ``import m [as n]`` (or ``import a.b [as n]``) at the import point.
 
         The first import of a module emits its statements; later imports
         of the same module only record the alias (CPython's module
-        cache). The statement itself emits nothing: module names are
+        cache). A dotted ``import a.b`` without ``as`` binds the top
+        component (``a``, like CPython) so chained ``a.b.attr`` reads
+        resolve to the leaf; with ``as`` the local binds the leaf
+        directly. The statement itself emits nothing: module names are
         not runtime values. Inside a function body the module statements
         inline at that point like any other statements (defs would nest
         and refuse as nested ``def``; later ``m.attr`` reads are
@@ -2231,21 +2346,29 @@ class _ImportScope:
             Inlined helper statements, possibly empty.
 
         Raises:
-            FrontendError: On dotted, missing, circular,
+            FrontendError: On dotted locals, missing, circular,
                 or colliding imports.
         """
         out: list[ast.stmt] = []
         for alias in stmt.names:
             modname = alias.name
-            local = alias.asname or alias.name
-            if "." in modname or "." in local:
-                raise _unsupported(f"import statement: dotted import {alias.name!r} (plain module names only)")
+            if alias.asname is not None:
+                if "." in alias.asname:
+                    raise _unsupported(f"import statement: dotted import {alias.name!r} (plain module names only)")
+                local = alias.asname
+            else:
+                local = modname.split(".")[0]
             if self.job.on_stack(modname):
                 raise _unsupported(f"import statement: circular import ({self.job.cycle_chain(modname)})")
-            self.job.load_module(modname, self.job.importer_dir(self.modname), self.job.importer_label(self.modname))
+            self.job.load_module(modname, self.job.base_dir(), self.job.importer_label(self.modname))
             self.func_alias.pop(local, None)
             self.class_alias.pop(local, None)
-            self.mod_alias[local] = modname
+            if alias.asname is not None:
+                self.mod_alias[local] = modname
+            elif "." in modname:
+                self.mod_alias[local] = local
+            else:
+                self.mod_alias[local] = modname
             if not self.job.is_done(modname):
                 out.extend(self.job.expand_module(modname))
         return out
@@ -2276,9 +2399,9 @@ class _ImportScope:
             assignment per imported variable.
 
         Raises:
-            FrontendError: On above-top-level (level 3+),
-                dotted, star, missing, circular, or unknown-name
-                imports.
+            FrontendError: On above-top-level (level 3+), dotted parts
+                after relative dots, star, missing, circular, or
+                unknown-name imports.
         """
         level = stmt.level
         if level > MAX_RELATIVE_LEVEL:
@@ -2289,12 +2412,10 @@ class _ImportScope:
         if level == 0:
             if stmt.module is None:
                 raise _unsupported("import statement: relative import (plain module names only)")
-            if "." in stmt.module:
-                raise _unsupported(f"import statement: dotted import {stmt.module!r} (plain module names only)")
-            base_dir = self.job.importer_dir(self.modname)
+            base_dir = self.job.base_dir()
             return self._do_from_names(stmt, stmt.module, base_dir, stmt.module)
         if stmt.module is not None and "." in stmt.module:
-            raise _unsupported(f"import statement: dotted import {stmt.module!r} (plain module names only)")
+            raise _unsupported(f"import statement: dotted import {stmt.module!r} after relative dots (absolute dotted imports only)")
         base_dir = _relative_base(self.job.importer_dir(self.modname), level)
         if stmt.module is None:
             return self._do_from_submodules(stmt, base_dir, level)
@@ -2304,10 +2425,17 @@ class _ImportScope:
     def _do_from_names(self, stmt: ast.ImportFrom, modname: str, base_dir: str, display: str) -> list[ast.stmt]:
         """Inline ``from <mod> import f [as g]`` once the module is known.
 
+        A name that is neither a value of ``mod`` nor an inner-import
+        alias falls back to a submodule file (``from a import b`` loads
+        ``a/b.py`` when ``b`` is not defined by ``a``; a missing ``a.py``
+        beside an ``a/`` directory is an empty package, so only
+        submodule files provide names). The submodule binds as a module
+        alias (``b.attr`` access, no copy), like a plain import.
+
         Args:
             stmt: The ``ImportFrom`` node with the names to bind.
-            modname: Plain resolved module name (no dots).
-            base_dir: Directory resolving ``modname`` to ``modname.py``.
+            modname: Canonical resolved module name (dots allowed).
+            base_dir: Directory resolving ``modname`` to its file.
             display: Module spelling for refusal messages (with leading
                 dots for relative imports, so the messages name the
                 feature exactly like the absolute ones).
@@ -2331,7 +2459,13 @@ class _ImportScope:
         for alias in stmt.names:
             if alias.name == "*":
                 raise _unsupported(f"import statement: from {display!r} import * (explicit names only)")
-            if alias.name not in defined and self.job.submodule(modname, alias.name) is None:
+            leaf = modname + "." + alias.name
+            fallback = (
+                self.job.submodule(modname, alias.name) is None
+                and alias.name not in defined
+                and self.job.resolvable(base_dir, leaf)
+            )
+            if alias.name not in defined and self.job.submodule(modname, alias.name) is None and not fallback:
                 raise _unsupported(
                     f"import statement: unknown name {alias.name!r} in from {display!r} import "
                     f"(no such def, class, or assignment in {modname + MODULE_SUFFIX})"
@@ -2369,6 +2503,16 @@ class _ImportScope:
             else:
                 sub = self.job.submodule(modname, alias.name)
                 if sub is None:
+                    if fallback:
+                        if self.job.on_stack(leaf):
+                            raise _unsupported(f"import statement: circular import ({self.job.cycle_chain(leaf)})")
+                        self.job.load_module(leaf, base_dir, self.job.importer_label(self.modname))
+                        self.func_alias.pop(local, None)
+                        self.class_alias.pop(local, None)
+                        self.mod_alias[local] = leaf
+                        if not self.job.is_done(leaf):
+                            out.extend(self.job.expand_module(leaf))
+                        continue
                     raise _unsupported(
                         f"import statement: unknown name {alias.name!r} in from {display!r} import "
                         f"(no such def, class, or assignment in {modname + MODULE_SUFFIX})"
@@ -2811,30 +2955,75 @@ class _ImportScope:
         return node
 
     def transform_attribute(self, node: ast.Attribute) -> ast.expr:
-        """Rewrite ``mod.attr`` on a known module alias to a flat name.
+        """Rewrite ``mod.attr`` (or ``a.b.attr``) on known module aliases.
+
+        The full dotted chain resolves right-to-left: the longest
+        loaded-module suffix wins, so ``a.b.X`` with leaf ``a.b`` in
+        the job reads ``a__b__X``. A chain spelling a loaded module
+        with nothing after it is a bare module reference (refused like
+        any other module-as-value). A submodule reached only through
+        another module's inner import keeps the old refusal (import it
+        directly). Anything else on a loaded leaf returns the flat
+        name and lets validation refuse unknown names.
 
         Args:
             node: The ``Attribute`` node to rewrite.
 
         Returns:
-            A ``Name`` for the prefixed module member when the base is a
-            module alias, else the attribute with its value rewritten.
+            A ``Name`` for the prefixed module member when the base
+            chain starts at a module alias, else the attribute with its
+            value rewritten.
         """
-        if isinstance(node.value, ast.Name) and node.value.id in self.mod_alias:
-            if not isinstance(node.ctx, ast.Load):
-                return node
-            real = self.mod_alias[node.value.id]
-            sub = self.job.submodule(real, node.attr)
-            if sub is not None and node.attr not in self.job.defined(real):
-                raise _unsupported(
-                    f"import statement: chained module attribute {node.value.id}.{node.attr} "
-                    f"(import {sub!r} directly)"
-                )
-            flat = ast.Name(id=self.job.prefix(real) + node.attr, ctx=ast.Load())
-            ast.copy_location(flat, node)
-            return flat
+        if not isinstance(node.ctx, ast.Load):
+            return node
+        base, attrs = _flatten_attr_chain(node)
+        if base is not None and base in self.mod_alias:
+            return self._resolve_module_attr(node, base, attrs)
         node.value = self.transform_expr(node.value)
         return node
+
+    def _resolve_module_attr(self, node: ast.Attribute, base: str, attrs: list[str]) -> ast.expr:
+        """Resolve one module-attribute chain to its flattened name.
+
+        Args:
+            node: The original ``Attribute`` node (for locations and
+                the written spelling in refusals).
+            base: Base name as written (a known module alias).
+            attrs: Attribute steps as written, innermost last.
+
+        Returns:
+            The flattened ``Name`` for the leaf member.
+
+        Raises:
+            FrontendError: On bare module references or chained
+                inner-import submodules.
+        """
+        real_base = self.mod_alias[base]
+        written = base + "." + ".".join(attrs)
+        full = real_base + "." + ".".join(attrs)
+        if full in self.job._trees:
+            raise _unsupported(
+                f"bare module name {written!r} (modules are not values: use mod.attr or from-imported names)"
+            )
+        if len(attrs) == 1:
+            leaf = real_base
+        else:
+            leaf = real_base + "." + ".".join(attrs[:-1])
+        last = attrs[-1]
+        if leaf in self.job._trees:
+            if last in self.job.defined(leaf):
+                flat = ast.Name(id=self.job.prefix(leaf) + last, ctx=ast.Load())
+                ast.copy_location(flat, node)
+                return flat
+            sub = self.job.submodule(leaf, last)
+            if sub is not None:
+                raise _unsupported(
+                    f"import statement: chained module attribute {written} "
+                    f"(import {sub!r} directly)"
+                )
+        flat = ast.Name(id=self.job.prefix(leaf) + last, ctx=ast.Load())
+        ast.copy_location(flat, node)
+        return flat
 
     def transform_comp(self, node: ast.ListComp | ast.SetComp) -> ast.expr:
         """Rewrite one list/set comprehension (targets share the scope).

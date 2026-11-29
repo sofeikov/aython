@@ -6341,13 +6341,19 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     add rbx, 32  # rbx = cursor past the module
     mov rdi, r14  # rdi = module leaf to collect
     call .Ptmp_push  # stash it as the first FROM child
-    cmp qword ptr [rbx], 4  # OP kind (a dotted module)?
+    test r10d, r10d  # relative import?
+    jnz .Pf_reldot  # yes: dotted parts after dots stay refused
+    call .Pial_dot  # extend across adjacent dotted parts (absolute only)
+    jmp .Pf_keyword  # the "import" keyword must follow
+.Pf_reldot:  # a possible dot where the module goes, on a relative import
+    cmp qword ptr [rbx], 4  # OP kind?
     jne .Pf_keyword  # no: the "import" keyword must follow
     cmp qword ptr [rbx + 16], 1  # single-byte operator?
     jne .Pf_keyword  # no: the "import" keyword must follow
     mov rax, [rbx + 24]  # rax = operator text pointer
     cmp byte ptr [rax], 0x2e  # "." dot?
-    je .Pial_unsup  # yes: dotted modules are refused
+    je .Pial_unsup  # yes: dotted parts after relative dots are refused
+    jmp .Pf_keyword  # otherwise: the keyword check reports the junk
 .Pf_keyword:  # "import" keyword at rbx
     cmp qword ptr [rbx], 1  # NAME kind?
     jne .Pial_bad  # no: junk where "import" goes
@@ -6359,12 +6365,53 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     jz .Pial_bad  # no: junk where "import" goes
     add rbx, 32  # rbx = cursor past "import"
     jmp .Pial_loop  # parse the alias list
-.Pial_loop:  # one alias at rbx: a NAME, maybe "as NAME"
+.Pial_dot:  # extend the NAME leaf in r14 across adjacent ".NAME" parts
+    # Absolute dotted modules (``import a.b``, ``from a.b import x``)
+    # spell one ``(name a.b)`` leaf: the tokens are adjacent in the
+    # file image (``a`` at P, ``.`` at P+len, ``b`` right after), so
+    # the leaf length grows to span them, exactly like floats
+    # reassemble from adjacent INT/OP/NAME tokens. Spaced dots stay
+    # refused; from-alias dots never reach here (a syntax error).
+    # rbx advances past every dotted part; r10/r13/r14/r15 survive.
+    cmp qword ptr [rbx], 4  # OP kind?
+    jne .Pial_dot_out  # no: no dotted parts follow
+    cmp qword ptr [rbx + 16], 1  # single-byte operator?
+    jne .Pial_dot_out  # no: no dotted parts follow
+    mov rax, [rbx + 24]  # rax = operator text pointer
+    cmp byte ptr [rax], 0x2e  # "." dot?
+    jne .Pial_dot_out  # no: no dotted parts follow
+    mov rcx, [r14 + 24]  # rcx = leaf text pointer
+    add rcx, [r14 + 32]  # rcx = leaf text end
+    cmp rax, rcx  # dot adjacent to the leaf text?
+    jne .Pial_dot_unsup  # no: spaced dots stay refused
+    cmp qword ptr [rbx + 32], 1  # NAME kind after the dot?
+    jne .Pial_dot_unsup  # no: junk where the dotted part goes
+    mov rcx, [rbx + 32 + 24]  # rcx = next name text pointer
+    mov rdx, rax  # rdx = dot pointer
+    inc rdx  # rdx = expected next name start
+    cmp rcx, rdx  # name adjacent to the dot?
+    jne .Pial_dot_unsup  # no: spaced dots stay refused
+    add rdx, [rbx + 32 + 16]  # rdx = next name end
+    mov rax, [r14 + 24]  # rax = leaf text pointer
+    sub rdx, rax  # rdx = combined "a.b" length
+    mov [r14 + 32], rdx  # leaf length spans the dotted parts
+    add rbx, 64  # rbx = cursor past "." and the name
+    jmp .Pial_dot  # another dotted part may follow
+.Pial_dot_out:  # no (more) dotted parts at rbx
+    ret  # back to the import loop with the extended leaf
+.Pial_dot_unsup:  # spaced dots (or junk after a dot) inside .Pial_dot
+    add rsp, 8  # drop this routine's return address: the refusal below
+    jmp .Pial_unsup  # never returns, so the caller is not resumed
+.Pial_loop:  # one alias at rbx: a NAME, maybe dotted, maybe "as NAME"
     cmp qword ptr [rbx], 1  # NAME kind?
     jne .Pial_noname  # no: dot, star, or junk
     call .Pi_name  # rax = NAME leaf (rbx survives)
     mov r14, rax  # r14 keeps the alias leaf
     add rbx, 32  # rbx = cursor past the name
+    test r15d, r15d  # from-import mode?
+    jnz .Pial_noaliasdot  # yes: dotted aliases stay refused (a syntax error anyway)
+    call .Pial_dot  # extend across adjacent dotted parts (plain import only)
+.Pial_noaliasdot:  # alias leaf complete in r14
     cmp qword ptr [rbx], 1  # NAME kind (maybe "as")?
     jne .Pial_push  # no: a bare alias
     mov rdi, rbx  # rdi = candidate token

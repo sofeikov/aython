@@ -1,3 +1,3 @@
 # mvp: reject:dotted import
-import a.b
+from .a.b import x
 print(1)
