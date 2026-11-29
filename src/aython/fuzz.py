@@ -3,7 +3,7 @@
 Generates straight-line-plus-branches programs (assign, int/float
 arithmetic with promotion, lists, tuples, ``print``/``len``/``append``,
 str/dict/set methods, everyday builtins, comprehensions, ``in``/``is``,
-``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``,
+chained comparisons, ``read_file``/``argv``/``exit``, ``if``, bounded ``while``/``for``,
 non-recursive user functions, and class hierarchies with constant
 values (single-inheritance pairs, or two-base subclasses exercising
 C3 MRO value/``__init__`` resolution)), builds each with the judge pipeline, and
@@ -400,7 +400,10 @@ class Fuzzer:
 
         With a small probability two tests are joined with ``and`` or
         ``or`` to exercise short-circuiting; operands are pure (no
-        calls, no mutation), so skipping one is unobservable.
+        calls, no mutation), so skipping one is unobservable. With a
+        smaller probability the test is a chained comparison instead
+        (two or three legs, mixed operators), which ands the pairwise
+        legs with single evaluation of each middle operand.
 
         Args:
             env: Names available for operands.
@@ -408,11 +411,79 @@ class Fuzzer:
         Returns:
             Source text of a boolean-valued test.
         """
+        if self.rng.random() < 0.20:
+            chain = self._chain_test(env)
+            if chain is not None:
+                test = chain
+                if self.rng.random() < 0.25:
+                    other = self._cmp_atom(env)
+                    return f"({test} {self.rng.choice(['and', 'or'])} {other})"
+                return test
         test = self._cmp_atom(env)
         if self.rng.random() < 0.25:
             other = self._cmp_atom(env)
             return f"({test} {self.rng.choice(['and', 'or'])} {other})"
         return test
+
+    def _chain_test(self, env: Env) -> str | None:
+        """Render one chained comparison with two or three legs.
+
+        Families mirror the sound single-leg probes: int or float
+        ordering/equality chains, an ``in`` probe anchored with
+        ``==``/``!=`` against a bool, and an ``is`` probe anchored the
+        same way. A call through a tracked function sometimes sits in
+        the middle of an equality chain so call operands (which the
+        chain parking must evaluate exactly once) get coverage; every
+        leg stays individually sound, so the chain can only pass or
+        both-abort, never mismatch.
+
+        Args:
+            env: Names available for operands.
+
+        Returns:
+            Source text of a chained comparison, or None when no pool
+            qualifies.
+        """
+        r = self.rng
+        nlegs = 2 if r.random() < 0.7 else 3
+        roll = r.random()
+        if (env.ints or env.floats) and roll < 0.45:
+            if env.floats and (not env.ints or r.random() < 0.5):
+                pool: list[str] = list(env.floats) + list(FLOAT_LITERALS)
+            else:
+                pool = list(env.ints) + [str(r.randint(INT_LO, INT_HI))]
+            ops = ["<", "<=", "==", "!=", ">", ">="]
+            operands = [r.choice(pool) for _ in range(nlegs + 1)]
+            if env.funcs and r.random() < 0.3:
+                fname = r.choice(sorted(env.funcs))
+                call = self.flex_call(env, fname, env.funcs[fname])
+                operands[1] = call
+                ops_pick = ["==", "=="]
+                if nlegs == 3:
+                    ops_pick.append(r.choice(ops))
+            else:
+                ops_pick = [r.choice(ops) for _ in range(nlegs)]
+            text = operands[0]
+            for i in range(nlegs):
+                text += f" {ops_pick[i]} {operands[i + 1]}"
+            return text
+        if roll < 0.65:
+            probe = self.in_probe(env)
+            if probe is None:
+                return None
+            end = r.choice(["True", "False"])
+            op = r.choice(["==", "!="])
+            if nlegs == 3:
+                return f"True == {probe} {op} {end}"
+            return f"{probe} {op} {end}"
+        probe = self.is_probe(env)
+        if probe is None:
+            return None
+        end = r.choice(["True", "False", "None"])
+        op = r.choice(["==", "!="])
+        if nlegs == 3:
+            return f"True == {probe} {op} {end}"
+        return f"{probe} {op} {end}"
 
     def _cmp_atom(self, env: Env) -> str:
         """Render one comparison or truthiness probe for ``cmp_test``.

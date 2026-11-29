@@ -820,6 +820,8 @@ s_boolop:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(boolop"  # boolop head
 s_cmp:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(cmp"  # cmp head
+s_cmpchain:  # sexp heads and spellings, NUL-terminated for .Pemit_c
+    .asciz "(cmp-chain"  # chained-comparison head
 s_call:  # sexp heads and spellings, NUL-terminated for .Pemit_c
     .asciz "(call"  # call head
 s_attr:  # sexp heads and spellings, NUL-terminated for .Pemit_c
@@ -973,7 +975,8 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 # ===== slice 3: recursive-descent parser plus canonical sexp printer =====
 .text  # back to executable code (the .bss block above is data)
 # Node layout (bump-allocated in the arena, 8-byte aligned):
-# +0  tag  : u64 node kind (1 BLOCK .. 52 PASS, see .Pparse dispatch)# +8  info : u64 high 32 = aux (op id, or text length for leaves),
+# +0  tag  : u64 node kind (1 BLOCK .. 53 CMPCHAIN, see .Pprint dispatch)
+# +8  info : u64 high 32 = aux (op id, or text length for leaves),
 #            low 32 = source line of the leading token
 # +16 nch  : u64 child count
 # +24 ch[] : u64 child pointers (nch entries); leaves carry text
@@ -981,14 +984,18 @@ tmp_stack:  # scratch node pointers, LIFO with marks
 #            an absent part (slice `_`, bare-except `*`). CLASS carries
 #            two children (name, body), three with one base (name,
 #            base, body), or four-plus with N bases (name, base...,
-#            body: each base a NAME leaf or a nested ATTR).
+#            body: each base a NAME leaf or a nested ATTR). CMPCHAIN
+#            carries nch operands as children plus its nch-1 op ids as
+#            raw qwords right after the children (reserved by asking
+#            .Palloc for 2*nch-1 slots, then narrowing nch back).
 # Parser functions take the token cursor in rdi and the array end in
 # r12 (threaded through every call, never reloaded), return the node
 # in rax (0 = refused, rdx = offending token) and the new cursor in
 # rdx. Refusals set err_ptr/err_len, then return 0 up the chain.
 # Aux op ids: binop 1+ 2- 3* 4/ 5// 6% 7| 8^ 9& 10** 11<< 12>>;
 # unary 1- 2not 3~; boolop 1and
-# 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; aug 1+= 2-= 3*= 4**= 5/= 6//= 7%= 8|= 9^= 10&= 11<<= 12>>=.
+# 2or; cmp 1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in; cmpchain aux is
+# the op count (children are the operands, op ids trail them); aug 1+= 2-= 3*= 4**= 5/= 6//= 7%= 8|= 9^= 10&= 11<<= 12>>=.
 # from: aux is the leading-dot count (0 for absolute imports, 1 for
 # "from .", 2 for "from .."); a missing module ("from . import m")
 # spells an empty NAME leaf, so the module slot stays in place.
@@ -2111,11 +2118,11 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     xor eax, eax  # rax = 0 means none
     xor edx, edx  # rdx = 0 advance
     ret  # back to the classifier user
-.Pcmp:  # parse a single comparison at rdi
+.Pcmp:  # parse a comparison (single or chained) at rdi
     push rbp  # save rbp for the frame chain
     mov rbp, rsp  # rbp marks this frame
     push rbx  # rbx keeps the cursor
-    push r13  # r13d keeps the operator id
+    push r13  # r13d keeps the operator id (single) or the op count (chain)
     push r14  # r14 keeps the left node
     push r15  # r15 keeps the right node
     call .Pbor  # rax = left, rdx = cursor past it
@@ -2143,9 +2150,13 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     mov r15, rax  # r15 = right node
     mov rbx, rdx  # rbx = cursor after the right side
     mov rdi, rbx  # rdi = candidate second operator
-    call .Pcmp_op  # rax = op id of a chained comparison
+    call .Pcmp_op  # rax = id of the candidate second operator
     cmp rax, 0  # another comparison?
-    jne .Pcmp_unsup  # yes: chained comparisons are refused
+    je .Pcmp_build  # no: the single comparison below
+    cmp rax, -1  # bad token where an operator belongs?
+    je .Pcmp_unsup  # yes: refuse like before (CPython rejects it too)
+    jmp .Pcmp_chain  # otherwise: a genuine second operator, chain mode
+.Pcmp_build:  # one operator: the CMP node, unchanged from before
     mov esi, [r14 + 8]  # esi = left line (low half of info)
     mov rdi, 23  # rdi = tag CMP
     mov edx, r13d  # rdx = aux operator id
@@ -2196,7 +2207,99 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     pop rbx  # restore rbx
     pop rbp  # restore rbp
     jmp .Pfail_bad  # refuse with "bad token"
-.Pcmp_unsup:  # a chained comparison at rbx
+.Pcmp_chain:  # rax = second op id, rdx = its advance: a genuine chain
+    add rbx, rdx  # consume the second operator (advance still in rdx)
+    push r13  # stash the first op id (below the second)
+    push rax  # stash the second op id on top
+    call .Ptmp_mark  # rax = temp-stack mark (leaf: regs survive)
+    mov rdx, rax  # rdx = mark (the op advance is consumed already)
+    mov rdi, r14  # rdi = left operand
+    call .Ptmp_push  # park it (leaf: regs survive)
+    mov rdi, r15  # rdi = right operand (still the node: r15 is dead after)
+    call .Ptmp_push  # park it
+    mov r15, rdx  # r15 = mark from here on
+    mov r13d, 2  # r13d = op count so far
+    mov rdi, rbx  # rdi = cursor for the third operand
+    call .Pbor  # rax = node, rdx = cursor past it
+    test rax, rax  # operand refused?
+    jz .Pcmp_chain_fail  # yes: unwind with 0
+    mov rdi, rax  # rdi = new operand
+    call .Ptmp_push  # park it
+    mov rbx, rdx  # rbx = cursor after the operand
+    jmp .Pcmp_chain_loop  # look for a third operator
+.Pcmp_chain_loop:  # one more leg at rbx
+    mov rdi, rbx  # rdi = candidate operator
+    call .Pcmp_op  # rax = op id (0 none, -1 bad), rdx = advance
+    cmp rax, 0  # another comparison?
+    je .Pcmp_chain_build  # no: every leg parsed, build the node
+    cmp rax, -1  # bad token where an operator belongs?
+    je .Pcmp_chain_unsup  # yes: refuse (CPython rejects it too)
+    push rax  # stash the op id (top of the op stack)
+    inc r13d  # one more leg
+    add rbx, rdx  # consume the operator
+    mov rdi, rbx  # rdi = cursor for the next operand
+    call .Pbor  # rax = node, rdx = cursor past it
+    test rax, rax  # operand refused?
+    jz .Pcmp_chain_fail  # yes: unwind with 0
+    mov rdi, rax  # rdi = new operand
+    call .Ptmp_push  # park it
+    mov rbx, rdx  # rbx = cursor after the operand
+    jmp .Pcmp_chain_loop  # look for the next operator
+.Pcmp_chain_build:  # every leg parsed: r13d = op count, rbx = end cursor
+    push rbx  # stash the return cursor (fill reads ops below it)
+    mov esi, [r14 + 8]  # esi = left line for the node info
+    mov rdi, 53  # rdi = tag CMPCHAIN
+    mov edx, r13d  # rdx = aux op count
+    lea rcx, [r13*2 + 1]  # rcx = (k+1) operands + k op-id slots
+    call .Palloc  # rax = node (spares rbx/r12-r15, like every call site)
+    mov rbx, rax  # rbx = node
+    lea rax, [r13 + 1]  # rax = operand count
+    mov [rbx + 16], rax  # narrow the child count to the operands
+    xor r14d, r14d  # r14 = operand fill index (left line consumed)
+.Pcmp_chain_fill:  # copy one operand per pass
+    cmp r14, [rbx + 16]  # index past the operands?
+    jae .Pcmp_chain_ops  # no: every operand stored
+    mov rdi, r15  # rdi = temp-stack mark
+    mov rsi, r14  # rsi = index
+    call .Ptmp_get  # rax = operand (leaf: regs survive)
+    mov [rbx + 24 + r14*8], rax  # child[index] = operand
+    inc r14  # next slot
+    jmp .Pcmp_chain_fill  # fill it
+.Pcmp_chain_ops:  # copy the k op ids after the children
+    mov r14d, 1  # r14 = 1-based op number (op j sits at [rsp+8+8*(k-j)])
+.Pcmp_chain_opcopy:  # copy one op id per pass
+    cmp r14, r13  # number past the op count?
+    ja .Pcmp_chain_done  # no: every op id stored
+    mov rax, r13  # rax = op count
+    sub rax, r14  # rax = k-j
+    mov rax, [rsp + rax*8 + 8]  # rax = op id (past the stashed cursor)
+    lea rcx, [r13 + r14]  # rcx = (k+1) + (j-1): the slot past the children
+    mov [rbx + rcx*8 + 24], rax  # stash the raw op id
+    inc r14  # next op
+    jmp .Pcmp_chain_opcopy  # copy it
+.Pcmp_chain_done:  # every child and op id stored
+    mov rdi, r15  # rdi = temp-stack mark
+    call .Ptmp_reset  # forget the parked operands
+    mov rdx, [rsp]  # rdx = return cursor
+    lea rsp, [rsp + r13*8 + 8]  # drop the cursor and the k op ids
+    mov rax, rbx  # rax = CMPCHAIN node
+    pop r15  # restore r15
+    pop r14  # restore r14
+    pop r13  # restore r13
+    pop rbx  # restore rbx
+    pop rbp  # restore rbp
+    ret  # back to the caller with the chain node
+.Pcmp_chain_fail:  # an operand refused: rax = 0, rdx = offending token
+    mov rdi, r15  # rdi = temp-stack mark
+    call .Ptmp_reset  # forget the parked operands
+    lea rsp, [rsp + r13*8]  # drop the op ids
+    jmp .Pcmp_fail  # unwind with 0 (rdx untouched)
+.Pcmp_chain_unsup:  # a bad operator past the second: refuse unsupported
+    mov rdi, r15  # rdi = temp-stack mark
+    call .Ptmp_reset  # forget the parked operands
+    lea rsp, [rsp + r13*8]  # drop the op ids
+    jmp .Pcmp_unsup  # refuse with "unsupported" (rbx still the token)
+.Pcmp_unsup:  # a bad second operator at rbx
     mov rdx, rbx  # rdx = offending token
     pop r15  # restore r15
     pop r14  # restore r14
@@ -7900,7 +8003,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     je .Ppr_else  # yes: a try-else arm
     cmp rax, 52  # PASS tag?
     je .Ppr_pass  # yes: a bare pass statement
-    ud2  # unreachable: the parser only builds tags 1..52
+    cmp rax, 53  # CMPCHAIN tag?
+    je .Ppr_cmpchain  # yes: a chained comparison
+    ud2  # unreachable: the parser only builds tags 1..53
 .Ppr_name:  # a NAME leaf: "(name TEXT)"
     lea rsi, [rip + s_name]  # "(name " with the trailing space
     call .Pemit_c  # write the head
@@ -8509,6 +8614,9 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Pemit_c  # write the head
     mov rax, [rbx + 8]  # rax = info word
     shr rax, 32  # rax = aux id (1< 2<= 3== 4!= 5> 6>= 7is 8is-not 9in 10not-in)
+    call .Ppr_cmp_op  # spell " <op>" (shares the chain path below)
+    jmp .Ppr_cmp_kids  # share the children path
+.Ppr_cmp_op:  # spell " <op>" for the aux id in rax: no frame of its own
     cmp rax, 6  # above ">="?
     ja .Ppr_cmp_word  # yes: a word operator (is/is-not/in/not-in)
     cmp rax, 3  # "=="?
@@ -8527,37 +8635,37 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_eq]  # "==" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cne:  # spell " !="
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_ne]  # "!=" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_clt:  # spell " <"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_lt]  # "<" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cle:  # spell " <="
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_le]  # "<=" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cgt:  # spell " >"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_gt]  # ">" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cge:  # spell " >="
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_ge]  # ">=" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cmp_word:  # a word operator: is/is-not/in/not-in
     cmp rax, 7  # "is"?
     je .Ppr_cis  # yes: spell " is"
@@ -8571,29 +8679,51 @@ tmp_stack:  # scratch node pointers, LIFO with marks
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_is]  # "is" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cisnot:  # spell " is-not"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_isnot]  # "is-not" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cin:  # spell " in"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_in]  # "in" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cnotin:  # spell " not-in"
     lea rsi, [rip + s_space]  # " " separator
     call .Pemit_c  # write the separator
     lea rsi, [rip + s_notin]  # "not-in" spelling
     call .Pemit_c  # write it
-    jmp .Ppr_cmp_kids  # share the children path
+    ret  # back to the operator user
 .Ppr_cmp_kids:  # left and right follow the operator
     xor r13d, r13d  # r13 = first child index
     mov r14, [rbx + 16]  # r14 = child count
     call .Ppr_kids  # print " <child>" for each child
+    lea rsi, [rip + s_close]  # ")" closer
+    call .Pemit_c  # write the closer
+    jmp .Pprint_out  # done with this node
+.Ppr_cmpchain:  # "(cmp-chain OP... OPERAND...)"
+    lea rsi, [rip + s_cmpchain]  # "(cmp-chain" head
+    call .Pemit_c  # write the head
+    mov rax, [rbx + 8]  # rax = info word
+    shr rax, 32  # rax = aux op count
+    mov r15, rax  # r15 = op count (frame-saved across .Pemit_c)
+    mov r14, [rbx + 16]  # r14 = operand count (frame-saved)
+    xor r13d, r13d  # r13 = op index
+.Ppr_cc_op:  # spell one operator per pass
+    cmp r13, r15  # index past the op count?
+    jae .Ppr_cc_kids  # no: every operator spelled
+    lea rax, [r14 + r13]  # rax = operands + index: the op slot
+    mov rax, [rbx + rax*8 + 24]  # rax = raw op id trailing the children
+    call .Ppr_cmp_op  # spell " <op>" (frame regs survive the call)
+    inc r13  # next operator
+    jmp .Ppr_cc_op  # spell it
+.Ppr_cc_kids:  # the operands follow the operators
+    xor r13d, r13d  # r13 = first child index
+    call .Ppr_kids  # print " <child>" for each of the r14 children
     lea rsi, [rip + s_close]  # ")" closer
     call .Pemit_c  # write the closer
     jmp .Pprint_out  # done with this node

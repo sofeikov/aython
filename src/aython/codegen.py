@@ -34,6 +34,10 @@ SPARE_SLOTS = 8
 
 # Slots reserved at the emitter's own level before recursing deeper.
 OWN_BINOP = 3
+# A chained comparison parks the left operand, the current right
+# operand, and the latest leg's immortal bool while each operand
+# expression evaluates deeper (same three-slot discipline as BINOP).
+OWN_CMP_CHAIN = 3
 # The minimum boxed integer. ``-(2 ** 63)`` and ``-9223372036854775808``
 # both denote it; negating the magnitude would overflow, so the emitter
 # boxes it directly (mirrors the frontend's ``ABS_LITERAL_MAX`` rule).
@@ -3613,16 +3617,20 @@ def _emit_compare(node: ast.Compare, frame: Frame, depth: int) -> list[str]:
     (via ``seq_compare``), aborting ``TypeError`` otherwise. Identity
     (``is``/``is not``) compares pointers; membership (``in``/``not in``)
     scans lists/tuples, substrings strings, hashes dict keys, and walks
-    ranges arithmetically.
+    ranges arithmetically. Chains of two or more operators lower
+    through :func:`_emit_compare_chain`.
 
     Args:
-        node: Validated single-operator comparison.
+        node: Validated comparison (single-operator, or a chain
+            delegating to :func:`_emit_compare_chain`).
         frame: Frame layout for slots and temps.
         depth: Temp base for operand spills.
 
     Returns:
         Assembly lines leaving the owned bool result in rax.
     """
+    if len(node.ops) != 1:
+        return _emit_compare_chain(node, frame, depth)
     helper = _CMP_IMM_HELPERS.get(type(node.ops[0]))
     right = node.comparators[0]
     if (
@@ -3634,6 +3642,86 @@ def _emit_compare(node: ast.Compare, frame: Frame, depth: int) -> list[str]:
         return _emit_compare_imm(helper, node.left.id, right.value, frame)
     helper = _CMP_HELPERS[type(node.ops[0])]
     return _emit_binary(helper, node.left, node.comparators[0], frame, depth)
+
+
+def _emit_compare_chain(node: ast.Compare, frame: Frame, depth: int) -> list[str]:
+    """Emit ``a < b < c ...`` with single evaluation and short-circuiting.
+
+    CPython evaluates the operands left to right, each exactly once,
+    anding the pairwise legs with ``and``: ``a < b < c`` means
+    ``(a < b) and (b < c)`` with ``b`` evaluated once, and ``c`` never
+    evaluated when the first leg fails. Each leg keeps exactly the
+    single-comparison semantics (same ``obj_*`` helper, same result
+    and error kinds); the chain result is always a real bool, unlike
+    ``and``/``or`` chains which return an operand.
+
+    The left operand parks in one temp; each following operand parks
+    in a second temp while the matching helper borrows both. A failed
+    leg releases both parked operands and answers immortal ``False``;
+    a passed non-last leg releases the left operand while the right
+    one moves into the left temp with no refcount change (ownership
+    transfers); the last leg releases both and answers its own
+    verdict. Later operands are simply never emitted on the false
+    path, so they never evaluate.
+
+    Args:
+        node: Validated comparison with two or more operators.
+        frame: Frame layout for slots and temps.
+        depth: Temp base (left operand, right operand, leg verdict).
+
+    Returns:
+        Assembly lines leaving the owned bool verdict in rax.
+    """
+    nops = len(node.ops)
+    operands = [node.left, *node.comparators]
+    helpers = [_CMP_HELPERS[type(op)] for op in node.ops]
+    t_left, t_right, t_leg = _temp(frame, depth), _temp(frame, depth + 1), _temp(frame, depth + 2)
+    sub = depth + OWN_CMP_CHAIN
+    n = _next_label()
+    lines = [
+        f"# line {_line_no(node)}: <compare chain> ({nops + 1} operands, {nops} legs, middle evaluated once)"
+    ]
+    lines += _emit_expr(operands[0], frame, sub)
+    lines.append(f"mov {t_left}, rax  # park the owned left operand")
+    for i, helper in enumerate(helpers):
+        lines += _emit_expr(operands[i + 1], frame, sub)
+        lines += [
+            f"mov {t_right}, rax  # park the owned right operand",
+            f"mov rdi, {t_left}  # arg1 = left (helper borrows it)",
+            f"mov rsi, {t_right}  # arg2 = right (helper borrows it)",
+            f"call {helper}  # rax = new owned immortal bool (or aborts like the single form)",
+            f"mov {t_leg}, rax  # park the leg verdict across the cleanup calls",
+            f"mov rax, {t_leg}  # reload the verdict: the call clobbered rax AND flags",
+            f"lea rcx, {SINGLETON_FALSE}[rip]  # rcx = immortal False address",
+            f"cmp rax, rcx  # equal means this leg failed",
+            f"je .Lcmp_false_{n}  # failed: drop both operands, answer False",
+        ]
+        if i < nops - 1:
+            lines += [
+                f"mov rdi, {t_left}  # release the consumed left operand",
+                f"call {RUNTIME_DECREF}  # (the right operand survives as the next left)",
+                f"mov rax, {t_right}  # reload the surviving right operand",
+                f"mov {t_left}, rax  # it becomes the next leg's left (ownership moves, no refcount change)",
+            ]
+        else:
+            lines += [
+                f"mov rdi, {t_left}  # release the left operand",
+                f"call {RUNTIME_DECREF}  # (single-use temporaries usually freed here)",
+                f"mov rdi, {t_right}  # release the right operand",
+                f"call {RUNTIME_DECREF}  # (same)",
+                f"mov rax, {t_leg}  # rax = owned verdict of the last leg",
+                f"jmp .Lcmp_end_{n}  # done: every temporary released",
+            ]
+    lines += [
+        f".Lcmp_false_{n}:  # a leg failed: later operands never evaluated",
+        f"mov rdi, {t_left}  # release the left operand",
+        f"call {RUNTIME_DECREF}  # (dead here on every path into this label)",
+        f"mov rdi, {t_right}  # release the right operand",
+        f"call {RUNTIME_DECREF}  # (same)",
+        f"lea rax, {SINGLETON_FALSE}[rip]  # rax = immortal False (borrowed like the imm fast path)",
+        f".Lcmp_end_{n}:  # rax = owned bool verdict for our caller",
+    ]
+    return lines
 
 
 def _emit_compare_imm(helper: str, name: str, bound: int, frame: Frame) -> list[str]:
