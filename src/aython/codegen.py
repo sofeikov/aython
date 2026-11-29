@@ -339,6 +339,7 @@ EXC_KIND_IDS: dict[str, int] = {
     "MemoryError": 8,
     "RecursionError": 9,
     "FileNotFoundError": 10,
+    "NotImplementedError": 11,
 }
 
 _BINOP_HELPERS = {
@@ -2029,8 +2030,9 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
     ``except Exception``, or a tuple containing ``Exception`` matches
     everything; a tuple otherwise matches when the in-flight kind id
     equals any listed kind (``except (RuntimeError, ...)`` also matches
-    ``RecursionError``, mirroring CPython's subclass rule — the
-    only such pair among supported kinds); an empty tuple never
+    ``RecursionError`` and ``NotImplementedError``, mirroring CPython's
+    subclass rule — the only such pairs among supported kinds); an empty
+    tuple never
     matches, falling through to the miss path like CPython. With
     ``finally`` a total miss runs the finally body and re-raises the
     saved kind; without it a miss jumps to ``exc_propagate`` to keep
@@ -2119,17 +2121,21 @@ def _emit_try(node: ast.Try, frame: Frame, depth: int) -> list[str]:
                 continue
             for kind in kinds:
                 if kind == "RuntimeError":
-                    # CPython hierarchy within our kinds: RecursionError subclasses
-                    # RuntimeError, so `except RuntimeError` catches both (also
-                    # inside tuples). No other supported kind has a supported
-                    # parent (Overflow/ZeroDivision derive from ArithmeticError,
-                    # Index/Key from LookupError, and neither parent is
-                    # expressible here), so this is the only pair.
+                    # CPython hierarchy within our kinds: RecursionError and
+                    # NotImplementedError both subclass RuntimeError, so
+                    # `except RuntimeError` catches all three (also
+                    # inside tuples). No other supported kind has a
+                    # supported parent (Overflow/ZeroDivision derive from
+                    # ArithmeticError, Index/Key from LookupError, and
+                    # neither parent is expressible here), so these are
+                    # the only pairs.
                     lines += [
                         f"mov rax, [rip + {RUNTIME_EXC_KIND}]  # in-flight kind for handler {i}",
                         f"cmp rax, {EXC_KIND_IDS['RuntimeError']}  # is it RuntimeError?",
                         f"je .Ltry_h{n}_{i}  # match: run handler {i}",
                         f"cmp rax, {EXC_KIND_IDS['RecursionError']}  # ...or its subclass RecursionError?",
+                        f"je .Ltry_h{n}_{i}  # match: run handler {i}",
+                        f"cmp rax, {EXC_KIND_IDS['NotImplementedError']}  # ...or its subclass NotImplementedError?",
                         f"je .Ltry_h{n}_{i}  # match: run handler {i}",
                     ]
                 else:

@@ -45,7 +45,8 @@ single target only), ``AugAssign``
 (module level only, flattened as above), ``class`` (top-level only, any number of bases each naming a
 registered user class, the bare name ``object``, or a builtin
 exception kind (``Exception`` and the raisable kinds, plus
-``BaseException``: all erased at compile time like ``object``);
+``BaseException`` and ``EOFError``: all erased at compile time like
+``object``);
 no decorators: methods become flattened functions, instances are
 plain dicts, subclasses inherit methods and the nearest ``__init__``
 in C3 MRO order without overriding), ``If``/``elif``/``else`` with any
@@ -1602,9 +1603,9 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     bases is admitted: each a registered user class (same or imported
     module, already flattened), the bare name ``object`` (a no-op, like
     CPython's implicit ``object``), or a builtin exception kind (every
-    ``EXC_KINDS`` name plus ``BaseException``: erased at compile time
-    exactly like ``object``, so instances stay plain dicts with no new
-    heap kind). The erasure is sound because user subclasses can never
+    ``EXC_KINDS`` name plus ``BaseException`` and ``EOFError``: erased at
+    compile time exactly like ``object``, so instances stay plain dicts
+    with no new heap kind). The erasure is sound because user subclasses can never
     be raised (``raise`` admits only the supported error kinds, never a
     user class) and ``except`` matching consults only kind ids, never
     inheritance — so the builtin base changes no runtime behavior.
@@ -2089,7 +2090,7 @@ def _check_return(node: ast.Return, variables: list[str], funcs: dict[str, list[
 
 
 # Exception kinds the runtime can unwind, mirroring CPython names. Zero
-# means catch-all (bare ``except:`` or ``except Exception:``); 1..10 are
+# means catch-all (bare ``except:`` or ``except Exception:``); 1..11 are
 # the ``exc_check`` kind ids in runtime.s, in the same order.
 EXC_KINDS: dict[str, int] = {
     "Exception": 0,
@@ -2103,6 +2104,7 @@ EXC_KINDS: dict[str, int] = {
     "MemoryError": 8,
     "RecursionError": 9,
     "FileNotFoundError": 10,
+    "NotImplementedError": 11,
 }
 
 # Lexical except-handler nesting depth for bare-``raise`` validation.
@@ -2154,8 +2156,13 @@ OBJECT_BASE_NAME = "object"
 # admitting it as an erased base is harmless — like ``object`` it
 # vanishes at compile time (asyncio's ``CancelledError(BaseException)``
 # is the motivating shape) — and anything else non-user (``str``,
-# unknown names) stays refused exactly as before.
-EXC_ERASED_BASES = frozenset(EXC_KINDS) | {"BaseException"}
+# unknown names) stays refused exactly as before. ``EOFError`` is
+# likewise erased-only, never a raise/except kind: nothing in the
+# subset can raise or catch it, so a kind id would be dead weight, but
+# ``class IncompleteReadError(EOFError)`` (asyncio/exceptions.py) must
+# still register — the base vanishes and the subclass stays a plain
+# dict, exactly like ``object``.
+EXC_ERASED_BASES = frozenset(EXC_KINDS) | {"BaseException", "EOFError"}
 
 
 def _check_try(node: ast.Try, variables: list[str], funcs: dict[str, list[str]], scope: list[str] | None) -> None:
