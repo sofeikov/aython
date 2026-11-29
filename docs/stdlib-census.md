@@ -177,6 +177,18 @@ exactly like `object`) removes the last `use of unassigned name
 (decorated defs, class bodies, dunder `__init__` uses, multiple
 inheritance). Instances stay plain dicts; user subclasses still can't
 be raised and `except` never consults inheritance, so nothing behaves differently at runtime. Accepted stays 25/637 (3.9%).
+
+## 2026-11-30: plain self-imports as no-ops (+0, floor holds 25)
+
+A plain `import m` inside an imported `m.py` itself skips load/expand
+and binds only (CPython's partially-initialized-module hit, same
+execution count); `from`-self-imports stay refused as circular, as do
+longer cycles. An entry importing its own basename re-expands the
+file, matching CPython's double execution byte-for-byte (method-
+bearing classes refuse as duplicates there). Accepted stays 25/637
+(3.9%): the self-circular walls in `abc.py`, `simple.py`, and
+`subprocess.py` dissolved to missing-module walls (star self-imports
+in `compression/*` stay refused).
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
