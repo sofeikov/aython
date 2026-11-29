@@ -38,9 +38,11 @@ Sexp shapes (``_`` marks an omitted slice bound, ``*`` a bare
     (doc "<escaped>")             a bare str literal (docstring), skipped by codegen
     (pass)                        a bare pass statement (class bodies only in the frontend)
     (class <name> (block ...))    methods spell as plain (def ...) inside
-        (class <name> (base <expr>) (block ...))   single base only:
-            a Name (``B``, ``object``) or a dotted chain (``m.B`` spells
-            as nested (attr ...)); absent/``()`` spells no base child
+        (class <name> (base <expr>) (block ...))   exactly one base
+        (class <name> (bases <expr> ...) (block ...))   two or more bases:
+            each a Name (``B``, ``object``) or a dotted chain (``m.B``
+            spells as nested (attr ...)); absent/``()`` spells no base
+            child, so every pre-multi-base sexp is byte-identical
     (if <test> (block ...) (block ...))
     (while <test> (block ...))
     (for <target> <iter> (block ...))
@@ -679,17 +681,17 @@ class _Dumper:
         return f"(def {node.name} ({' '.join(params)}) {body})"
 
     def _class(self, node: ast.ClassDef, depth: int) -> str:
-        """Render a minimal class definition, with an optional base.
+        """Render a minimal class definition, with an optional base list.
 
         The sexp is syntactic: any body statement prints (methods as
         plain ``(def ...)`` nodes — the reference never renames them),
-        and only the header shape is checked here. At most one base is
-        admitted: a ``Name`` (``B``, ``object``) or a dotted ``Attribute``
-        chain (``m.B``, ``a.b.C``, spelled as nested ``(attr ...)`` like
-        any other attribute read). Two or more bases, keyword bases
+        and only the header shape is checked here. Any number of bases
+        is admitted: each a ``Name`` (``B``, ``object``) or a dotted
+        ``Attribute`` chain (``m.B``, ``a.b.C``, spelled as nested
+        ``(attr ...)`` like any other attribute read). Keyword bases
         (``metaclass=...``), star-unpacked bases, and non-name bases are
         recognized-but-refused; nesting (a class inside a function or
-        another class) is refused too. Semantic checks (the base naming
+        another class) is refused too. Semantic checks (each base naming
         a registered class, methods-only bodies, name uniqueness, no
         overrides) stay in ``frontend.py``.
 
@@ -698,58 +700,65 @@ class _Dumper:
             depth: Nesting depth; classes only at zero.
 
         Returns:
-            The ``(class <name> <body>)`` sexp, or
-            ``(class <name> (base <expr>) <body>)`` with a base.
+            The ``(class <name> <body>)`` sexp, ``(class <name> (base
+            <expr>) <body>)`` with exactly one base, or ``(class <name>
+            (bases <expr> ...) <body>)`` with two or more — so every
+            pre-multi-base sexp is byte-identical.
 
         Raises:
-            SexpError: On nested classes, decorators, multiple bases,
-                keyword or unpacked bases, or non-name bases.
+            SexpError: On nested classes, decorators, keyword or
+                unpacked bases, or non-name bases.
         """
         line = node.lineno
         if depth != 0:
             raise _unsupported(line)
         if node.decorator_list:
             raise _unsupported(line)
-        base = self._class_base(node)
+        bases = self._class_bases(node)
         body = self._block(node.body, 1, True)
-        if base is None:
+        if not bases:
             return f"(class {node.name} {body})"
-        return f"(class {node.name} (base {base}) {body})"
+        if len(bases) == 1:
+            return f"(class {node.name} (base {bases[0]}) {body})"
+        inner = " ".join(bases)
+        return f"(class {node.name} (bases {inner}) {body})"
 
-    def _class_base(self, node: ast.ClassDef) -> str | None:
-        """Render one class base expression, or None when absent.
+    def _class_bases(self, node: ast.ClassDef) -> list[str]:
+        """Render every class base expression, or an empty list when absent.
 
         A bare ``class D:`` and the empty ``class D():`` spell no base
-        child, keeping every pre-base sexp byte-identical. Anything but
-        exactly one plain-``Name`` or dotted-``Attribute`` base is
-        refused (``ast`` parses ``D(B=1)`` into keywords and ``D(*B)``
-        into a ``Starred`` base, so both shapes are reachable here).
+        child, and exactly one base keeps the old ``(base ...)`` shape,
+        keeping every pre-multi-base sexp byte-identical. Each base is
+        a plain-``Name`` or dotted-``Attribute`` (``ast`` parses
+        ``D(B=1)`` into keywords and ``D(*B)`` into a ``Starred`` base,
+        so both shapes are reachable here).
 
         Args:
             node: The ``ClassDef`` node whose base list to render.
 
         Returns:
-            The base expression sexp (``(name B)``, ``(attr ...)``), or
-            None when the header spells no base.
+            The base expression sexps (``(name B)``, ``(attr ...)``),
+            empty when the header spells no base.
 
         Raises:
-            SexpError: On multiple, keyword, unpacked, or non-name bases.
+            SexpError: On keyword, unpacked, or non-name bases.
         """
         line = node.lineno
         if node.keywords:
             raise _unsupported(line)
-        if len(node.bases) > 1:
-            raise _unsupported(line)
         if not node.bases:
-            return None
-        base = node.bases[0]
-        if isinstance(base, ast.Starred):
-            raise _unsupported(line)
-        if isinstance(base, ast.Name):
-            return self.expr(base)
-        if isinstance(base, ast.Attribute):
-            return self._class_attr_base(base)
-        raise _unsupported(line)
+            return []
+        rendered: list[str] = []
+        for base in node.bases:
+            if isinstance(base, ast.Starred):
+                raise _unsupported(line)
+            if isinstance(base, ast.Name):
+                rendered.append(self.expr(base))
+            elif isinstance(base, ast.Attribute):
+                rendered.append(self._class_attr_base(base))
+            else:
+                raise _unsupported(line)
+        return rendered
 
     def _class_attr_base(self, node: ast.Attribute) -> str:
         """Render a dotted class base (``m.B``, ``a.b.C``).

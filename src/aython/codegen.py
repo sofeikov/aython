@@ -94,13 +94,13 @@ _func_flexible: dict[str, bool] = {}
 # Rebuilt once per generate() by walking the validated tree (methods
 # arrive already renamed to ``<Class>__<method>`` by the frontend, so
 # the short name strips that prefix; a subclass inherits the nearest
-# base ``__init__`` through the validated ``bases``). Method names are
-# unique program-wide (the frontend refuses duplicates and overrides),
-# so a ``c.m(...)`` call resolves with no receiver tracking. Class
-# values (``NAME = const`` in the body) resolve base-first with the
-# subclass winning (copy-down, no dispatch): construction boxes each
-# resolved constant and setitems it into the fresh dict before
-# ``__init__`` runs.
+# base ``__init__`` in C3 MRO order through the validated ``bases``).
+# Method names are unique program-wide (the frontend refuses duplicates
+# and overrides), so a ``c.m(...)`` call resolves with no receiver
+# tracking. Class values (``NAME = const`` in the body) resolve along
+# the reversed MRO with the subclass winning (copy-down, no dispatch):
+# construction boxes each resolved constant and setitems it into the
+# fresh dict before ``__init__`` runs.
 _cls_init: dict[str, str | None] = {}
 _cls_method_flat: dict[str, str] = {}
 _cls_values: dict[str, list[tuple[str, ast.expr]]] = {}
@@ -1484,27 +1484,66 @@ def _emit_function(tree: ast.Module, name: str) -> list[str]:
     return lines
 
 
+def _c3_merge(seqs: list[list[str]]) -> list[str]:
+    """Merge linearization sequences into one C3 order.
+
+    Twin of ``frontend._c3_merge`` (kept separate so codegen never
+    reads the frontend's tables): repeatedly takes the first head that
+    appears in no other sequence's tail (leftmost wins), dropping it
+    from every head it leads. A hierarchy with no qualifying head is
+    inconsistent — the frontend refuses it before codegen ever runs,
+    so the fallback here keeps the direct bases in order rather than
+    hanging.
+
+    Args:
+        seqs: Linearizations to merge (each base's MRO plus the
+            direct base list, leftmost first).
+
+    Returns:
+        The merged tail order, without the class itself.
+    """
+    pending = [list(seq) for seq in seqs if seq]
+    merged: list[str] = []
+    while pending:
+        pending = [seq for seq in pending if seq]
+        if not pending:
+            return merged
+        for seq in pending:
+            head = seq[0]
+            if not any(head in other[1:] for other in pending):
+                merged.append(head)
+                for other in pending:
+                    if other and other[0] == head:
+                        del other[0]
+                break
+        else:
+            merged.extend(seq[0] for seq in pending if seq)
+            return merged
+    return merged
+
+
 def _class_tables(
     tree: ast.Module,
 ) -> tuple[dict[str, str | None], dict[str, str], dict[str, list[tuple[str, ast.expr]]]]:
-    """Collect the class table, method resolver, base chain, and values from a validated tree.
+    """Collect the class table, method resolver, base chains, and values from a validated tree.
 
     Methods arrive already renamed to ``<Class>__<method>`` by the
     frontend, so the short name strips that prefix. Conditional
     classes (inside top-level compounds) count exactly like plain
     ones; the frontend refused every other shape before this runs. A
-    subclass inherits the nearest base ``__init__`` (the frontend
-    resolved the same chain into its own table at registration, which
-    is what makes ``C(...)`` with subclass-omitted ``__init__``
-    validate); this walk repeats that resolution from the validated
-    ``bases`` so codegen never reads the frontend's tables. Class
-    values (``NAME = const`` and valued ``NAME: T = const`` with
+    subclass inherits the nearest ``__init__`` in C3 MRO order (the
+    nearest DEFINING class, never a sibling branch that merely
+    resolved to a farther one — the frontend resolved the same order
+    into its own table at registration, which is what makes ``C(...)``
+    with subclass-omitted ``__init__`` validate); this walk repeats
+    that resolution from the validated ``bases`` so codegen never reads
+    the frontend's tables. Class values (``NAME = const`` and valued ``NAME: T = const`` with
     int/float/str/bool/None or tuples thereof) collect per class and
-    resolve base-first with the subclass winning, like ``__init__``
-    but by copy-down (no dispatch involved, so value overrides stay
-    allowed where method overrides refuse). ``__slots__`` declarations
-    are skipped here (never collected), matching the frontend: no
-    instance key is ever copied for them.
+    resolve along the reversed MRO with the subclass winning, like
+    ``__init__`` but by copy-down (no dispatch involved, so value
+    overrides stay allowed where method overrides refuse).
+    ``__slots__`` declarations are skipped here (never collected),
+    matching the frontend: no instance key is ever copied for them.
 
     Args:
         tree: Validated module to walk.
@@ -1513,12 +1552,12 @@ def _class_tables(
         An ``(init, flat, values)`` triple: class name to flattened
         ``__init__`` name (None when neither the class nor any ancestor
         defines one), method short name to flattened function name, and
-        class name to its resolved ``[(name, const)]`` pairs base-first
-        (subclass wins on repeats).
+        class name to its resolved ``[(name, const)]`` pairs along the
+        reversed MRO (subclass wins on repeats).
     """
     init: dict[str, str | None] = {}
     flat: dict[str, str] = {}
-    base_of: dict[str, str | None] = {}
+    base_of: dict[str, list[str]] = {}
     direct_values: dict[str, dict[str, ast.expr]] = {}
 
     def _walk(stmts: list[ast.stmt]) -> None:
@@ -1557,16 +1596,16 @@ def _class_tables(
                     flat[short] = sub.name
                 init[stmt.name] = found
                 direct_values[stmt.name] = own_vals
-                # The frontend admitted at most one plain-``Name``
-                # base naming a registered class; ``object`` and the
-                # erased builtin-exception bases (like a missing base)
-                # end the chain — none of them registers, so the
-                # ``ancestor in init`` walk below stops at once — and
-                # anything else cannot survive validation.
-                if len(stmt.bases) == 1 and isinstance(stmt.bases[0], ast.Name):
-                    base_of[stmt.name] = stmt.bases[0].id
+                # The frontend admitted only plain-``Name`` bases; each
+                # names a registered user class, ``object``, or an
+                # erased builtin-exception base. Only registered classes
+                # appear in ``init``, so ``object`` and erased bases end
+                # every walk below at once — anything else cannot
+                # survive validation.
+                if stmt.bases and all(isinstance(item, ast.Name) for item in stmt.bases):
+                    base_of[stmt.name] = [item.id for item in stmt.bases]
                 else:
-                    base_of[stmt.name] = None
+                    base_of[stmt.name] = []
             elif isinstance(stmt, ast.If):
                 _walk(stmt.body)
                 _walk(stmt.orelse)
@@ -1580,30 +1619,46 @@ def _class_tables(
                 _walk(stmt.finalbody)
 
     _walk(tree.body)
-    for cls, own in list(init.items()):
+    # C3 linearizations in source order (a base always registers
+    # before its subclasses, so every direct base already linearizes;
+    # the ``in mro_of`` guards only defend against a hand-built tree).
+    # Erased bases (``object``, builtin exceptions) never registered,
+    # so they contribute nothing and terminate their branch.
+    mro_of: dict[str, list[str]] = {}
+    for cls in init:
+        direct = [item for item in base_of.get(cls, []) if item in mro_of]
+        seqs = [mro_of[item] for item in direct]
+        seqs.append([item for item in base_of.get(cls, []) if item in init])
+        mro_of[cls] = [cls] + _c3_merge(seqs)
+    # ``init`` still holds each class's OWN ``__init__`` (or None) from
+    # the walk above: resolve inheritance along the MRO, taking the
+    # nearest DEFINING class — never a sibling branch that merely
+    # resolved to a farther one (the diamond: D(B, C) with C defining
+    # ``__init__`` takes C's, not B's inherited A one).
+    own_init = dict(init)
+    for cls, own in list(own_init.items()):
         if own is not None:
             continue
-        ancestor = base_of.get(cls)
+        mro = mro_of.get(cls, [cls])
         seen = {cls}
-        while ancestor is not None and ancestor not in seen and ancestor in init:
-            # ``object`` never registers, so it ends the walk with
-            # the bare dict, exactly like a baseless class.
+        for ancestor in mro[1:]:
+            if ancestor in seen or ancestor not in own_init:
+                # ``object`` and erased bases never register, so they
+                # end the walk with the bare dict, exactly like a
+                # baseless class.
+                continue
             seen.add(ancestor)
-            if init[ancestor] is not None:
-                init[cls] = init[ancestor]
+            if own_init[ancestor] is not None:
+                init[cls] = own_init[ancestor]
                 break
-            ancestor = base_of.get(ancestor)
     resolved: dict[str, list[tuple[str, ast.expr]]] = {}
     for cls in init:
-        chain: list[str] = []
-        seen_chain: set[str] = set()
-        cursor: str | None = cls
-        while cursor is not None and cursor not in seen_chain and cursor in direct_values:
-            chain.append(cursor)
-            seen_chain.add(cursor)
-            cursor = base_of.get(cursor)
         merged: dict[str, ast.expr] = {}
-        for link in reversed(chain):
+        # Reversed MRO (farthest first, the subclass last): nearer
+        # scopes overwrite farther ones, so the subclass wins and, on
+        # repeats across bases, the leftmost base wins — exactly the
+        # C3 order CPython observes.
+        for link in reversed(mro_of.get(cls, [cls])):
             merged.update(direct_values.get(link, {}))
         resolved[cls] = list(merged.items())
     return init, flat, resolved

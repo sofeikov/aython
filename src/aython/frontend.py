@@ -42,12 +42,13 @@ Supported statements: ``Assign`` (``Name``, flat tuple-of-``Name``
 unpacking, ``a[i]`` target, or ``c.x`` instance-attribute target,
 single target only), ``AugAssign``
 (``+=``/``-=``/``*=``/``**=`` on a ``Name``), ``import``/``from``-``import``
-(module level only, flattened as above), ``class`` (top-level only, at most one base naming a registered
-user class, the bare name ``object``, or a builtin exception kind
-(``Exception`` and the raisable kinds, plus ``BaseException``: all
-erased at compile time like ``object``); no decorators: methods become
-flattened functions, instances are plain dicts, subclasses inherit
-methods and ``__init__`` without overriding), ``If``/``elif``/``else`` with any
+(module level only, flattened as above), ``class`` (top-level only, any number of bases each naming a
+registered user class, the bare name ``object``, or a builtin
+exception kind (``Exception`` and the raisable kinds, plus
+``BaseException``: all erased at compile time like ``object``);
+no decorators: methods become flattened functions, instances are
+plain dicts, subclasses inherit methods and the nearest ``__init__``
+in C3 MRO order without overriding), ``If``/``elif``/``else`` with any
 supported test expression, ``while`` loops (no ``else`` clause),
 ``for`` loops over lists, tuples, strings, dicts, sets, and ranges (no
 ``else`` clause; the target may be a plain name or a flat
@@ -206,12 +207,15 @@ def check_program(tree: ast.Module) -> tuple[list[str], dict[str, list[str]]]:
     """
     global _in_handler_depth
     _in_handler_depth = 0
-    global _classes, _method_owner, _class_base, _class_methods, _class_values
+    global _classes, _method_owner, _class_base, _class_methods, _class_values, _class_mro
+    global _class_own_init
     _classes = {}
     _method_owner = {}
     _class_base = {}
     _class_methods = {}
     _class_values = {}
+    _class_mro = {}
+    _class_own_init = {}
     variables: list[str] = []
     funcs: dict[str, list[str]] = {}
     for node in tree.body:
@@ -1122,7 +1126,8 @@ def _check_class_call(
     A class with no ``__init__`` anywhere in its base chain takes no
     arguments: anything passed is refused at compile time (CPython
     raises ``TypeError`` there); a subclass otherwise inherits the
-    nearest base ``__init__`` (see ``_register_class``).
+    nearest defining ``__init__`` in C3 MRO order (see
+    ``_register_class``).
 
     Args:
         node: The ``Call`` node constructing the instance.
@@ -1593,9 +1598,9 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     refused later by :func:`_check_class`. A ``__slots__`` declaration
     (``__slots__ = (...)`` or valued ``__slots__: T = (...)`` holding a
     tuple of ``str`` constants) is skipped here too — never stored —
-    while any other ``__slots__`` shape refuses naming it. At most one base is
-    admitted: a registered user class (same or imported module,
-    already flattened), the bare name ``object`` (a no-op, like
+    while any other ``__slots__`` shape refuses naming it. Any number of
+    bases is admitted: each a registered user class (same or imported
+    module, already flattened), the bare name ``object`` (a no-op, like
     CPython's implicit ``object``), or a builtin exception kind (every
     ``EXC_KINDS`` name plus ``BaseException``: erased at compile time
     exactly like ``object``, so instances stay plain dicts with no new
@@ -1605,11 +1610,17 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
     inheritance — so the builtin base changes no runtime behavior.
     Registration runs in source order, so a base defined later in the
     file is still unknown here and refuses like any other unassigned
-    name. A subclass inherits
-    its base chain's methods and nearest ``__init__`` without
-    overriding: redefining an inherited non-dunder method refuses,
-    which is what keeps program-wide short-name method resolution
-    sound with no runtime change.
+    name. A subclass inherits the C3 linearization of its bases'
+    methods and nearest ``__init__`` without overriding: redefining an
+    inherited non-dunder method refuses, which is what keeps
+    program-wide short-name method resolution sound with no runtime
+    change. Method names stay unique program-wide (a duplicate across
+    unrelated classes refuses as before), so the MRO order is
+    unobservable for methods — but it is observable for values and
+    ``__init__`` (a diamond with a right-branch override resolves
+    left-first per C3, exactly like CPython): values copy down along
+    the reversed MRO with the subclass winning, and construction takes
+    the nearest ``__init__`` in MRO order.
 
     Args:
         node: The ``ClassDef`` node with a bare name.
@@ -1617,31 +1628,29 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
             method.
 
     Raises:
-        FrontendError: On base classes beyond one (multiple
-            inheritance), keyword bases, unknown or forward-ref bases
-            (named like an unassigned name), non-class bases, base
-            overrides, decorators, a duplicate class, a name taken by
-            a ``def``, a builtin method-vocabulary name, or a method
-            name defined in two unrelated classes (calls resolve at
-            compile time, so names stay unique program-wide). Method
-            signatures reuse ``_register_def`` rules (flexible
-            signatures admitted; decorated, async, and positional-only
-            refused).
+        FrontendError: On keyword bases, unknown or forward-ref bases
+            (named like an unassigned name), non-class bases, duplicate
+            bases, base overrides, an inconsistent MRO, decorators, a
+            duplicate class, a name taken by a ``def``, a builtin
+            method-vocabulary name, or a method name defined in two
+            unrelated classes (calls resolve at compile time, so names
+            stay unique program-wide). Method signatures reuse
+            ``_register_def`` rules (flexible signatures admitted;
+            decorated, async, and positional-only refused).
     """
     cls = node.name
     if node.decorator_list:
         raise _unsupported("decorated class (plain class only)")
-    base = _register_class_base(node, funcs)
+    bases = _register_class_bases(node, funcs)
+    mro = _linearize_bases(cls, bases)
     if cls in _classes:
         raise _unsupported(f"duplicate class {cls}")
     if cls in funcs:
         raise _unsupported(f"duplicate class {cls} (name taken by def)")
     inherited: dict[str, str] = {}
-    ancestor = base
-    while ancestor is not None:
+    for ancestor in mro[1:]:
         for owned in _class_methods.get(ancestor, ()):
             inherited.setdefault(owned, ancestor)
-        ancestor = _class_base.get(ancestor)
     init_flat: str | None = None
     direct: set[str] = set()
     direct_values: dict[str, ast.expr] = {}
@@ -1710,29 +1719,106 @@ def _register_class(node: ast.ClassDef, funcs: dict[str, list[str]]) -> None:
         _register_def(stmt, funcs)
         _method_owner[short] = cls
         direct.add(short)
-    if init_flat is None and base is not None:
-        ancestor = base
-        while ancestor is not None:
-            if _classes[ancestor] is not None:
-                init_flat = _classes[ancestor]
+    _class_own_init[cls] = init_flat
+    if init_flat is None:
+        for ancestor in mro[1:]:
+            if _class_own_init[ancestor] is not None:
+                init_flat = _class_own_init[ancestor]
                 break
-            ancestor = _class_base.get(ancestor)
     _class_methods[cls] = direct
-    _class_base[cls] = base
+    _class_base[cls] = bases
+    _class_mro[cls] = mro
     _classes[cls] = init_flat
     _class_values[cls] = direct_values
 
 
-def _register_class_base(node: ast.ClassDef, funcs: dict[str, list[str]]) -> str | None:
-    """Resolve one class header's base list to a direct base name.
+def _c3_merge(seqs: list[list[str]]) -> list[str]:
+    """Merge linearization sequences into one C3 order.
 
-    At most one base is admitted, and it must already be registered
-    (registration runs in source order, so forward references refuse
-    here). The base arrives already flattened by
+    Repeatedly takes the first head that appears in no other
+    sequence's tail (leftmost wins), dropping it from every head it
+    leads. When no head qualifies, the hierarchy is inconsistent (two
+    orderings disagree with no linearization satisfying both), which
+    CPython also rejects at class creation.
+
+    Args:
+        seqs: Linearizations to merge (each base's stored MRO plus
+            the direct base list, leftmost first); empty sequences
+            are ignored.
+
+    Returns:
+        The merged tail order, without the class itself.
+
+    Raises:
+        FrontendError: On an inconsistent hierarchy.
+    """
+    pending = [list(seq) for seq in seqs if seq]
+    merged: list[str] = []
+    while True:
+        pending = [seq for seq in pending if seq]
+        if not pending:
+            return merged
+        for seq in pending:
+            head = seq[0]
+            if not any(head in other[1:] for other in pending):
+                merged.append(head)
+                for other in pending:
+                    if other and other[0] == head:
+                        del other[0]
+                break
+        else:
+            raise _unsupported("class bases (inconsistent method resolution order)")
+
+
+def _linearize_bases(cls: str, bases: list[str]) -> list[str]:
+    """Compute the C3 method resolution order for one class.
+
+    The class itself leads, followed by the merge of each direct
+    base's stored MRO plus the base list in order (leftmost first).
+    Erased bases (``object``, builtin exceptions) contribute nothing:
+    ``_register_class_bases`` already drops them, so they neither
+    appear here nor terminate anything — the user-class portion is
+    the whole input. Registration runs in source order with forward
+    references refused, so every base is already linearized and the
+    graph is a DAG (a self- or mutual-base cycle refuses as an
+    unassigned name before this runs); the membership checks below
+    still guard the merge so a cycle could only refuse, never hang.
+    The twin merge in ``codegen._class_tables`` must implement the
+    same order.
+
+    Args:
+        cls: Class being registered (leads its own MRO).
+        bases: Direct user-base names, leftmost first.
+
+    Returns:
+        The MRO with ``cls`` first.
+
+    Raises:
+        FrontendError: On a base cycle or an inconsistent hierarchy.
+    """
+    if cls in bases:
+        raise _unsupported(f"class bases (base cycle involving {cls!r})")
+    for base in bases:
+        if cls in _class_mro.get(base, ()):
+            raise _unsupported(f"class bases (base cycle involving {cls!r})")
+    seqs = [_class_mro[base] for base in bases] + [list(bases)]
+    return [cls] + _c3_merge(seqs)
+
+
+def _register_class_bases(node: ast.ClassDef, funcs: dict[str, list[str]]) -> list[str]:
+    """Resolve one class header's base list to direct user-base names.
+
+    Any number of bases is admitted, and each must already be
+    registered (registration runs in source order, so forward
+    references refuse here). Each base arrives already flattened by
     :meth:`_ImportScope.transform_class`: a plain ``B`` in a helper
     module gained the module prefix, and ``m.B`` rewrote to the flat
     name through the module-attribute chain — so only a ``Name`` can
     resolve, and any surviving ``Attribute`` names a non-module chain.
+    The bare name ``object`` and builtin-exception bases erase (they
+    contribute nothing to the MRO), while duplicate spellings refuse
+    like CPython's duplicate-base error (checked before erasure, so
+    ``class D(object, object)`` refuses too).
 
     Args:
         node: The ``ClassDef`` node whose base list to resolve.
@@ -1740,38 +1826,41 @@ def _register_class_base(node: ast.ClassDef, funcs: dict[str, list[str]]) -> str
             unknown one.
 
     Returns:
-        The direct base class name, or None when the header spells no
-        base (bare ``class C:``, empty ``class C():``, the ``object``
-        no-op, or an erased builtin-exception base).
+        The direct user-base names, leftmost first (erased bases
+        dropped; empty when the header spells no base, only ``()``,
+        or only erased bases).
 
     Raises:
-        FrontendError: On multiple bases, keyword bases, unknown or
-            forward-ref bases (named like an unassigned name),
-            non-class bases, or non-name bases.
+        FrontendError: On keyword bases, unknown or forward-ref bases
+            (named like an unassigned name), non-class bases, duplicate
+            bases, or non-name bases.
     """
     if node.keywords:
         raise _unsupported("class bases (keyword bases not supported)")
-    if len(node.bases) > 1:
-        raise _unsupported("class bases (multiple inheritance not supported)")
-    if not node.bases:
-        return None
-    base = node.bases[0]
-    if isinstance(base, ast.Name):
-        if base.id == OBJECT_BASE_NAME:
-            return None
-        if base.id in EXC_ERASED_BASES:
-            return None
-        if base.id in _classes:
-            return base.id
-        if base.id in funcs:
-            raise _unsupported(f"class base {base.id!r} is not a class (only user classes, object, and builtin exceptions)")
-        raise _unsupported(f"use of unassigned name {base.id!r} (assign before use)")
-    if isinstance(base, ast.Attribute):
-        root, steps = _flatten_attr_chain(base)
-        if root is not None:
-            spelled = root + "".join(f".{step}" for step in steps)
-            raise _unsupported(f"class base {spelled!r} is not a known class (only user classes, object, and builtin exceptions)")
-    raise _unsupported("class bases (base must be a plain class name)")
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for base in node.bases:
+        if isinstance(base, ast.Name):
+            if base.id in seen:
+                raise _unsupported(f"class base {base.id!r} (duplicate base class)")
+            seen.add(base.id)
+            if base.id == OBJECT_BASE_NAME:
+                continue
+            if base.id in EXC_ERASED_BASES:
+                continue
+            if base.id in _classes:
+                resolved.append(base.id)
+                continue
+            if base.id in funcs:
+                raise _unsupported(f"class base {base.id!r} is not a class (only user classes, object, and builtin exceptions)")
+            raise _unsupported(f"use of unassigned name {base.id!r} (assign before use)")
+        if isinstance(base, ast.Attribute):
+            root, steps = _flatten_attr_chain(base)
+            if root is not None:
+                spelled = root + "".join(f".{step}" for step in steps)
+                raise _unsupported(f"class base {spelled!r} is not a known class (only user classes, object, and builtin exceptions)")
+        raise _unsupported("class bases (base must be a plain class name)")
+    return resolved
 
 
 def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str, list[str]]) -> None:
@@ -2034,16 +2123,26 @@ _in_handler_depth = 0
 # ``_method_owner`` maps each method short name to its defining class
 # (names are unique program-wide, so a method call resolves at compile
 # time with no receiver tracking — sound because overrides are
-# refused); ``_class_base`` maps each class to its direct base name or
-# None (no base, or the ``object`` no-op); ``_class_methods`` maps each
-# class to its own non-dunder method shorts for the override walk;
-# ``_class_values`` maps each class to its own direct value map
+# refused); ``_class_base`` maps each class to its direct user-base
+# names, leftmost first (empty when the header spells no base, only
+# ``()``, or only erased bases); ``_class_mro`` maps each class to
+# its C3 linearization with itself first (erased bases contribute
+# nothing, so the MRO holds user classes only); ``_class_own_init``
+# maps each class to its own flattened ``__init__`` name or None
+# (ownership, not inheritance: the MRO walk consults this table so a
+# sibling branch resolving to a farther ``__init__`` never shadows a
+# nearer defining class); ``_class_methods``
+# maps each class to its own non-dunder method shorts for the
+# override walk (taken over the MRO union); ``_class_values`` maps
+# each class to its own direct value map
 # (name to constant expression; subclass overrides win by copy-down,
 # unlike method overrides which refuse). ``__slots__`` declarations
 # never reach this map: admitted shapes are skipped, never stored.
 _classes: dict[str, str | None] = {}
 _method_owner: dict[str, str] = {}
-_class_base: dict[str, str | None] = {}
+_class_base: dict[str, list[str]] = {}
+_class_mro: dict[str, list[str]] = {}
+_class_own_init: dict[str, str | None] = {}
 _class_methods: dict[str, set[str]] = {}
 _class_values: dict[str, dict[str, ast.expr]] = {}
 # Bare ``object`` base spelling: a no-op like CPython's implicit
