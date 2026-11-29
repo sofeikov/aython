@@ -85,7 +85,7 @@ uv run aython check tests/mvp/pass_arith.py tests/mvp/pass_list_mut.py
 # ...
 ```
 
-The corpus lives in `tests/mvp/` — 105 runnable programs, 92 runtime-failure cases (70 `error`, 22 `abort`), 70 refusal cases (plus 20 helper modules, marked `skip`, excluded from the recount: 18 `inc_*.py` beside the corpus and 2 under `tests/mvp/inc_dotpkg/` for dotted imports). Stdlib acceptance: 4.6% (29/637 files on CPython 3.14 — see `docs/stdlib-census.md`, moved up by every subset slice).## Time it against CPython```bash
+The corpus lives in `tests/mvp/` — 105 runnable programs, 92 runtime-failure cases (70 `error`, 22 `abort`), 70 refusal cases (plus 20 helper modules, marked `skip`, excluded from the recount: 18 `inc_*.py` beside the corpus and 2 under `tests/mvp/inc_dotpkg/` for dotted imports). Stdlib acceptance: 4.7% (30/637 files on CPython 3.14 — see `docs/stdlib-census.md`, moved up by every subset slice).## Time it against CPython```bash
 uv run aython bench --repeat 7
 # INFO aython: fib30.py: elf best 0.085s py best 0.052s ratio 1.64x
 # ...

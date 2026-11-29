@@ -280,6 +280,14 @@ frame-table work; `*args`/keyword args touch the calling convention;
 `import` is the first big slice (multi-file programs). Each slice
 updates this page and bumps the CI floor.
 
+## 2026-11-30: chained comparisons (+1, floor 29 -> 30)
+
+`a OP b OP c ...` (any mix of the supported comparison operators,
+any length) evaluates each middle operand exactly once into a temp
+and ANDs the pairwise legs with short-circuiting; the result is
+always a real bool. Accepted rises 29 → **30/637 (4.7%)**:
+`curses/ascii.py` (chained range tests) accepts outright.
+
 ## CI
 
 `.github/workflows/ci.yml` runs the census with the current floor
