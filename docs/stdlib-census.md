@@ -227,6 +227,17 @@ in frontend and codegen twins). Accepted stays 25/637 (3.9%): the
 (`transports.py` → duplicate method, `errors.py` → dunder
 `__init__`).
 
+## 2026-11-30: NotImplementedError as kind 11, EOFError as erased base (+1, floor 25 → 26)
+
+`EXC_KINDS` gains `NotImplementedError` (id 11): raisable and
+catchable including tuples, with the subclass rule mirroring
+`RecursionError` (`except RuntimeError` catches it; `except
+Exception` already catches everything). `EOFError` joins the erased
+base set (never a kind — nothing in-subset can raise it). Accepted
+rises 25 → **26/637 (4.1%)**: `xml/dom/NodeFilter.py` accepts outright
+(constants, single raising method, no imports); `asyncio/exceptions.py`
+moves to its next wall (`TimeoutError` base).
+
 The ordering is the roadmap: docstring skipping and annotation
 ignoring are near-zero-risk slices; default arguments are contained
 frame-table work; `*args`/keyword args touch the calling convention;
@@ -236,5 +247,5 @@ updates this page and bumps the CI floor.
 ## CI
 
 `.github/workflows/ci.yml` runs the census with the current floor
-(`--min-accepted 25`). The floor moves up with the slices above; the
+(`--min-accepted 26`). The floor moves up with the slices above; the
 report itself is regenerated, never committed.
