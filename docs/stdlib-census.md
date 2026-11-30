@@ -288,8 +288,12 @@ and ANDs the pairwise legs with short-circuiting; the result is
 always a real bool. Accepted rises 29 → **30/637 (4.7%)**:
 `curses/ascii.py` (chained range tests) accepts outright.
 
+## 2026-11-30: repr() builtin (+1, floor 30 -> 31)
+
+`repr(x)` spells any value exactly like CPython 3.14 — ints/bools/`None` like printing (identity-checked before the int tag, mirroring the `isinstance` bool/int asymmetry), floats via the same Ryu shortest-round-trip bytes as printing, strings with CPython's quote choice and escapes, containers with CPython separators and cycle markers (`[...]`, `(...)`, `{...}` via a 512-entry identity stack; overflow aborts `RecursionError` defensively like the print/eq depth caps — see issue #89), and class instances as their namespace dict exactly like `print` (no `__repr__` lookup: instances carry no class tag). Accepted rises 30 → **31/637 (4.9%)**: `this.py` (rot13 via `chr` over ranges, dict-keyed) accepts outright.
+
 ## CI
 
 `.github/workflows/ci.yml` runs the census with the current floor
-(`--min-accepted 29`). The floor moves up with the slices above; the
+(`--min-accepted 31`). The floor moves up with the slices above; the
 report itself is regenerated, never committed.
