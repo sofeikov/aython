@@ -1,34 +1,106 @@
-<!DOCTYPE html>
+{# The one page template. `page.layout` picks the variant: "home", "doc" or "report".
+   Every local URL starts with `root`, the relative path back to the site root, so
+   the site works under GitHub Pages' /aython/ prefix and at a local server's root. #}
+{% set is_report = page.layout == "report" %}
+{% set is_home = page.layout == "home" %}
+{% set home = root or "./" %}
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ page.title }} — {{ site.title }}</title>
+<title>{% if is_home %}{{ site.title }}: {{ site.tagline }}{% else %}{{ page.title }} · {{ site.title }}{% endif %}</title>
 <meta name="description" content="{{ page.summary }}">
+<meta property="og:title" content="{{ page.title }}">
+<meta property="og:description" content="{{ page.summary }}">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231d2230'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' fill='%239fd0ff' text-anchor='middle'%3Eay%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="{{ site.base }}/static/style.css?v={{ site.asset_v }}">
-<link rel="stylesheet" href="{{ site.base }}/static/code.css?v={{ site.asset_v }}">
+{# Set the theme before the first paint, so a dark-mode reader never sees a white flash. #}
+<script>
+(function () {
+  var theme = null;
+  try { theme = localStorage.getItem("theme"); } catch (e) {}
+  if (theme !== "light" && theme !== "dark") {
+    theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  document.documentElement.dataset.theme = theme;
+})();
+</script>
+<link rel="stylesheet" href="{{ root }}static/site.css?v={{ version }}">
+<link rel="stylesheet" href="{{ root }}static/widgets.css?v={{ version }}">
+{% if has_math %}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+{% endif %}
 </head>
-<body>
-<header>
-  <div class="wrap">
-    <a class="brand" href="{{ site.base }}/">{{ site.title }}</a>
-    <span class="tagline">{{ site.tagline }}</span>
-    <nav>
-    {% for item in nav %}
-      <a href="{{ item.url }}">{{ item.label }}</a>
-    {% endfor %}
-      <a href="{{ site.repo }}">repo</a>
-    </nav>
-  </div>
+<body class="layout-{{ page.layout }}" data-root="{{ root }}" data-version="{{ version }}"{% if has_diagram %} data-diagrams{% endif %}{% if has_math %} data-math{% endif %}>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <a class="wordmark" href="{{ home }}"><span class="wordmark-dot" aria-hidden="true"></span>aython</a>
+  <nav class="topnav" aria-label="Site">
+    <a href="{{ root }}start/"{% if page.path == "start" %} aria-current="page"{% endif %}>Get started</a>
+    <a href="{{ root }}report/"{% if is_report %} aria-current="page"{% endif %}>How it works</a>
+    <a href="{{ root }}reader/" class="nav-reader"{% if page.path == "reader" %} aria-current="page"{% endif %}><span class="nav-long">Assembly reader</span><span class="nav-short">Reader</span></a>
+    <a href="{{ root }}glossary/" class="nav-glossary"{% if page.path == "glossary" %} aria-current="page"{% endif %}>Glossary</a>
+    <a href="{{ site.repo }}" class="external">GitHub</a>
+  </nav>
+  <button class="theme-toggle" type="button" aria-label="Switch between light and dark">
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path class="sun" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1m0-14.2L17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+  </button>
 </header>
-<main class="wrap">
-  <h1>{{ page.title }}</h1>
-  <p class="summary">{{ page.summary }}</p>
-  {{ body }}
+
+{% if is_home %}
+<main id="main" class="home">
+{{ content | safe }}
 </main>
-<footer><div class="wrap">Built from the repo at site-build time. Plans live in <code>docs/</code>, history in git.</div></footer>
-<script>var DATA_URL = "{{ site.base }}/data/examples.json?v={{ site.asset_v }}";</script>
-<script src="{{ site.base }}/static/reader.js?v={{ site.asset_v }}"></script>
+{% else %}
+<div class="shell{% if is_report %} has-chapters{% endif %}">
+  {% if is_report %}
+  <nav class="chapters" aria-label="Chapters">
+    <details open>
+      <summary>Chapters</summary>
+      <ol>
+        {% for chapter in chapters %}
+        <li><a href="{{ root }}{{ chapter.url }}"{% if chapter.path == page.path %} aria-current="page"{% endif %}><span class="num">{{ chapter.chapter }}</span>{{ chapter.label }}</a></li>
+        {% endfor %}
+      </ol>
+    </details>
+  </nav>
+  {% endif %}
+
+  <main id="main" class="article">
+    <header class="article-head">
+      <p class="kicker">{% if is_report %}{% if page.chapter == 0 %}Technical report{% else %}Chapter {{ page.chapter }} of {{ chapters | length - 1 }}{% endif %}{% else %}Documentation{% endif %}<span class="minutes">{{ minutes }} min read</span></p>
+      <h1>{{ page.title }}</h1>
+      <p class="standfirst">{{ page.summary }}</p>
+    </header>
+    <div class="prose">
+{{ content | safe }}
+    </div>
+    {% if is_report %}
+    <nav class="pager" aria-label="Chapter">
+      {% if previous %}<a class="pager-prev" href="{{ root }}{{ previous.url }}"><span>Previous</span>{{ previous.title }}</a>{% else %}<span></span>{% endif %}
+      {% if next %}<a class="pager-next" href="{{ root }}{{ next.url }}"><span>Next</span>{{ next.title }}</a>{% endif %}
+    </nav>
+    {% endif %}
+  </main>
+
+  {% if toc %}
+  <aside class="toc" aria-label="On this page">
+    <p>On this page</p>
+    <ul>
+      {% for id, text in toc %}
+      <li><a href="#{{ id }}">{{ text }}</a></li>
+      {% endfor %}
+    </ul>
+  </aside>
+  {% endif %}
+</div>
+{% endif %}
+
+<footer class="footer">
+  <p><a href="{{ home }}">aython</a> is MIT licensed. Every figure, count and code listing on this site is read from the <a href="{{ site.repo }}">repository</a> when the site is built: assembly from the real frontend and codegen, helpers from the real <code>runtime.s</code>, timings only as recorded on native x86-64 hardware.</p>
+</footer>
+
+<script type="module" src="{{ root }}static/site.js?v={{ version }}"></script>
 </body>
 </html>

@@ -1,34 +1,156 @@
-# Get started
-
-Write a program, run it as a native executable, and check it against CPython.
+[% macro cell(text) %][[ text | replace("|", "\\|") | replace("<", "&lt;") | replace(">", "&gt;") ]][% endmacro %]
+You write an ordinary Python file, inside the subset. `aython run` turns it into a Linux executable and runs it; `aython check` runs it under CPython as well and says whether the two agree. This page is the whole workflow, every command with its real options, and a one-screen summary of what the subset admits.
 
 ## Requirements
 
-| | |
+| To | You need |
 |---|---|
-| Machine | Linux on x86-64 |
-| Tools | `as` + `cc` (GNU binutils and a C linker), `python3`, [uv](https://docs.astral.sh/uv/) |
+| Build and run programs, check `pass`, `error` and `abort` cases, fuzz, benchmark | Linux on x86-64, with GNU `as`, a C compiler driver `cc` (gcc or clang) that links against libc and libm, `python3` on `PATH` (the oracle), and [uv](https://docs.astral.sh/uv/) |
+| Check `reject` cases, dump tokens and S-expressions, run the stdlib census, build this site | Any machine with uv. Nothing is assembled, so macOS and ARM work too |
 
-## Setup
+The project needs Python 3.14 or later; uv fetches it if it is missing. The executables are x86-64 Linux programs: under emulation they run, but their timings mean nothing, so never quote them.
+
+## Set up
 
 ```bash
+git clone https://github.com/sofeikov/aython && cd aython
 uv sync
 ```
 
-## Write a program
+Run every command from the repository root, so that `runtime.s` is found, or pass `--runtime path/to/runtime.s`.
 
-```python
-def fib(n):
-    if n < 2:
-        return n
-    return fib(n - 1) + fib(n - 2)
+## Write and run a program
 
-for i in range(6):
-    print(fib(i))  # 0 1 1 2 3 5
-try:
-    print(1 // 0)
-except ZeroDivisionError:
-    print("caught")
+A program is a `.py` file. This one is in the test corpus:
+
+[[ pyfile("tests/mvp/pass_fn_fib.py") ]]
+
+The first line is the judge's expectation marker, a comment that CPython ignores. Run it:
+
+```bash
+uv run aython run tests/mvp/pass_fn_fib.py
 ```
 
-Allowed: assignment (including `a, b = ...` unpacking, `a = b = ...` multi-target chains over plain names sharing one value, `a[i] = v`, `a[lo:hi] = v`, `c.x = v` on class instances and `+=`/`-=`/`*=`/`**=`), `if`/`elif`/`else`, `while`, `for x in ...` over lists, tuples, strings, dicts (keys), sets, and `range(...)` (targets may unpack: `for k, v in pairs:`), `try`/`except`/`else`/`finally` (named kinds, tuples of kinds, bare, or `Exception`; `else` needs `except` and runs only when the body completes cleanly; no `as`), `raise <Kind>` (or `Kind(...)`), `raise <expr>` (a plain `Name` or a call through a plain `Name`: evaluated first, then unwinds `TypeError`), or bare `raise` re-raising inside an `except` body, `and`/`or` chains, top-level `def` (defaults, `*args` or bare `*`, keyword-only, `**kwargs`), minimal top-level `class` (methods with `self`, `__init__` at construction; instances are plain dicts; any number of bases — each a registered class, `object`, or an erased builtin exception kind — with methods and the nearest defining `__init__` inherited in C3 MRO order, never overridden; plus bare `pass` and `NAME = const` / `NAME: T = const` values with int/float/str/bool/None/tuple constants, copied along the reversed MRO at construction before `__init__`; `__slots__ = (...)` / valued `__slots__: T = (...)` of str-constant tuples skipped (bare `__slots__: T` a no-op; other `__slots__` shapes refused naming it; stores on slots-only-chain instances succeed where CPython raises `AttributeError`, tracked in issue #72)) and `return` (bare string docstrings are skipped silently) with keyword/`*`/`**` call args, `del d[k]` / `del a[i]` / `del a[lo:hi]`, `print`, `len`, `read_file(path)` (whole file as `str`), `write_file(path, data)` (create/truncate, returns byte count), `append_file(path, data)` (create/append, returns byte count), `argv()` (process args as list of `str`, `argv[0]` first), `exit(n)` (exit status, low byte; no unwind), `set` (no argument for an empty set, one iterable like `set([1, 2])`), `chr` (code point 0-127 to a one-char `str`), `ord` (single-char `str` to its code point), `isinstance` (over `int`/`bool`/`float`/`str`/`list`/`tuple`/`set` or a flat tuple thereof), `repr` (any value spelled exactly like CPython), `sorted`/`min`/`max`/`sum`/`abs`/`enumerate`/`zip`/`reversed` (iterable forms only), methods (`str`: `split`/`join`/`find`/`replace`/`strip`/`lstrip`/`rstrip`/`upper`/`lower`/`startswith`/`endswith`/`splitlines`/`count`; `list`: `append`/`extend`/`pop`/`remove`; `set`: `add`/`remove`/`discard`/`pop`/`update`/`intersection`/`union`/`difference`/`symmetric_difference`/`issubset`/`issuperset`/`clear`/`copy`/`isdisjoint`/`difference_update`/`intersection_update`/`symmetric_difference_update`; `dict`: `get`/`pop`/`keys`/`values`/`items`/`update`/`setdefault`); ints, floats, `True`/`False`/`None`, ASCII strings, lists, tuples, dicts, sets (`{1, 2}`), ranges, list/dict/set comprehensions with one or more `for` clauses plus `if` filters (targets share the enclosing scope), `f"..."` with plain `{expr}` over int/str/bool/None; `+ - * // % **` with Python floor semantics (`**` is right-associative and binds tighter than unary) (`-`/`|`/`&`/`^` on two sets are difference/union/intersection/symmetric difference; `<<`/`>>` shift two ints/bools, tighter than `&` and looser than `+`), unary `-`, `~`, `not`, chained comparisons (any mix of operators, any length: each middle operand evaluates once, left to right, short-circuiting on the first false leg; string ordering by bytes, list/tuple lexicographic, set ordering by subset, dict ordering aborts `TypeError`; equality, `is`/`is not`, `in`/`not in`), `a[i]`, `a[lo:hi:step]` slices, `a[lo:hi] = v` slice stores, `import m`, `import m as n`, `from m import f [, ...]`, `from m import f as g`, `from . import m`, `from .m import f` (sibling `m.py` flattened at compile time, no new object kind; level-2 `..` walks up one directory; `__name__` is a per-module constant; `import`/`from` also inline in function bodies with from-bindings as locals). Refused with `aython: unsupported: ...`: dotted/above-top-level/star imports, `from m import unknown`, `del mod.attr`, generator expressions, f-string conversions and format specs, and anything else outside that list.
+`run` writes four files next to the source and then executes the last one:
+
+| File | What it is |
+|---|---|
+| `pass_fn_fib.s.gen` | The assembly the frontend and code generator wrote, one comment per line saying what the line is for. Open it: it is the best way into the code |
+| `pass_fn_fib.o` | That assembly, assembled by `as` |
+| `runtime.o` | `runtime.s`, assembled by `as`; shared by every program in the directory |
+| `pass_fn_fib.elf` | The executable: the program linked with `runtime.s`, libc and libm by `cc` |
+
+The executable's standard output and exit status are the program's. CPython prints this, and the judge requires the executable to print the same bytes:
+
+```text
+[[ python_output("tests/mvp/pass_fn_fib.py") ]]
+```
+
+Arguments after the file name reach the program's `argv()`: `uv run aython run prog.py one two`. The executable gets the same 5-second limit the judge uses; past it, `run` prints `aython: timeout` and exits 1.
+
+## When a program is refused, or fails
+
+Anything outside the subset is refused before anything is assembled, with the feature named. This needs no assembler, so it works on any machine:
+
+```bash
+uv run aython run tests/mvp/rej_genexp.py
+# ERROR aython: build failed: aython: unsupported: generator expression (lazy iterator out of scope; use a list/set/dict comprehension)
+```
+
+A program that fails while running prints one line naming the error kind on standard error and exits with status 1, unless a `try` catches it. There is no traceback:
+
+```bash
+uv run aython run oops.py     # oops.py: x = 9223372036854775807; print(x + 1)
+# aython: OverflowError
+```
+
+That one is a [documented difference]([[ root ]]report/limits/): integers stop at 64 bits, where CPython would print `9223372036854775808`.
+
+## Check it against CPython
+
+`aython check` judges corpus files against their markers:
+
+```bash
+uv run aython check tests/mvp/*.py
+uv run aython check tests/mvp/pass_fn_fib.py tests/mvp/rej_assert.py
+uv run aython check --leak tests/mvp/pass_leakflat.py
+```
+
+It prints one line per file and exits 0 only when all of them pass:
+
+```text
+INFO aython: ok rej_assert.py [reject] refused: aython: unsupported: assert statement
+INFO aython: 1/1 checks passed
+```
+
+The marker on a file's first `# mvp:` line says what must happen:
+
+| Marker | What the judge requires | Files in the corpus |
+|---|---|---|
+| `# mvp: pass` | The executable's standard output equals CPython's, byte for byte, and both exit 0 | [[ data.corpus.counts.pass ]] |
+| `# mvp: error:ZeroDivisionError` | Both fail, and both name that kind on standard error. Standard output is not compared | [[ data.corpus.counts.error ]] |
+| `# mvp: abort:OverflowError` | The executable fails naming that kind; CPython also runs, but its result is not compared. For the documented differences, and for failures CPython cannot reproduce, such as exhausting the arena | [[ data.corpus.counts.abort ]] |
+| `# mvp: reject:assert statement` | The frontend refuses the file with a message containing that text. Nothing is assembled | [[ data.corpus.counts.reject ]] |
+| `# mvp: skip` | A helper module that other corpus files import. Not run on its own | [[ data.corpus.counts.skip ]] |
+
+A `# mvp-argv: one two` line passes extra arguments to both sides. `--leak` also runs the program's body twice in one process and fails if the second run allocates any fresh arena memory, which is how a forgotten release shows up. [Proving it right]([[ root ]]report/judge/) explains each check and why it is built the way it is.
+
+To add a test, put a file in `tests/mvp/` with its marker and run `check` on it. CI runs `check` over the whole corpus on every push.
+
+## Every command
+
+These tables are read from the command-line programs themselves when the site is built. Every command also takes `--verbose` (`-v` for `docsite`) for debug logging.
+
+| Command | What it does | Options |
+|---|---|---|
+[% for c in data.overview.commands %]
+| `uv run [[ c.usage ]]` | [[ cell(c.help) ]][% for a in c.arguments %]<br>`[[ a.flag ]]`: [[ cell(a.help) ]][% endfor %] | [% for o in c.options %]`[[ o.flag ]]`[% if o.default %] (default `[[ o.default ]]`)[% endif %]: [[ cell(o.help) ]][% if not loop.last %]<br>[% endif %][% else %]none[% endfor %] |
+[% endfor %]
+
+In practice:
+
+```bash
+uv run aython fuzz --count 150 --seed 7          # 150 generated programs, judged against CPython
+uv run aython bench                               # time bench/programs/*.py, write bench/results/<machine>.md
+uv run aython bench --quick                       # build and run two programs once; checks nothing numeric
+uv run aython stdlib-census --min-accepted [[ data.census.ci_floor ]]   # the census, failing below CI's floor
+uv run aython tokdump tests/mvp/pass_arith.py     # the reference tokens parser/tok.s must reproduce
+uv run aython sexpdump tests/mvp/pass_arith.py    # the reference S-expressions parser/parse.s must reproduce
+uv run docsite serve                              # this site at http://127.0.0.1:8000/aython/, rebuilt on change
+```
+
+On every push CI runs the fuzzer with [% for r in data.overview.ci.fuzz %]`--count [[ r.count ]] --seed [[ r.seed ]]`[% if not loop.last %] and [% endif %][% endfor %], [[ data.overview.ci.fuzz_programs ]] programs in all. Benchmark numbers are only worth recording on a quiet native machine; [How fast, and why]([[ root ]]report/speed/) explains how to read them.
+
+## What the subset admits
+
+The exact contract, with every edge case, is the [Program contract in docs/core-design.md](repo:docs/core-design.md#program-contract-the-mvp-subset). In outline:
+
+| Area | Admitted | Refused, among others |
+|---|---|---|
+| Values | `int` (signed 64-bit), `float`, `bool`, `None`, `str` (ASCII), `list`, `tuple`, `dict`, `set`, `range` | Non-ASCII strings, `bytes`, integers past 64 bits (abort `OverflowError`), `int()`, `float()`, `str()` |
+| Assignment | `x = v`, `a, b = v`, `a = b = v`, `x[i] = v`, `a[lo:hi] = v`, `c.x = v`, `x: T = v`, every augmented operator on a name | Stepped slice stores, augmented assignment to `x[i]` or `c.x`, `global`, `nonlocal` |
+| Control flow | `if`/`elif`/`else`, `while`, `for` over lists, tuples, strings, dicts, sets and ranges (targets may unpack), `return`, `del x[i]`, `del a[lo:hi]` | `while`-`else`, `for`-`else`, `assert`, `with`, `pass` outside a class, `yield` |
+| Functions | Top-level `def` with defaults, `*args`, keyword-only parameters and `**kwargs`; calls with keywords, `*` and `**` | Nested `def`, `lambda`, decorators, functions as values, reading a module-level name inside a function |
+| Exceptions | `try`/`except`/`else`/`finally`; `except` with a kind, a tuple of kinds, `Exception` or nothing; `raise Kind`; bare `raise` inside `except` | `except ... as`, `raise ... from`, `raise Exception` |
+| Expressions | Arithmetic with Python's floor division, bitwise operators and shifts on ints, set operators, chained comparisons, `is`, `in`, `and`, `or`, `not`, displays, list/dict/set comprehensions, `f"{x}"`, indexing and slicing with a step | Conditional expressions (`a if c else b`), generator expressions, `lambda`, f-string conversions and format specs |
+| Imports | Sibling files only, flattened at compile time: `import m`, `import a.b`, `from m import f as g`, `from . import m`, `from .m import f`, also inside functions | The standard library, `from m import *`, circular imports, a module as a value |
+| Classes | Top-level `class` with methods, `__init__`, several bases in C3 order, class-level constants; an instance is a plain dict | Decorators, overriding an inherited method, `super()`, a class as a value |
+
+The vocabulary below is read from the frontend's own tables (`BUILTIN_CALLABLES`, `METHOD_ARITIES`, `EXC_KINDS` and `ISINSTANCE_BITS` in [src/aython/frontend.py](repo:src/aython/frontend.py)) when the site is built:
+
+| | |
+|---|---|
+| Builtins | [% for b in data.overview.subset.builtins %]`[[ b ]]`[% if not loop.last %], [% endif %][% endfor %] |
+[% for m in data.overview.subset.methods %]
+| `[[ m.receiver ]]` methods | [% for n in m.names %]`[[ n ]]`[% if not loop.last %], [% endif %][% endfor %] |
+[% endfor %]
+| Exception kinds | [% for k in data.overview.subset.raisable %]`[[ k ]]`[% if not loop.last %], [% endif %][% endfor %] |
+| `isinstance` types | [% for t in data.overview.subset.isinstance %]`[[ t ]]`[% if not loop.last %], [% endif %][% endfor %] |
+
+`min`, `max` and `sorted` take one iterable, `zip` exactly two, and builtins take no keyword arguments. A method name is accepted on any value, and the runtime aborts `TypeError` when the receiver has no such method, where CPython raises `AttributeError`. Every such difference is listed in [Where it differs from CPython]([[ root ]]report/limits/).
+
+## Where next
+
+- [How aython works]([[ root ]]report/) is the technical report, starting from what a register is.
+- [The assembly reader]([[ root ]]reader/) shows a program, its generated assembly and the runtime helpers it calls side by side.
+- The [glossary]([[ root ]]glossary/) defines every term the site uses.
