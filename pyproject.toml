@@ -1,9 +1,22 @@
 [project]
 name = "aython"
 version = "0.1.0"
-description = "Host frontend and differential judge for the aython straight-line MVP"
+description = "A Python subset compiled to x86-64 assembly and run as native Linux executables with a hand-written runtime, judged byte for byte against CPython"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.14"
-dependencies = ["jinja2>=3.1.6", "markdown-it-py>=3.0", "pygments>=2.17", "typer>=0.9"]
+dependencies = [
+    "jinja2>=3.1.6",
+    "markdown-it-py>=3.0",
+    "mdit-py-plugins>=0.4",
+    "pygments>=2.17",
+    "typer>=0.9",
+]
+
+[project.urls]
+Homepage = "https://sofeikov.github.io/aython/"
+Documentation = "https://sofeikov.github.io/aython/report/"
+Repository = "https://github.com/sofeikov/aython"
 
 [project.scripts]
 aython = "aython.cli:app"

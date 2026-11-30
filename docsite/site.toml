@@ -2,19 +2,19 @@
 #
 # path     URL path under the site root, no slashes at the ends; "" is the home page
 # source   Markdown file under pages/
-# title    shown at the top of the page
+# title    shown at the top of the page and in the browser tab
 # label    shorter title for navigation (defaults to the title)
 # summary  the line under the title, also the page's description
-# layout   "home" or "doc"
+# layout   "home", "doc", or "report"; report pages are numbered as chapters, in this order
+# math     optional, true to typeset $...$ on that page with KaTeX (off by default)
 
 title = "aython"
 tagline = "A tiny Python subset, down to the syscalls."
 repo = "https://github.com/sofeikov/aython"
-# URL prefix the site is served under ("" = domain root, e.g. custom
-# domain; "/aython" = GitHub project pages). Templates prefix every
-# local URL with it, so the same build works in both places. This repo
-# publishes to project pages, so this must stay "/aython" — with ""
-# every stylesheet, script, and nav link 404s under /aython/.
+# URL prefix GitHub Pages serves the site under. Pages themselves use relative
+# links and do not need it; it is used by 404.html, which GitHub Pages serves at
+# whatever path was mistyped, and by `docsite serve`, which serves the site under
+# the same prefix so a local check matches the real one.
 base = "/aython"
 
 [[page]]
@@ -32,9 +32,112 @@ summary = "Write a program, run it as a native executable, and check it against 
 layout = "doc"
 
 [[page]]
+path = "report"
+source = "report/index.md"
+title = "How aython works"
+label = "Overview"
+summary = "A technical report on turning Python into a native executable by hand: the machine, the objects, the frontend, the emitted assembly, the runtime, and how all of it is proven to print what CPython prints."
+layout = "report"
+
+[[page]]
+path = "report/machine"
+source = "report/machine.md"
+title = "x86-64 in fifteen minutes"
+label = "The machine"
+summary = "The registers, instructions, stack and calling convention the rest of the report leans on, taught from the assembly aython actually emits."
+layout = "report"
+
+[[page]]
+path = "report/objects"
+source = "report/objects.md"
+title = "Objects in memory"
+label = "Objects in memory"
+summary = "Every value is a pointer to a small block with a reference count and a type tag. The layout, the ownership rules, and the allocator that hands the blocks out."
+layout = "report"
+
+[[page]]
+path = "report/frontend"
+source = "report/frontend.md"
+title = "From source to a checked program"
+label = "The frontend"
+summary = "CPython's own parser reads the program; the frontend then decides, construct by construct, whether it is inside the subset, and refuses everything else by name."
+layout = "report"
+
+[[page]]
+path = "report/codegen"
+source = "report/codegen.md"
+title = "Emitting assembly"
+label = "Emitting assembly"
+summary = "How a checked tree becomes one assembly function per Python function: stack slots for every value, an explicit call for every ownership transfer, and jumps for control flow and exceptions."
+layout = "report"
+
+[[page]]
+path = "report/runtime"
+source = "report/runtime.md"
+title = "The runtime, helper by helper"
+label = "The runtime"
+summary = "The hand-written assembly the generated code calls: integers, floats and their printing, strings, lists, dicts, sets, print, and the clean abort."
+layout = "report"
+
+[[page]]
+path = "report/judge"
+source = "report/judge.md"
+title = "Proving it right"
+label = "Proving it right"
+summary = "Nobody reads the emitted assembly line by line. A differential judge runs every program under the ELF and under CPython and requires the same bytes, backed by leak probes, a fuzzer and CI."
+layout = "report"
+
+[[page]]
+path = "report/speed"
+source = "report/speed.md"
+title = "How fast, and why"
+label = "How fast"
+summary = "How aython's executables are timed against CPython, what the recorded ratios are, and which design choices make them what they are."
+layout = "report"
+
+[[page]]
+path = "report/limits"
+source = "report/limits.md"
+title = "Where it differs from CPython"
+label = "Where it differs"
+summary = "Every known place where an aython program behaves differently from CPython, why it does, and which test pins it down."
+layout = "report"
+
+[[page]]
+path = "report/parser"
+source = "report/parser.md"
+title = "Python without Python"
+label = "Python without Python"
+summary = "The self-hosted track: a tokenizer and parser written in assembly that read Python source without CPython, checked byte for byte against Python references: a tokenizer that states the same rules, and a tree printer built on CPython's own parser."
+layout = "report"
+
+[[page]]
+path = "report/census"
+source = "report/census.md"
+title = "Measuring against the real world"
+label = "The stdlib census"
+summary = "How many files of CPython's own standard library the subset accepts as they are, and what each new construct moved."
+layout = "report"
+
+[[page]]
+path = "report/decisions"
+source = "report/decisions.md"
+title = "Decisions, and why"
+label = "Decisions"
+summary = "The choices that shaped aython, each with the alternative that was rejected and the reason, gathered in one place."
+layout = "report"
+
+[[page]]
 path = "reader"
 source = "reader.md"
 title = "Reading the assembly"
 label = "Assembly reader"
-summary = "Three panes per program: your Python, the assembly the frontend emits, and the runtime helpers it calls — all generated from the repo at build time."
+summary = "Three panes per program: your Python, the assembly the frontend emits, and the runtime helpers it calls, all generated from the repository at build time."
+layout = "doc"
+
+[[page]]
+path = "glossary"
+source = "glossary.md"
+title = "Glossary"
+summary = "The terms this site uses, from refcount and immortal to System V and ELF, each in a sentence or two with a link to where it is explained."
 layout = "doc"
