@@ -82,9 +82,10 @@ single-operator comparisons (ordering, equality, ``is``/``is not``,
 ``in``/``not in``; set ordering is the subset test), ``Subscript`` loads and slices,
 ``Name`` loads, and calls to ``print``/``len``/``range``/``read_file``/
 ``write_file``/``append_file``/``argv``/``exit``/``sorted``/``min``/``max``/``sum``/``abs``/``enumerate``/
-``zip``/``reversed``/``chr``/``ord``/``isinstance`` (``chr``/``ord`` move
+``zip``/``reversed``/``chr``/``ord``/``isinstance``/``repr`` (``chr``/``ord`` move
 between single ASCII characters and code points; ``isinstance`` tests one
-value against a bare builtin type name or a flat tuple thereof), a class
+value against a bare builtin type name or a flat tuple thereof; ``repr``
+spells one value exactly like CPython, arity checked at runtime), a class
 constructor ``C(...)`` (instances are
 plain dicts; see below), ``set`` (no argument for an empty set, one iterable
 like CPython ``set([1, 2])``), methods
@@ -1047,6 +1048,15 @@ def _check_call(node: ast.Call, variables: list[str], funcs: dict[str, list[str]
         if len(node.args) != 1:
             raise _unsupported("len arity (exactly one argument)")
         check_expr(node.args[0], variables, funcs, scope)
+        return
+    if isinstance(func, ast.Name) and func.id == "repr":
+        # Any positional count is admitted (like set.pop's union): the
+        # runtime checks arity and aborts TypeError, so one corpus file
+        # pins both the 0-arg and 2-arg shapes (CPython raises TypeError
+        # for both after evaluating the arguments). Keywords still refuse
+        # above, like every other builtin.
+        for argument in node.args:
+            check_expr(argument, variables, funcs, scope)
         return
     if isinstance(func, ast.Name) and func.id == "range":
         if not 1 <= len(node.args) <= 3:
@@ -2051,7 +2061,7 @@ def _register_def(node: ast.FunctionDef | ast.AsyncFunctionDef, funcs: dict[str,
         raise _unsupported(f"duplicate def {node.name}")
     if node.name in _classes:
         raise _unsupported(f"duplicate def {node.name} (name taken by class)")
-    if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed", "chr", "ord", "isinstance"):
+    if node.name in ("print", "len", "range", "read_file", "write_file", "append_file", "argv", "exit", "sorted", "min", "max", "sum", "abs", "enumerate", "zip", "reversed", "chr", "ord", "isinstance", "repr"):
         raise _unsupported(f"def {node.name} (builtin name)")
     slots: list[str] = [arg.arg for arg in node.args.args]
     if node.args.vararg is not None:
@@ -2490,10 +2500,10 @@ MAX_RELATIVE_LEVEL = 2
 # calls (``m.f(...)``) rewrite before this check, and methods ride on
 # ``Attribute`` callees, so only plain names need listing here: the
 # print/len/range/file/argv/exit builtins plus every ``BUILTIN_ARITIES``
-# entry and the separately-validated ``isinstance`` (its callee must also
-# survive helper-module prefixing; the second argument never does — type
-# names are compile-time keywords, like ``except`` kinds, so the
-# transformer leaves them as written).
+# entry and the separately-validated ``isinstance``/``repr`` (their
+# callees must also survive helper-module prefixing; the ``isinstance``
+# second argument never does — type names are compile-time keywords,
+# like ``except`` kinds, so the transformer leaves them as written).
 BUILTIN_CALLABLES = frozenset(
     {
         "print",
@@ -2516,6 +2526,7 @@ BUILTIN_CALLABLES = frozenset(
         "chr",
         "ord",
         "isinstance",
+        "repr",
     }
 )
 
